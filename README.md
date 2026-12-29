@@ -15,12 +15,12 @@ export PATH="$HOME/.local/bin:$PATH"
 
 The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. Set `PREFIX` to choose another location. It won't replace a different binary.
 
-| Download | Requirements |
-|---|---|
-| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-macos-arm64.tar.gz) | Apple silicon, macOS 15 or newer |
-| [Linux x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-x64.tar.gz) | Includes Steam Deck, glibc 2.36+ and libgcc_s |
-| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-arm64.tar.gz) | glibc 2.36+ and libgcc_s |
-| [Windows x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-windows-x64.zip) | Microsoft Visual C++ x64 runtime |
+| Download | Archive | Executable | Requirements |
+|---|---|---|---|
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-macos-arm64.tar.gz) | 508 KB | 1.16 MB | Apple silicon, macOS 15 or newer |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-x64.tar.gz) | 809 KB | 1.69 MB | Includes Steam Deck, glibc 2.36+ and libgcc_s |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-arm64.tar.gz) | 739 KB | 1.45 MB | glibc 2.36+ and libgcc_s |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-windows-x64.zip) | 586 KB | 1.31 MB | Microsoft Visual C++ x64 runtime |
 
 On Windows, extract the ZIP into a private folder and run `.\portal.exe` there in PowerShell. [Release checksums](https://github.com/timcash/portal/releases/download/v0.2.0/SHA256SUMS) cover all downloads.
 

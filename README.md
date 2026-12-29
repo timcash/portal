@@ -6,22 +6,30 @@ Peers find each other over the public HyperDHT network and check each other's pu
 
 ## Install
 
-Run this once in Bash or Zsh on Apple silicon or Linux, or in Git Bash on Windows.
+Run one command in a regular terminal. It installs the prebuilt host CLI, checks the archive against its pinned SHA-256, runs `portal --help` and enables `portal` in the current terminal and future sessions. No administrator access, developer tools, separate networking libraries or Visual C++ Redistributable installation is required.
 
-```sh
-source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.1/install.sh)"
+**Windows 10/11 x64 · PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/timcash/portal/v0.3.0/install.ps1 | iex
 ```
 
-The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. It enables `portal` immediately, checks `portal --help`, and adds the directory to your Bash or Zsh startup file only if missing. It won't replace a different binary. Set `PORTAL_NO_PROFILE=1` to skip the startup file change. A custom `PREFIX` also skips it. To use a downloaded installer in the current shell, run `source ./install.sh`.
+**macOS 15+ on Apple silicon or Linux · Bash or Zsh**
 
-| Download | Archive | Executable | Requirements |
+```sh
+source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.3.0/install.sh)"
+```
+
+The installers use built-in PowerShell commands or standard Unix tools (curl, tar with gzip, and sha256sum or shasum). If you downloaded [install.sh](install.sh) yourself, use `source ./install.sh` for immediate access. It also accepts wget if curl is absent. On Windows the [PowerShell installer](install.ps1) uses your local Programs folder. On Unix the destination is `~/.local/bin`. The installer recognizes the previous release and refuses to overwrite unrelated binaries. Set `PORTAL_NO_PROFILE=1` to skip persistent PATH changes. A custom `PREFIX` on Unix or `PORTAL_HOME` on Windows also skips them.
+
+| Manual download | Archive | Executable | Runtime |
 |---|---|---|---|
-| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-macos-arm64.tar.gz) | 508 KB | 1.16 MB | Apple silicon, macOS 15 or newer |
-| [Linux x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-x64.tar.gz) | 809 KB | 1.69 MB | Includes Steam Deck, glibc 2.36+ and libgcc_s |
-| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-arm64.tar.gz) | 739 KB | 1.45 MB | glibc 2.36+ and libgcc_s |
-| [Windows x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-windows-x64.zip) | 586 KB | 1.31 MB | Microsoft Visual C++ x64 runtime |
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-macos-arm64.tar.gz) | 509 KB | 1.16 MB | Apple system libraries |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-linux-x64.tar.gz) | 1.27 MB | 2.67 MB | Static, x86-64-v3 including Steam Deck |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-linux-arm64.tar.gz) | 1.16 MB | 2.31 MB | Static, ARM64 |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-windows-x64.zip) | 618 KB | 1.41 MB | Windows 10/11 system DLLs, x86-64-v3 |
 
-On Windows, extract the ZIP into a private folder and run `.\portal.exe` there in PowerShell. [Release checksums](https://github.com/timcash/portal/releases/download/v0.2.0/SHA256SUMS) cover all downloads.
+[Release checksums](https://github.com/timcash/portal/releases/download/v0.3.0/SHA256SUMS) cover the archives. You only need the matching host archive if you prefer to install manually.
 
 ## Connect two machines
 
@@ -33,7 +41,7 @@ cd "$HOME/.local/share/portal-test"
 portal id
 ```
 
-On Windows, run `.\portal.exe id`. The command prints a 64-character public key. Exchange the two public keys through a trusted channel. **Keep the local file `.peer-seed` private.** It contains the unencrypted identity. The working directory determines which identity you use.
+On Windows, run `portal id` in PowerShell. The command prints a 64-character public key. Exchange the two public keys through a trusted channel. **Keep the local file `.peer-seed` private.** It contains the unencrypted identity. The working directory determines which identity you use.
 
 1. On A, type `portal listen` followed by a space. Copy all 64 characters from B’s `portal id` output, paste them after the command and press Enter.
 2. Once A prints `LISTENING`, type `portal dial` on B, add a space, paste A’s public key and press Enter.

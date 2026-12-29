@@ -5,15 +5,14 @@
 _portal_install() (
     set -eu
     fail() { printf '%s\n' "$*" >&2; exit 1; }
-    ext=tar.gz
     exe=portal
-    version=v0.2.0
+    version=v0.3.0
     url="https://github.com/timcash/portal/releases/download/$version"
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) platform=macos-arm64 ;;
         Linux-x86_64) platform=linux-x64 ;;
         Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
-        MINGW*-x86_64|MSYS*-x86_64) platform=windows-x64; ext=zip; exe=portal.exe ;;
+        MINGW*|MSYS*) fail "On Windows, run install.ps1 in PowerShell." ;;
         *) fail "Unsupported OS or architecture. See https://github.com/timcash/portal/releases" ;;
     esac
     case "$*" in
@@ -22,48 +21,77 @@ _portal_install() (
         *) fail "For development, run ./portal-dev setup in the checkout." ;;
     esac
     case "$asset" in
-        portal-windows-x64) expected=f637e7af110d0b744a166737a7db315cb8b3a32572ea6577489670283e6bcc1c ;;
-        portal-linux-arm64) expected=55fc3a284ac14cabb81e2ab49b2c0eb77acca4ec0f2515ea7bca067889ce4f98 ;;
-        portal-linux-x64) expected=07cf224556233312831e5935c1e3e99498a11baeb3cbbf2a7d92738140dd2eb2 ;;
-        portal-macos-arm64) expected=351fa5b39e97b5ef882ebdc719c864a8a4bddf1eb2581c4435d2701dfd48073a ;;
+        portal-linux-arm64) expected=3e36619c27ea4a93874fbdda1aa8f91ccb53e89fb18eddd50aebb75670f105c9 ;;
+        portal-linux-x64) expected=87918e2742503dcfde941a63b5524aae595cb600951637c396bc0968cc5e1d87 ;;
+        portal-macos-arm64) expected=c8d1cb52b742dfa057d205ce4114a9dc5beb7566b7b24ee43f88bc06dac8970d ;;
     esac
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/portal.XXXXXXXX") || exit 1
     trap 'rm -r "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url/$asset.$ext" -o "$tmp/archive" || exit 1
-    if command -v sha256sum >/dev/null 2>&1; then
-        digest=$(sha256sum <"$tmp/archive")
+    if command -v curl >/dev/null 2>&1; then
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url/$asset.tar.gz" -o "$tmp/archive" || exit 1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$tmp/archive" "$url/$asset.tar.gz" || exit 1
     else
-        digest=$(shasum -a 256 <"$tmp/archive")
+        fail "Download $url/$asset.tar.gz in your browser. No curl or wget found."
     fi
+    sha256() {
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum <"$1"
+        else
+            shasum -a 256 <"$1"
+        fi
+    }
+    digest=$(sha256 "$tmp/archive")
     [ "${digest%% *}" = "$expected" ] || fail "SHA-256 mismatch for $asset"
-    if [ "$ext" = zip ]; then unzip -q "$tmp/archive" -d "$tmp" || exit 1
-    else tar -xf "$tmp/archive" -C "$tmp" || exit 1; fi
+    tar -xzf "$tmp/archive" -C "$tmp" || exit 1
     prefix=${PREFIX:-"$HOME/.local"}
     dest="$prefix/bin/$exe"
     data="$prefix/share/timcash-portal/$version"
     mkdir -p "$prefix/bin" "$data" || exit 1
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-        [ -f "$dest" ] && cmp -s "$tmp/$exe" "$dest" || fail "Refusing to overwrite $dest. Choose a different PREFIX."
-    else
-        install -m 755 "$tmp/$exe" "$dest" || exit 1
+    [ ! -L "$dest" ] || fail "Refusing to overwrite a link at $dest."
+    if [ -e "$dest" ]; then
+        [ -f "$dest" ] || fail "Not a regular file: $dest"
+        old=$(sha256 "$dest")
+        new=$(sha256 "$tmp/$exe")
+        case "${old%% *}" in
+            "${new%% *}") ;;
+            ee065febc098f69544a9beae6935d6d49065ad8a7b4e51c2206fa03602597699|010b8e416da46035f424ec7c2f057da2fbf64d46db3be9ee7074b21862ea6d58) ;;
+            *) fail "Refusing to overwrite $dest. Choose a different PREFIX." ;;
+        esac
     fi
+    # Stage on the destination filesystem. /tmp may be mounted noexec.
+    stage=$(mktemp -d "$prefix/bin/.portal.XXXXXXXX") || exit 1
+    trap 'rm -r "$tmp" "$stage"' EXIT
+    mv "$tmp/$exe" "$stage/$exe" || exit 1
+    chmod 755 "$stage/$exe" || exit 1
+    "$stage/$exe" --help >/dev/null || fail "The downloaded executable could not run on this system."
     cp -R "$tmp/licenses" "$tmp/NATIVE.md" "$data/" || exit 1
-    "$dest" --help >/dev/null || fail "The downloaded executable could not run on this system."
+    mv -f "$stage/$exe" "$dest" || exit 1
     printf 'Installed %s\n' "$dest"
     [ -z "${PREFIX:-}" ] && [ "${PORTAL_NO_PROFILE:-0}" != 1 ] || exit 0
     case ":$PATH:" in *":$prefix/bin:"*) exit 0 ;; esac
 
     # Also make the installation available in future terminals.
+    login=
     case "${ZSH_VERSION:-}:${SHELL:-}" in
         ?*:*|*:/bin/zsh|*:/usr/bin/zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
-        *) rc="$HOME/.bashrc" ;;
+        *)
+            rc="$HOME/.bashrc"
+            # Login Bash reads just the first existing login profile.
+            for profile in .bash_profile .bash_login .profile; do
+                if [ -f "$HOME/$profile" ]; then login="$HOME/$profile"; break; fi
+            done
+            login=${login:-$HOME/.profile} ;;
+
     esac
     line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac # Portal'
-    if ! grep -Fqx "$line" "$rc" 2>/dev/null; then
+    for rc in "$rc" "$login"; do
+        [ -n "$rc" ] || continue
+        grep -Fqx "$line" "$rc" 2>/dev/null && continue
         printf '\n%s\n' "$line" >>"$rc" || exit 1
         printf 'Enabled portal in %s\n' "$rc"
-    fi
+    done
 )
 
 # A child shell cannot set its parent's PATH. The one-line installer sources
@@ -76,7 +104,7 @@ if [ "$?" -eq 0 ]; then
             *":${PREFIX:-$HOME/.local}/bin:"*) ;;
             *) export PATH="${PREFIX:-$HOME/.local}/bin:$PATH" ;;
         esac
-        if [ "$(command -v portal)" != "${PREFIX:-$HOME/.local}/bin/portal" ] && [ "$(command -v portal)" != "${PREFIX:-$HOME/.local}/bin/portal.exe" ]; then
+        if [ "$(command -v portal)" != "${PREFIX:-$HOME/.local}/bin/portal" ]; then
             export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"
         fi
         command portal --help

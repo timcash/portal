@@ -47,13 +47,56 @@ On Windows, run `portal id` in PowerShell. The command prints a 64-character pub
 2. Once A prints `LISTENING`, type `portal dial` on B, add a space, paste A’s public key and press Enter.
 3. Check that both ends print the same `session` fingerprint, `64 exchanges` and `PASS`.
 
-The command fails if the transport reports a data-relay attempt. Discovery and NAT traversal may still contact public infrastructure. If setup times out, check that both peers used the correct keys and that their networks permit UDP. Some NATs and firewalls prevent a direct connection.
+In direct mode the command fails if the transport reports a data-relay attempt. Discovery and NAT traversal may still contact public infrastructure. If setup times out, check that both peers used the correct keys and that their networks permit UDP. Some NATs and firewalls prevent a direct connection.
 
 ### Run the listener as a daemon
 
 On A, run `portal daemon PUBLIC_KEY_OF_B` instead of `portal listen PUBLIC_KEY_OF_B`. Wait for `LISTENING` before each dial from B. The daemon accepts one session at a time, then advertises again using the same identity. Stop it with Ctrl+C. It runs in the foreground and is never installed as a startup service. Use a fixed private working directory if you run it under a supervisor.
 
 The host CLI performs connectivity checks only. It provides no remote shell, file transfers or tunnel.
+
+## Relay a connection check
+
+This experimental feature is in the source build. The v0.3.0 installers still provide the direct-only CLI. Use a relay-capable build on all three machines. With no `--via`, peers keep the existing direct-only behavior.
+
+Run each command from its own private directory with a stable identity. Set `umask 077` on Unix before creating the identity. Get each machine’s public key with `portal id`, then exchange only those public keys through a trusted channel. The shell variables below stand for the full public keys of the listener, dialer and relay.
+
+1. On the relay, run `portal relay "$LISTENER_KEY" "$DIALER_KEY"`. Wait for `RELAY listening pinned=2`.
+2. On the listener, run `portal listen "$DIALER_KEY" --via "$RELAY_KEY"`. Wait for `LISTENING`.
+3. On the dialer, run `portal dial "$LISTENER_KEY" --via "$RELAY_KEY"`.
+4. Check both endpoints for matching session fingerprints, 64 exchanges and PASS. The relay should report FORWARDED, 2,956 bytes in one direction and 2,912 in the other, then return to listening. Those are application bytes and exclude lower-level overhead.
+
+`--via` forces a specific route. Each endpoint opens a pinned HyperDHT connection to the relay. The relay allows one pair at a time and forwards only the bounded Portal check transcript. Both endpoints must reach the relay over UDP. This does not automatically fail over or provide a general-purpose tunnel. A missing partner times out, so start the checks close together. For repeated checks, use `portal daemon` in place of `portal listen`.
+
+Endpoints authenticate fresh box keys with signed messages bound to the role, intended peer and relay. The [Blood relay implementation](src/relay.blood) calls the bundled libsodium library. The relay sees the endpoint identities, timing, frame lengths and signed public handshake material. It forwards the encrypted words. This framing has not had an independent security review. A relay can still drop traffic. A successful check of a forced route does not prove a direct route would have failed.
+
+### Linux user service
+
+Use [ops/portal-relay.service](ops/portal-relay.service) on a system with a running systemd user manager. Put the executable in `~/.local/share/portal-metal/portal` inside a mode 700 directory. Create `peers.env` there with two lines, `PEER_A=` and `PEER_B=`, each followed by the respective 64-character public key. Keep the relay identity in that same private directory. Copy the unit into `~/.config/systemd/user/` and run
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now portal-relay.service
+systemctl --user status portal-relay.service
+journalctl --user -u portal-relay.service -n 10
+```
+
+Restart only the Portal unit after updating the pins. Stop and disable with `systemctl --user disable --now portal-relay.service`. Check that the user manager persists after logout if continuous operation is needed.
+
+### Metal test bench
+
+[ops/portal-metal](ops/portal-metal) is an optional operator script for the configured Mac and Steam Deck test pair. It uses Dialtone for remote command execution and the Portal executable for all test traffic. Install the script as `~/.local/bin/portal-metal`. Each endpoint uses its own `~/.local/share/portal-metal/` directory containing the binary and local identity. On the Mac, place independently verified public keys there in `mac.pub`, `steamdeck-2.pub`, `vm-us.pub`, `vm-eu.pub` and `vm-asia.pub`. Do not copy identity files between hosts. Keep machine-specific files outside git.
+
+```sh
+portal-metal status
+portal-metal test direct
+portal-metal test us
+portal-metal test eu
+portal-metal test asia
+portal-metal test all
+```
+
+The reported average divides the dialer's measured exchange duration by 64. It includes application and network time, excluding discovery and connection setup. Status queries report service state only. Use the test commands to verify traffic.
 
 ## Develop
 

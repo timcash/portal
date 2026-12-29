@@ -88,3 +88,112 @@ test "portal: daemon always requires one pinned key" {
     assert !request_ok(["build", key.clone()])
     assert !request_ok([])
 }
+
+test "portal: relay has two different pins and no open mode" {
+    let a="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b="1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert request_ok(["relay",a.clone(),b.clone()])
+    assert request_ok(["listen",a.clone(),"--via",b.clone()])
+    assert request_ok(["daemon",b.clone(),"--via",a.clone()])
+    assert request_ok(["dial",b.clone(),"--via",a.clone()])
+    assert !request_ok(["relay"])
+    assert !request_ok(["relay",a.clone(),a.clone()])
+    assert !request_ok(["dial",a.clone(),"--via",a.clone()])
+    assert !request_ok(["dial",a.clone(),"--via",""])
+    assert !request_ok(["listen",b.clone(),"--other",a.clone()])
+}
+
+test "portal: each relay slot accepts its own peer once" {
+    provide {Dht} {
+        let p=Dht.alloc(2,DATA+RELAY_LIMIT)
+        assert p!=0
+        defer Dht.free(p)
+        let q=p+DATA+RELAY_LIMIT
+        put(p,SECOND,q)
+        let a:[u8;32]=[1;32]
+        let b:[u8;32]=[2;32]
+        let _=Dht.write(p+PIN,a,32)
+        let _=Dht.write(q+PIN,b,32)
+        assert slot(p+PIN,p)==p
+        assert slot(q+PIN,p)==q
+        assert slot(p+DATA,p)==0
+        put(q,STREAM,1)
+        assert slot(q+PIN,p)==0
+        assert slot(p+PIN,p)==p
+        assert slot(0,p)==0
+    }
+}
+
+test "portal: relay requires the exact asymmetric transcript in either direction" {
+    assert complete_pair(2956,2912)
+    assert complete_pair(2912,2956)
+    assert !complete_pair(2956,2956)
+    assert !complete_pair(2956,2911)
+    assert !complete_pair(0,0)
+    assert next_size(0)==HELLO && next_size(HELLO)==FRAME
+}
+
+test "portal: signed context distinguishes role, peer and relay" {
+    let a:[u8;32]=[1;32]
+    let b:[u8;32]=[2;32]
+    let k:[u8;32]=[3;32]
+    let msg=hex(binding(true,a,b,k))
+    assert msg!=hex(binding(false,a,b,k))
+    assert msg!=hex(binding(true,b,b,k))
+    assert msg!=hex(binding(true,a,a,k))
+    assert msg!=hex(binding(true,a,b,a))
+}
+
+test "portal: only a matching endpoint can read a complete relay frame" {
+    provide {Dht,Box} {
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,Options {})
+        assert d!=0
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let a:[u8;32]=[0;32]
+        let b:[u8;32]=[0;32]
+        let x:[u8;32]=[0;32]
+        let y:[u8;32]=[0;32]
+        defer Box.wipe(mut x,32)
+        defer Box.wipe(mut y,32)
+        assert Box.fresh(mut a,mut x)==0
+        assert Box.fresh(mut b,mut y)==0
+        let nonce:[u8;24]=[0;24]
+        Box.nonce(mut nonce,24)
+        let cipher:[u8;20]=[0;20]
+        let msg=std.bytes.Bytes.new()
+        msg.push_u32_be(READY)
+        assert Box.seal(mut cipher,msg,4,nonce,b,x)==0
+        let buf=std.bytes.Bytes.new()
+        buf.push_bytes(nonce)
+        buf.push_bytes(cipher)
+        assert unpack(buf,a,y,READY)
+        assert !unpack(buf,a,y,word(0,false))
+        assert !unpack(buf,a,x,READY)
+        assert !unpack(buf.view_of()[0..43],a,y,READY)
+        let altered=std.bytes.Bytes.new()
+        altered.push_bytes(buf.view_of()[0..43])
+        altered.push_byte(cipher[19]^1)
+        assert !unpack(altered,a,y,READY)
+    }
+}
+
+test "portal: reassembly enforces the exact receive budget" {
+    provide {Dht} {
+        let ctx=Dht.alloc(1,DATA+RELAY_LIMIT)
+        assert ctx!=0
+        defer Dht.free(ctx)
+        put(ctx,CAPACITY,RELAY_LIMIT)
+        put(ctx,RECEIVED,RELAY_LIMIT-1)
+        on_data(ctx+PIN,1,ctx)
+        assert get(ctx,RECEIVED)==RELAY_LIMIT
+        assert get(ctx,ERROR)==0
+        on_data(ctx+PIN,1,ctx)
+        assert get(ctx,ERROR)==2
+        assert get(ctx,RECEIVED)==RELAY_LIMIT
+    }
+}

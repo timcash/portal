@@ -1,0 +1,71 @@
+#!/bin/sh
+# Exercise our isolated client build. Dialtone starts the other endpoint,
+# while portal itself carries every frame over its own HyperDHT connection.
+set -eu
+umask 077
+cd "$HOME/.local/share/portal-metal"
+export DIALTONE_STATE_DIR="${PORTAL_MESH_DIR:-$HOME/.dialtone-metal}"
+dt="$HOME/.dialtone/bin/dialtone"
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+key() {
+    value=$(cat "$1.pub")
+    case "$value" in *[!a-f0-9]*) fail "Bad public key for $1" ;; esac
+    [ "${#value}" -eq 64 ] || fail "Bad key length for $1"
+    printf '%s' "$value"
+}
+case "${1:-help}" in
+    relay|listen|dial|daemon|id) exec ./portal "$@" ;;
+    status)
+        for region in us eu asia; do
+            printf '%s ' "$region"
+            "$dt" exec --node "vm-$region" --timeout 15s -- 'systemctl --user is-active portal-relay.service' 2>/dev/null |
+                grep -Ex 'active|inactive|failed' || echo unavailable
+        done
+        exit ;;
+    test)
+        case "${2:-}" in
+            all)
+                for region in direct us eu asia; do "$HOME/.local/bin/portal-metal" test "$region"; done
+                exit ;;
+            direct) via='' ;;
+            us|eu|asia) route=$(key "vm-$2"); via="--via $route" ;;
+            *) fail 'Choose direct, us, eu, asia or all' ;;
+        esac ;;
+    *) echo 'portal-metal test direct|us|eu|asia|all   •   portal-metal status   •   portal-metal id'; exit ;;
+esac
+peer=$(key steamdeck-2)
+own=$(key mac)
+[ "$(./portal id)" = "$own" ] || fail 'Local identity changed'
+tmp=$(mktemp -d)
+pid=''
+cleanup() {
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+    rm -r "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+printf 'Testing %s\n' "$2"
+# All words in via come from a validated key and a fixed option.
+./portal listen "$peer" $via >"$tmp/local" 2>&1 &
+pid=$!
+i=0
+until grep -qx LISTENING "$tmp/local"; do
+    kill -0 "$pid" 2>/dev/null || fail 'Listener failed to open'
+    i=$((i+1))
+    [ "$i" -lt 120 ] || fail 'Listener timeout'
+    sleep 1
+done
+"$dt" exec --node steamdeck-2 --timeout 120s -- "cd ~/.local/share/portal-metal && ./portal dial $own $via" 2>/dev/null |
+    grep -E '^(OPEN dial session [a-f0-9]{16} |CHECKED dial 64 exchanges elapsed_ms |PASS dial$)' >"$tmp/remote" || fail 'Deck unavailable or dial failed'
+grep -qx 'PASS dial' "$tmp/remote" || fail 'Deck did not finish'
+wait "$pid" || fail 'Listener did not finish'
+pid=''
+grep -qx 'PASS listen' "$tmp/local" || fail 'Listener did not pass'
+fingerprint=$(awk '/^OPEN listen session /{print $4}' "$tmp/local")
+[ -n "$fingerprint" ] && [ "$fingerprint" = "$(awk '/^OPEN dial session /{print $4}' "$tmp/remote")" ] || fail 'Session mismatch'
+if [ -n "$via" ]; then
+    for f in "$tmp/local" "$tmp/remote"; do
+        grep -q "route=via relay=$route" "$f" || fail 'Relay mismatch'
+    done
+fi
+awk -v name="$2" -v id="$fingerprint" '/^CHECKED dial /{printf "PASS %s  session %s  64 exchanges  %s ms  %.2f ms per round trip\n",name,id,$6,$6/64}' "$tmp/remote"

@@ -1,0 +1,155 @@
+namespace portal
+
+// Each slot is one pinned HyperDHT leg. Only forward complete, bounded frames.
+// One signed ephemeral public key, then at most READY and 64 encrypted words.
+priv const HELLO:u64=96
+priv const FRAME:u64=44
+priv const RELAY_LIMIT:u64=HELLO+(ROUNDS+1)*FRAME
+priv fn distinct_keys(a:str,b:str) -> bool {a!=b && valid_key(a) && valid_key(b)}
+priv fn next_size(pos:u64) -> u64 {if pos==0 {HELLO} else {FRAME}}
+priv fn pump(src:u64,dst:u64,pos:u64) -> u64 needs {Dht} {
+    let n=next_size(pos)
+    if pos+n>get(src,RECEIVED) {return pos}
+    let buf:[u8;96]=[0;96]
+    let _=Dht.read(mut buf,src+DATA+pos,n)
+    if get(dst,CLOSED)!=0 || Dht.send(get(dst,STREAM),buf,n)<0 {
+        put(dst,ERROR,5)
+        return pos
+    }
+    pos+n
+}
+priv fn bridge(ev:u64,d:u64,a:u64,b:u64,pair:[u8]) -> u8 needs {Dht,std.sys.Clock,std.sys.Stdio} {
+    if Dht.bind(d,0)!=0 {return 10}
+    let s=Dht.server(d)
+    if s==0 {return 12}
+    Dht.firewall(s,Dht.filter_cb().raw(),a)
+    Dht.listening(s,Dht.ready_cb().raw(),a)
+    if Dht.listen(s,pair,Dht.accept_cb().raw(),a)!=0 {return 13}
+    if !await_event(ev,a,LISTENING,1,std.sys.Clock.now()+BUDGET) {return 14}
+    std.sys.Stdio.write_out("RELAY listening pinned=2\n") ?? return 15
+    while get(a,STREAM)==0 && get(b,STREAM)==0 {
+        if get(a,ERROR)!=0 || get(b,ERROR)!=0 {return 31}
+        let _=Dht.run(ev,1)
+    }
+    let end=std.sys.Clock.now()+BUDGET
+    let ab:u64=0
+    let ba:u64=0
+    while std.sys.Clock.now()<end {
+        let _=Dht.run(ev,2)
+        if get(a,ERROR)!=0 || get(b,ERROR)!=0 {return 31}
+        if get(a,OPEN)!=0 && get(b,OPEN)!=0 {
+            ab=pump(a,b,ab)
+            ba=pump(b,a,ba)
+        }
+        if get(a,CLOSED)!=0 || get(b,CLOSED)!=0 {
+            if !complete_pair(ab,ba) || ab!=get(a,RECEIVED) || ba!=get(b,RECEIVED) {return 32}
+            let last=if get(a,CLOSED)==0 {a} else {b}
+            if get(last,CLOSED)==0 {
+                Dht.close(get(last,STREAM))
+                if !await_event(ev,last,CLOSED,1,std.sys.Clock.now()+IDLE) {return 33}
+            }
+            std.sys.Stdio.write_out("FORWARDED a_to_b=$ab b_to_a=$ba rejected_pin=${get(a,DENIED)}\n") ?? return 26
+            return 0
+        }
+        Dht.sleep(1)
+    }
+    34
+}
+priv fn complete_pair(a:u64,b:u64) -> bool {
+    (a==RELAY_LIMIT && b==RELAY_LIMIT-FRAME) || (b==RELAY_LIMIT && a==RELAY_LIMIT-FRAME)
+}
+
+// Transport encryption ends at the relay. Use libsodium again between the
+// endpoints, with new box keys for each check, authenticated by their Portal IDs.
+priv extern service Box {
+    fn fresh(@ptr mut pk:[u8],@ptr mut sk:[u8]) -> i32 = "crypto_box_keypair"
+    fn sign(@ptr mut sig:[u8],null_len:u64,@ptr msg:[u8],n:u64,@ptr sk:[u8]) -> i32 = "crypto_sign_detached"
+    fn verify(@ptr sig:[u8],@ptr msg:[u8],n:u64,@ptr pk:[u8]) -> i32 = "crypto_sign_verify_detached"
+    fn nonce(@ptr mut buf:[u8],n:u64) = "randombytes_buf"
+    fn seal(@ptr mut out:[u8],@ptr msg:[u8],n:u64,@ptr nonce:[u8],@ptr pk:[u8],@ptr sk:[u8]) -> i32 = "crypto_box_easy"
+    fn open(@ptr mut msg:[u8],@ptr box:[u8],n:u64,@ptr nonce:[u8],@ptr pk:[u8],@ptr sk:[u8]) -> i32 = "crypto_box_open_easy"
+    fn digest(@ptr mut out:[u8],size:u64,@ptr msg:[u8],n:u64,null_key:u64,zero:u64) -> i32 = "crypto_generichash"
+    fn wipe(@ptr mut buf:[u8],n:u64) = "sodium_memzero"
+}
+priv fn binding(dial:bool,peer:[u8],relay:[u8],pk:[u8]) -> std.bytes.Bytes {
+    let msg=std.bytes.Bytes.new()
+    msg.push_str("portal-via-1")
+    msg.push_byte(if dial {1} else {0})
+    msg.push_bytes(peer)
+    msg.push_bytes(relay)
+    msg.push_bytes(pk)
+    msg
+}
+priv fn transmit(ctx:u64,w:u32,pk:[u8],sk:[u8]) -> bool needs {Dht,Box} {
+    let msg=std.bytes.Bytes.new()
+    msg.push_u32_be(w)
+    let nonce:[u8;24]=[0;24]
+    let cipher:[u8;20]=[0;20]
+    Box.nonce(mut nonce,24)
+    if Box.seal(mut cipher,msg,4,nonce,pk,sk)!=0 {return false}
+    let buf=std.bytes.Bytes.new()
+    buf.push_bytes(nonce)
+    buf.push_bytes(cipher)
+    get(ctx,CLOSED)==0 && Dht.send(get(ctx,STREAM),buf,FRAME)>=0
+}
+priv fn unpack(buf:[u8],pk:[u8],sk:[u8],w:u32) -> bool needs {Box} {
+    if buf.len()!=FRAME || pk.len()!=32 || sk.len()!=32 {return false}
+    let msg:[u8;4]=[0;4]
+    Box.open(mut msg,buf[24..44],20,buf[0..24],pk,sk)==0 && matches(msg,0,w)
+}
+priv fn take_box(ev:u64,ctx:u64,i:u64,w:u32,pk:[u8],sk:[u8],end:u64) -> bool needs {Dht,Box,std.sys.Clock} {
+    let pos=HELLO+i*FRAME
+    let idle=std.sys.Clock.now()+IDLE
+    if !await_event(ev,ctx,RECEIVED,pos+FRAME,if end<idle {end} else {idle}) {return false}
+    let buf:[u8;44]=[0;44]
+    let _=Dht.read(mut buf,ctx+DATA+pos,FRAME)
+    unpack(buf,pk,sk,w)
+}
+priv fn via_session(ev:u64,d:u64,ctx:u64,pair:[u8],peer:[u8],relay:[u8],role:str) -> u8 needs {Dht,Box,std.sys.Clock,std.sys.Stdio} {
+    let dial=role=="dial"
+    let end=std.sys.Clock.now()+BUDGET
+    if Dht.bind(d,0)!=0 {return 10}
+    if Dht.connect(d,ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {return 11}
+    if !await_event(ev,ctx,OPEN,1,end) {return 16}
+    if !dial {std.sys.Stdio.write_out("LISTENING\n") ?? return 15}
+    let pk:[u8;32]=[0;32]
+    let sk:[u8;32]=[0;32]
+    defer Box.wipe(mut sk,32)
+    if Box.fresh(mut pk,mut sk)!=0 {return 40}
+    let msg=binding(dial,peer,relay,pk)
+    let sig:[u8;64]=[0;64]
+    if Box.sign(mut sig,0,msg,msg.len(),pair[32..96])!=0 {return 41}
+    let hello=std.bytes.Bytes.new()
+    hello.push_bytes(pk)
+    hello.push_bytes(sig)
+    if Dht.send(get(ctx,STREAM),hello,HELLO)<0 {return 42}
+    if !await_event(ev,ctx,RECEIVED,HELLO,end) {return 43}
+    let theirs:[u8;96]=[0;96]
+    let _=Dht.read(mut theirs,ctx+DATA,HELLO)
+    let remote=theirs[0..32]
+    let check=binding(!dial,pair[0..32],relay,remote)
+    if Box.verify(theirs[32..96],check,check.len(),peer)!=0 {return 44}
+    let keys=std.bytes.Bytes.new()
+    if dial {keys.push_bytes(pk);keys.push_bytes(remote)}
+    else {keys.push_bytes(remote);keys.push_bytes(pk)}
+    let hash:[u8;32]=[0;32]
+    if Box.digest(mut hash,32,keys,64,0,0)!=0 {return 45}
+    std.sys.Stdio.write_out("OPEN $role session ${hex(hash[0..8])} route=via relay=${hex(relay)}\n") ?? return 17
+    end=std.sys.Clock.now()+BUDGET
+    if dial {
+        if !take_box(ev,ctx,0,READY,remote,sk,end) {return 19}
+    } else if !transmit(ctx,READY,remote,sk) {return 20}
+    let first=std.sys.Clock.now()
+    let base:u64=if dial {1} else {0}
+    for i in 0..ROUNDS {
+        if dial && !transmit(ctx,word(i,false),remote,sk) {return 21}
+        if !take_box(ev,ctx,base+i,word(i,dial),remote,sk,end) {return 22}
+        if !dial && !transmit(ctx,word(i,true),remote,sk) {return 23}
+    }
+    let elapsed=(std.sys.Clock.now()-first)/1000000
+    if dial && get(ctx,CLOSED)==0 {Dht.close(get(ctx,STREAM))}
+    if !await_event(ev,ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {return 24}
+    if get(ctx,RECEIVED)!=HELLO+FRAME*(ROUNDS+base) {return 25}
+    std.sys.Stdio.write_out("CHECKED $role $ROUNDS exchanges elapsed_ms $elapsed route=via\n") ?? return 28
+    0
+}

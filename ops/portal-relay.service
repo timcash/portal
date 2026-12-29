@@ -1,0 +1,20 @@
+[Unit]
+Description=Portal relay for one pinned pair
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/portal-metal
+EnvironmentFile=%h/.local/share/portal-metal/peers.env
+ExecStart=%h/.local/share/portal-metal/portal relay ${PEER_A} ${PEER_B}
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=96M
+TasksMax=16
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

@@ -58,7 +58,9 @@ priv const RECEIVED:u64=48
 priv const DENIED:u64=56
 priv const PIN:u64=64
 priv const HASH:u64=96
-priv const DATA:u64=104
+priv const SECOND:u64=104
+priv const CAPACITY:u64=112
+priv const DATA:u64=120
 priv const LIMIT:u64=4*(ROUNDS+1)
 
 priv fn get(p:u64,field:u64) -> u64 needs {Dht} {
@@ -73,10 +75,17 @@ priv fn admitted(pk:u64,ctx:u64) -> bool needs {Dht} {
     pk!=0 && get(ctx,STREAM)==0 && Dht.same(ctx+PIN,pk,32)==0
 }
 
+priv fn slot(pk:u64,ctx:u64) -> u64 needs {Dht} {
+    if admitted(pk,ctx) {return ctx}
+    let second=get(ctx,SECOND)
+    if second!=0 && admitted(pk,second) {return second}
+    0
+}
+
 @c_fn("peer_filter")
 pub fn filter_peer(pk:u64,_host:u64,_port:u16,ctx:u64) -> i32 {
     provide {Dht} {
-        if admitted(pk,ctx) {return 0}
+        if slot(pk,ctx)!=0 {return 0}
         put(ctx,DENIED,1)
         1
     }
@@ -92,7 +101,8 @@ pub fn on_close(ctx:u64) { provide {Dht} {put(ctx,CLOSED,1)} }
 pub fn on_data(src:u64,n:u64,ctx:u64) {
     provide {Dht} {
         let pos=get(ctx,RECEIVED)
-        if src==0 || pos>LIMIT || n>LIMIT-pos {put(ctx,ERROR,2); return}
+        let cap=get(ctx,CAPACITY)
+        if src==0 || pos>cap || n>cap-pos {put(ctx,ERROR,2); return}
         let _=Dht.copy(ctx+DATA+pos,src,n)
         put(ctx,RECEIVED,pos+n)
     }
@@ -109,7 +119,12 @@ priv fn attach(conn:u64,ctx:u64) needs {Dht} {
     put(ctx,STREAM,s)
 }
 @c_fn("peer_accept")
-pub fn on_accept(conn:u64,ctx:u64) {provide {Dht} {attach(conn,ctx)}}
+pub fn on_accept(conn:u64,ctx:u64) {
+    provide {Dht} {
+        let dst=slot(conn,ctx)
+        if dst!=0 {attach(conn,dst)} else {put(ctx,DENIED,1)}
+    }
+}
 
 @c_fn("peer_dial")
 pub fn on_dial(err:i32,conn:u64,ctx:u64) {

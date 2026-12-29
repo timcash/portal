@@ -111,13 +111,14 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sy
     0
 }
 
-priv fn run(role:str,remote:str,seed:[u8]) -> u8 needs {Dht,std.sys.Stdio,std.sys.Clock} {
+priv fn run(role:str,remote:str,via:str,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Clock} {
     let opts=Options {}
     for i in 0..32 {opts.seed[i]=seed[i]}
     let ev=Dht.event_loop()
     let d=Dht.create(ev,opts)
     if d==0 {return 2}
-    let ctx=Dht.alloc(1,DATA+LIMIT)
+    let cap=if via=="" {LIMIT} else {RELAY_LIMIT}
+    let ctx=Dht.alloc(if role=="relay" {2} else {1},DATA+cap)
     defer {
         Dht.destroy(d,0,0)
         let _=Dht.run(ev,0)
@@ -128,24 +129,44 @@ priv fn run(role:str,remote:str,seed:[u8]) -> u8 needs {Dht,std.sys.Stdio,std.sy
     let pair:[u8;96]=[0;96]
     Dht.keys(d,mut pair)
     defer Dht.wipe(mut pair)
+    put(ctx,CAPACITY,cap)
     let pk=hex(pair[0..32])
     if role=="id" {
         std.sys.Stdio.write_out("$pk\n") ?? return 4
         return 0
     }
-    if pk==remote {return 5}
+    if pk==remote || pk==via {return 5}
     let pin=std.bytes.Bytes.new()
     let _=pin.push_hex_decoded(remote) ?? return 6
     if pin.len()!=32 {return 6}
-    let _=Dht.write(ctx+PIN,pin,32)
+    let route=std.bytes.Bytes.new()
+    if via!="" {let _=route.push_hex_decoded(via) ?? return 6}
     put(ctx,NODE,d)
-    let result=session(ev,d,ctx,pair,role)
+    let result:u8=0
+    if role=="relay" {
+        let other=ctx+DATA+cap
+        put(ctx,SECOND,other)
+        put(other,NODE,d)
+        put(other,CAPACITY,cap)
+        let _=Dht.write(ctx+PIN,pin,32)
+        let _=Dht.write(other+PIN,route,32)
+        result=bridge(ev,d,ctx,other,pair)
+        if get(other,STREAM)!=0 && get(other,CLOSED)==0 {Dht.close(get(other,STREAM))}
+    } else if via!="" {
+        let _=Dht.write(ctx+PIN,route,32)
+        result=via_session(ev,d,ctx,pair,pin,route,role)
+    } else {
+        let _=Dht.write(ctx+PIN,pin,32)
+        result=session(ev,d,ctx,pair,role)
+    }
     if result!=0 {
         let error=get(ctx,ERROR)
         std.sys.Stdio.eprintln("failed stage=$result callback=$error")
         if get(ctx,STREAM)!=0 && get(ctx,CLOSED)==0 {Dht.close(get(ctx,STREAM))}
     }
-    if result==16 && retryable(role,get(ctx,ERROR),get(ctx,STREAM)) {return 30}
+    // Both --via endpoints dial the relay, including the listener.
+    let outbound=if via!="" && role!="relay" {"dial"} else {role}
+    if result==16 && retryable(outbound,get(ctx,ERROR),get(ctx,STREAM)) {return 30}
     result
 }
 
@@ -157,18 +178,22 @@ priv fn retryable(role:str,code:u64,stream:u64) -> bool {
 
 priv fn request_ok(a:[str]) -> bool {
     if a.len()==1 {return a[0]=="id"}
-    a.len()==2 && (a[0]=="listen" || a[0]=="dial" || a[0]=="daemon") && valid_key(a[1])
+    if a.len()==3 && a[0]=="relay" {return distinct_keys(a[1],a[2])}
+    if a.len()!=2 && a.len()!=4 {return false}
+    if a[0]!="listen" && a[0]!="dial" && a[0]!="daemon" {return false}
+    if a.len()==4 {return a[2]=="--via" && distinct_keys(a[1],a[3])}
+    valid_key(a[1])
 }
 
 pub fn main() -> u8 {
     provide {std.sys.Host} {
         let a=std.os.args()
         if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
-            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\n") ?? return 8
+            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
             return 0
         }
         if !request_ok(a) {
-            std.sys.Stdio.eprintln("usage: portal id | listen KEY | dial KEY | daemon KEY")
+            std.sys.Stdio.eprintln("usage: portal id | relay A B | (listen|dial|daemon) KEY [--via RELAY_KEY]")
             return 1
         }
         let seed=identity()
@@ -178,18 +203,19 @@ pub fn main() -> u8 {
         }
         let role=a[0]
         let key=if role=="id" {""} else {a[1]}
+        let via=if role=="relay" {a[2]} else if a.len()==4 {a[3]} else {""}
         while true {
-            let result=provide {Dht} {run(role,key,seed)}
+            let result=provide {Dht,Box} {run(role,key,via,seed)}
             if result==30 {
                 std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
-                provide {Dht} {
-                    Dht.sleep(500)
-                    result=run(role,key,seed)
+                provide {Dht,Box} {
+                    Dht.sleep(if via!="" {2500} else {500})
+                    result=run(role,key,via,seed)
                 }
             }
             if result==5 {std.sys.Stdio.eprintln("Use the other machine's public key")}
             if role!="id" && result==0 {std.sys.Stdio.write_out("PASS $role\n") ?? return 8}
-            if role!="daemon" || (result!=0 && result<10) {return result}
+            if (role!="daemon" && role!="relay") || (result!=0 && result<10) {return result}
             // Recreate the one-shot listener with the same pinned identity.
             // Back off after network errors. Never retry a dial after opening.
             if result!=0 {provide {Dht} {Dht.sleep(2000)}}

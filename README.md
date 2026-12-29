@@ -9,7 +9,7 @@ Peers find each other over the public HyperDHT network and check each other's pu
 Run this once in Bash or Zsh on Apple silicon or Linux, or in Git Bash on Windows.
 
 ```sh
-source <(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.1/install.sh)
+source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.1/install.sh)"
 ```
 
 The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. It enables `portal` immediately, checks `portal --help`, and adds the directory to your Bash or Zsh startup file only if missing. It won't replace a different binary. Set `PORTAL_NO_PROFILE=1` to skip the startup file change. A custom `PREFIX` also skips it. To use a downloaded installer in the current shell, run `source ./install.sh`.
@@ -35,8 +35,8 @@ portal id
 
 On Windows, run `.\portal.exe id`. The command prints a 64-character public key. Exchange the two public keys through a trusted channel. **Keep the local file `.peer-seed` private.** It contains the unencrypted identity. The working directory determines which identity you use.
 
-1. On A, run `portal listen PUBLIC_KEY_OF_B`. Replace the placeholder with B's key.
-2. Once A prints `LISTENING`, run `portal dial PUBLIC_KEY_OF_A` on B with A's key.
+1. On A, type `portal listen` followed by a space. Copy all 64 characters from B’s `portal id` output, paste them after the command and press Enter.
+2. Once A prints `LISTENING`, type `portal dial` on B, add a space, paste A’s public key and press Enter.
 3. Check that both ends print the same `session` fingerprint, `64 exchanges` and `PASS`.
 
 The command fails if the transport reports a data-relay attempt. Discovery and NAT traversal may still contact public infrastructure. If setup times out, check that both peers used the correct keys and that their networks permit UDP. Some NATs and firewalls prevent a direct connection.

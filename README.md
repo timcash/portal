@@ -6,14 +6,13 @@ Peers find each other over the public HyperDHT network and check each other's pu
 
 ## Install
 
-On Apple silicon or Linux, run this in a terminal with curl and tar installed.
+Run this once in Bash or Zsh on Apple silicon or Linux, or in Git Bash on Windows.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.0/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+source <(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.1/install.sh)
 ```
 
-The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. Set `PREFIX` to choose another location. It won't replace a different binary.
+The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. It enables `portal` immediately, checks `portal --help`, and adds the directory to your Bash or Zsh startup file only if missing. It won't replace a different binary. Set `PORTAL_NO_PROFILE=1` to skip the startup file change. A custom `PREFIX` also skips it. To use a downloaded installer in the current shell, run `source ./install.sh`.
 
 | Download | Archive | Executable | Requirements |
 |---|---|---|---|

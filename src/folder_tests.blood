@@ -1,0 +1,146 @@
+namespace portal
+
+test "folders: direct only, with a key and explicit folder" {
+    let k="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert request_ok(["share",k.clone(),"dir"])
+    assert request_ok(["sync",k.clone(),"./copy"])
+    assert !request_ok(["share",k.clone()])
+    assert !request_ok(["sync",k.clone(),""])
+    assert !request_ok(["sync",k.clone(),"--via"])
+    assert !request_ok(["sync","invalid","copy"])
+    assert !request_ok(["share",k.clone(),"dir","--via",k.clone()])
+}
+
+test "folders: reject path escapes, private files and device names" {
+    let blocked:Vec<str>=["","/a","a/","//","a//b",".","..","../dir","dir/../x","./a","a/.peer-seed",
+        ".git/config","data/.portal-sync","a\\b","C:/foo","a:b","x\n","NUL","PRN.txt","a/LPT1",
+        "foo.","a /b","con .txt","COM¹","bad?"]
+    for name in blocked {assert (try check_name(name)).is_err()}
+    check_name("notes/Friday 1/é.txt")?
+    check_name("computer.log")?
+}
+
+test "folders: reject truncated or oversized records and invalid parents" {
+    let tree=Tree {items:[Item {name:"notes",size:8,hash:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
+    let data=encode_tree(tree)?
+    for i in 0..data.len() {
+        if i!=4 {assert (try decode_tree(data.view_of()[0..i])).is_err()}
+    }
+    assert decode_tree(data)?.total==8
+    tree.items[0].size=MAX_FILE+1
+    assert (try decode_tree(encode_tree(tree)?)).is_err()
+    tree.items[0].size=1
+    tree.items.push(Item {name:"notes/file",size:DIRECTORY,hash:""})
+    assert (try decode_tree(encode_tree(tree)?)).is_err()
+    tree.items[1].name="NOTES"
+    assert (try decode_tree(encode_tree(tree)?)).is_err()
+}
+
+test "folders: changed bytes of the same size fail verification" {
+    provide {Box} {
+        let item=Item {name:"a",size:2,hash:fingerprint([0,255])?}
+        verify_file(item,[0,255])?
+        assert (try verify_file(item,[0,0])).is_err()
+        assert (try verify_file(item,[0])).is_err()
+    }
+}
+
+test "folders: walk nested files, preserve empty directories, skip private names" {
+    provide {std.sys.MemFs,Box} {
+        std.sys.Fs.make_dir_all("src/docs/empty")?
+        std.sys.Fs.make_dir_all("src/.git")?
+        std.sys.Fs.write("src/.peer-seed",[1])?
+        std.sys.Fs.write("src/.git/hidden",[2])?
+        std.sys.Fs.write("src/docs/zero",[])?
+        std.sys.Fs.write("src/data",[0,1,255])?
+        let tree=decode_tree(prepare("src")?)?
+        assert tree.items.len()==4
+        assert tree.total==3
+        folder("copy",true)?
+        let previous=baseline("copy","unused")?
+        let wanted=plan("copy",tree,previous)?
+        assert std.sys.Fs.stat("copy/docs/empty")?.kind==.Dir
+        for i in 0..tree.items.len() {
+            let item=tree.items[i]
+            if item.size==DIRECTORY {assert wanted[i]==0;continue}
+            assert wanted[i]==1
+            let data=std.sys.Fs.read("src/${item.name}")?
+            publish("copy/${item.name}",data)?
+        }
+        let again=plan("copy",tree,previous)?
+        for flag in again {assert flag==0}
+    }
+}
+
+test "folders: only replace the previous peer's unchanged version" {
+    provide {std.sys.MemFs,Box} {
+        let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        folder("copy",true)?
+        publish("copy/data",[1])?
+        let index=prepare("copy")?
+        let state=std.bytes.Bytes.new()
+        state.push_str(key)
+        state.push_bytes(index)
+        publish("copy/.portal-sync",state)?
+        let previous=baseline("copy",key)?
+        let incoming=Item {name:"data",size:1,hash:fingerprint([2])?}
+        assert needs_file("copy/data",incoming,previous)?
+        publish("copy/data",[3])?
+        let blocked=try {let _=needs_file("copy/data",incoming,previous)?;false} catch {SyncError {..}=>true,_=>?}
+        assert blocked
+        assert (std.sys.Fs.read("copy/data")?)[0]==3
+        let denied=try {let _=baseline("copy","other")?;false} catch {SyncError {..}=>true,_=>?}
+        assert denied
+    }
+}
+
+test "folders: refuse symlinks in the destination and skip them on send" {
+    provide {std.sys.MemFs,Box} {
+        std.sys.Fs.make_dir_all("outside")?
+        std.sys.Fs.make_dir_all("root")?
+        std.sys.Fs.write("outside/private",[1])?
+        std.sys.Fs.symlink("../outside","root/sub")?
+        std.sys.Fs.symlink("../outside/private","root/file")?
+        assert decode_tree(prepare("root")?)?.items.is_empty()
+        assert (local_path("root","sub/private") ?? "")==""
+        let item=Item {name:"file",size:1,hash:fingerprint([2])?}
+        let old=Map.new<str,str>()
+        old.insert("file",fingerprint([1])?)
+        assert !(needs_file("root/file",item,old) ?? false)
+    }
+}
+
+test "folders: a local edit to a skipped file prevents committing the index" {
+    provide {std.sys.MemFs,Box} {
+        folder("dir",true)?
+        publish("dir/a",[1])?
+        let tree=decode_tree(prepare("dir")?)?
+        verify_tree("dir",tree)?
+        publish("dir/a",[2])?
+        let failed=try {verify_tree("dir",tree)?;false} catch {SyncError {..}=>true,_=>?}
+        assert failed
+    }
+}
+
+test "folders: bounded packet consumption resets the receive buffer" {
+    provide {Dht,std.sys.Clock.Fixed} {
+        let ctx=Dht.alloc(1,DATA+SYNC_CAP)
+        assert ctx!=0
+        defer Dht.free(ctx)
+        let link=Link {ev:0,ctx,deadline:0}
+        let b=std.bytes.Bytes.new()
+        b.push_u32_be(BLOCK)
+        b.push_u32_be(2)
+        b.push_bytes([1,2])
+        let _=Dht.write(ctx+DATA,b,b.len())
+        put(ctx,RECEIVED,b.len())
+        assert (try take_packet(link,ACK,2)).is_err()
+        assert (try take_packet(link,BLOCK,1)).is_err()
+        put(ctx,RECEIVED,b.len()+1)
+        assert (try take_packet(link,BLOCK,2)).is_err()
+        put(ctx,RECEIVED,b.len())
+        let chunk=take_packet(link,BLOCK,2)?
+        assert chunk.len()==2 && chunk[0]==1 && chunk[1]==2
+        assert get(ctx,RECEIVED)==0
+    }
+}

@@ -2,7 +2,7 @@
 
 **Hosts** run one precompiled `portal` binary. It can check a direct connection once or keep listening in the foreground for a specific peer. **Developers** use [`./portal-dev`](#develop) in a source checkout to set up libraries, run tests and build that binary.
 
-Peers find each other over the public HyperDHT network and check each other's public keys. Each session exchanges 64 numbered requests and replies. No account or developer toolchain is required on a host.
+Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [one-way folder sync](#sync-a-folder) between two peers. No account or developer toolchain is required on a host.
 
 ## Install
 
@@ -53,7 +53,35 @@ In direct mode the command fails if the transport reports a data-relay attempt. 
 
 On A, run `portal daemon PUBLIC_KEY_OF_B` instead of `portal listen PUBLIC_KEY_OF_B`. Wait for `LISTENING` before each dial from B. The daemon accepts one session at a time, then advertises again using the same identity. Stop it with Ctrl+C. It runs in the foreground and is never installed as a startup service. Use a fixed private working directory if you run it under a supervisor.
 
-The host CLI performs connectivity checks only. It provides no remote shell, file transfers or tunnel.
+The v0.3.0 installers provide connectivity checks only. For folder sync and relay checks, use the [source build](#develop) on both peers.
+
+## Sync a folder
+
+Use the new `portal` executable on both machines. Each command handles one snapshot and exits. The sender only offers files to the receiver whose public key you specify. The receiver chooses the local destination. Both use a direct, encrypted HyperDHT connection.
+
+1. Run `portal id` in a private working directory on each machine and exchange the public keys as described above. Keep using those same working directories. Use a separate folder for the data.
+2. On A, replace `PUBLIC_KEY_OF_B` with B's 64-character public key and start the share.
+
+   ```sh
+   portal share PUBLIC_KEY_OF_B ./projects
+   ```
+
+3. After A prints `LISTENING`, run this on B using A's public key. Portal creates the destination folder if its parent exists.
+
+   ```sh
+   portal sync PUBLIC_KEY_OF_A ./projects-copy
+   ```
+
+4. Look for matching session fingerprints, the `SYNC` summary and `PASS` on both sides. Repeat both commands to update the copy. With identical files you should see `files=0` and `bytes=0`. Bytes count file contents only. Peers still exchange the index and requests.
+
+### What gets copied
+
+- Regular files and directories, including empty ones. File permissions, timestamps and ownership stay local. Dot-prefixed entries (including `.peer-seed` and `.git`), entries flagged hidden on the sender, symlinks and special files are skipped. Hard-linked source files are refused. Review the visible files before sharing, since Portal does not use ignore files.
+- B compares BLAKE2b-256 hashes and requests only missing or changed files. Each changed file is sent in full in blocks of up to 256 KiB, verified and atomically replaced. B saves the sender key and verified index in `.portal-sync` inside the copy. Keep that file for subsequent runs.
+- Files removed on A stay on B. A missing file on B is restored. If B already has different content that doesn't match the previous sync, the run stops. Move the local version aside to keep it and retry. A different sender requires a separate destination.
+- Use private, stable directories on both machines. Avoid concurrent writers and untrusted local access. The operation is atomic per file. If interrupted, completed files and directories remain. Repeat both commands to pick up missing files.
+
+This first version supports direct connections only. It runs on demand, with no background watcher, automatic deletions or two-way merge. Limits per snapshot are 4,096 entries, 16 MiB per file, 256 MiB total file contents and a 2 MiB index. Relative paths are UTF-8 with up to 32 components and 1,024 bytes. Portable naming rules reject case collisions, traversal and Windows device names. The transfer has a 15-minute budget and a 30-second timeout per frame.
 
 ## Relay a connection check
 
@@ -120,4 +148,4 @@ cd portal
 
 To build directly after setup, run `blood build --release -o portal` (Windows output `portal.exe`). The developer CLI stays in the repository.
 
-Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. Update [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.
+Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. The [folder code](src/folder.blood) handles scanning and conflict checks. The [transfer protocol](src/sync.blood) uses the same pinned stream. Update [folder_tests.blood](src/folder_tests.blood) and [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.

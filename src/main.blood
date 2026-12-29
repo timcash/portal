@@ -61,10 +61,16 @@ priv fn send(ctx:u64,w:u32) -> bool needs {Dht} {
     get(ctx,CLOSED)==0 && Dht.send(get(ctx,STREAM),b,4)>=0
 }
 
-priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sys.Clock,std.sys.Stdio} {
+priv struct Request {
+    role:str, remote:str, via:str, root:str, source:std.bytes.Bytes
+}
+
+priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request) -> u8
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let role=req.role
     let start=std.sys.Clock.now()
     let end=start+BUDGET
-    let dial=role=="dial"
+    let dial=role=="dial" || role=="sync"
     if Dht.bind(d,0)!=0 {return 10}
     if dial {
         if Dht.connect(d,ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {return 11}
@@ -85,6 +91,7 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sy
     let ms=(std.sys.Clock.now()-start)/1000000
     std.sys.Stdio.write_out("OPEN $role session ${hex(hash)} since_start_ms $ms\n") ?? return 17
     if Dht.attempts(d)!=0 {return 18}
+    if req.root!="" {return sync_session(ev,d,ctx,req)}
     if dial {
         if !receive(ev,ctx,0,READY,end) {return 19}
     } else if !send(ctx,READY) {return 20}
@@ -111,13 +118,16 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sy
     0
 }
 
-priv fn run(role:str,remote:str,via:str,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Clock} {
+priv fn run(req:Request,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Clock,std.sys.Fs} {
+    let role=req.role
+    let remote=req.remote
+    let via=req.via
     let opts=Options {}
     for i in 0..32 {opts.seed[i]=seed[i]}
     let ev=Dht.event_loop()
     let d=Dht.create(ev,opts)
     if d==0 {return 2}
-    let cap=if via=="" {LIMIT} else {RELAY_LIMIT}
+    let cap=if req.root!="" {SYNC_CAP} else if via=="" {LIMIT} else {RELAY_LIMIT}
     let ctx=Dht.alloc(if role=="relay" {2} else {1},DATA+cap)
     defer {
         Dht.destroy(d,0,0)
@@ -157,7 +167,7 @@ priv fn run(role:str,remote:str,via:str,seed:[u8]) -> u8 needs {Dht,Box,std.sys.
         result=via_session(ev,d,ctx,pair,pin,route,role)
     } else {
         let _=Dht.write(ctx+PIN,pin,32)
-        result=session(ev,d,ctx,pair,role)
+        result=session(ev,d,ctx,pair,req)
     }
     if result!=0 {
         let error=get(ctx,ERROR)
@@ -172,12 +182,15 @@ priv fn run(role:str,remote:str,via:str,seed:[u8]) -> u8 needs {Dht,Box,std.sys.
 
 // Only retry lookup/path setup failures. Never replay any part of an opened session.
 priv fn retryable(role:str,code:u64,stream:u64) -> bool {
-    role=="dial" && stream==0 && (code==102 || code==105 || code==106)
+    (role=="dial" || role=="sync") && stream==0 && (code==102 || code==105 || code==106)
 }
 
 
 priv fn request_ok(a:[str]) -> bool {
     if a.len()==1 {return a[0]=="id"}
+    if a.len()==3 && (a[0]=="share" || a[0]=="sync") {
+        return valid_key(a[1]) && a[2]!="" && !a[2].starts_with("-")
+    }
     if a.len()==3 && a[0]=="relay" {return distinct_keys(a[1],a[2])}
     if a.len()!=2 && a.len()!=4 {return false}
     if a[0]!="listen" && a[0]!="dial" && a[0]!="daemon" {return false}
@@ -189,11 +202,11 @@ pub fn main() -> u8 {
     provide {std.sys.Host} {
         let a=std.os.args()
         if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
-            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
+            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal share KEY DIR      Offer one folder snapshot to KEY (direct)\nportal sync KEY DIR       Pull changed files from KEY into DIR (direct)\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
             return 0
         }
         if !request_ok(a) {
-            std.sys.Stdio.eprintln("usage: portal id | relay A B | (listen|dial|daemon) KEY [--via RELAY_KEY]")
+            std.sys.Stdio.eprintln("usage: portal id | (share|sync) KEY DIR | relay A B | (listen|dial|daemon) KEY [--via RELAY_KEY]")
             return 1
         }
         let seed=identity()
@@ -204,13 +217,24 @@ pub fn main() -> u8 {
         let role=a[0]
         let key=if role=="id" {""} else {a[1]}
         let via=if role=="relay" {a[2]} else if a.len()==4 {a[3]} else {""}
+        let root=if role=="sync" || role=="share" {a[2]} else {""}
+        let source=std.bytes.Bytes.new()
+        if role=="share" {
+            provide {Box} {
+                source=try {prepare(root)?} catch {
+                    SyncError {message}=>{std.sys.Stdio.eprintln(message);return 40},
+                    std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Filesystem error at $path ($kind)");return 41}
+                }
+            }
+        }
+        let req=Request {role:role.clone(),remote:key.clone(),via:via.clone(),root:root.clone(),source}
         while true {
-            let result=provide {Dht,Box} {run(role,key,via,seed)}
+            let result=provide {Dht,Box} {run(req,seed)}
             if result==30 {
                 std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
                 provide {Dht,Box} {
                     Dht.sleep(if via!="" {2500} else {500})
-                    result=run(role,key,via,seed)
+                    result=run(req,seed)
                 }
             }
             if result==5 {std.sys.Stdio.eprintln("Use the other machine's public key")}

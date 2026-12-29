@@ -1,0 +1,157 @@
+namespace portal
+
+// One request or response at a time. A frame is a type, a big-endian
+// payload length and that many bytes. Never trust a peer's allocation size.
+priv const SYNC_CAP:u64=MAX_INDEX+8
+priv const CHUNK:u64=256*1024
+priv const PULL:u32=0x50554c31
+priv const INDEX:u32=0x49445831
+priv const WANT:u32=0x574e5431
+priv const BLOCK:u32=0x424c4b31
+priv const ACK:u32=0x41434b31
+priv const FINISH:u32=0x46494e31
+priv const SAVED:u32=0x53415631
+@derive(Copy)
+priv struct Link { ev:u64, ctx:u64, deadline:u64 }
+@derive(Copy)
+priv struct Stats { files:u64=0, skipped:u64=0, bytes:u64=0 }
+
+priv fn packet(link:Link,tag:u32,payload:[u8]) needs {Dht} fails {SyncError} {
+    let b=std.bytes.Bytes.with_capacity(8+payload.len())
+    b.push_u32_be(tag)
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(payload)
+    if get(link.ctx,CLOSED)!=0 || Dht.send(get(link.ctx,STREAM),b,b.len())<0 {
+        fail SyncError {message:"Send failed"}
+    }
+}
+
+priv fn take_packet(link:Link,tag:u32,max:u64) -> Vec<u8> needs {Dht,std.sys.Clock} fails {SyncError} {
+    let end=std.num.min(link.deadline,std.sys.Clock.now()+30000000000)
+    let ctx=link.ctx
+    if !await_event(link.ev,ctx,RECEIVED,8,end) {fail SyncError {message:"Peer closed or timed out"}}
+    let hdr:[u8;8]=[0;8]
+    let _=Dht.read(mut hdr,ctx+DATA,8)
+    let n=std.bytes.load_u32_be(hdr,4).to_u64()
+    if !matches(hdr,0,tag) || n>max || n>MAX_INDEX {fail SyncError {message:"Unexpected sync frame"}}
+    if !await_event(link.ev,ctx,RECEIVED,n+8,end) || get(ctx,RECEIVED)!=n+8 {
+        fail SyncError {message:"Incomplete or excess data"}
+    }
+    let payload=Vec.filled<u8>(n,0)
+    if n>0 {let _=Dht.read(mut payload,ctx+DATA+8,n)}
+    put(ctx,RECEIVED,0)
+    payload
+}
+
+priv fn verify_file(item:Item,data:[u8]) needs {Box} fails {SyncError} {
+    if data.len()!=item.size || fingerprint(data)?!=item.hash {
+        fail SyncError {message:"File changed or verification failed for ${item.name}"}
+    }
+}
+
+priv fn send_file(link:Link,root:str,item:Item) needs {Dht,Box,std.sys.Clock,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let path=local_path(root,item.name)?
+    let data=std.sys.Fs.read_regular_bounded_nofollow(path,item.size)?
+    verify_file(item,data)?
+    let at:u64=0
+    while true {
+        let end=std.num.min(at+CHUNK,item.size)
+        packet(link,BLOCK,data.view_of()[at..end])?
+        let _=take_packet(link,ACK,0)?
+        if end==item.size {break}
+        at=end
+    }
+}
+
+priv fn fetch_file(link:Link,root:str,item:Item,previous:Map<str,str>) needs {Dht,Box,std.sys.Clock,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let data=std.bytes.Bytes.with_capacity(item.size)
+    while true {
+        let n=std.num.min(CHUNK,item.size-data.len())
+        let chunk=take_packet(link,BLOCK,n)?
+        if chunk.len()!=n {fail SyncError {message:"Short block"}}
+        data.push_bytes(chunk)
+        if data.len()==item.size {break}
+        packet(link,ACK,[])?
+    }
+    verify_file(item,data)?
+    let path=local_path(root,item.name)?
+    if needs_file(path,item,previous)? {publish(path,data)?}
+    packet(link,ACK,[])?
+}
+
+priv fn transfer(link:Link,req:Request) -> Stats
+    needs {Dht,Box,std.sys.Clock,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let share=req.role=="share"
+    let root=req.root
+    let key=req.remote
+    let previous=Map.new<str,str>()
+    let index=std.bytes.Bytes.new()
+    if share {
+        let _=take_packet(link,PULL,0)?
+        index.push_bytes(req.source)
+        packet(link,INDEX,req.source)?
+    } else {
+        folder(root,true)?
+        previous=baseline(root,key)?
+        packet(link,PULL,[])?
+        index.push_bytes(take_packet(link,INDEX,MAX_INDEX)?)
+    }
+    let tree=decode_tree(index)?
+    let wanted=Vec.new<u8>()
+    if share {
+        wanted=take_packet(link,WANT,tree.items.len())?
+        if wanted.len()!=tree.items.len() {fail SyncError {message:"Incomplete file request"}}
+    } else {
+        wanted=plan(root,tree,previous)?
+        packet(link,WANT,wanted)?
+    }
+    let stats=Stats {}
+    for i in 0..tree.items.len() {
+        let item=tree.items[i]
+        if wanted[i]==0 {
+            if item.size!=DIRECTORY {stats.skipped+=1}
+            continue
+        }
+        if wanted[i]!=1 || item.size==DIRECTORY {fail SyncError {message:"Invalid file request"}}
+        if share {send_file(link,root,item)?}
+        else {fetch_file(link,root,item,previous)?}
+        stats.files+=1
+        stats.bytes+=item.size
+    }
+    if share {
+        packet(link,FINISH,[])?
+        let _=take_packet(link,SAVED,0)?
+        if get(link.ctx,CLOSED)==0 {Dht.close(get(link.ctx,STREAM))}
+    } else {
+        let _=take_packet(link,FINISH,0)?
+        verify_tree(root,tree)?
+        let state=std.bytes.Bytes.new()
+        state.push_str(key)
+        state.push_bytes(index)
+        folder(root,false)?
+        publish(std.path.join(root,STATE),state)?
+        packet(link,SAVED,[])?
+    }
+    stats
+}
+
+priv fn prepare(root:str) -> std.bytes.Bytes needs {std.sys.Fs,Box} fails {SyncError,std.sys.IoError} {
+    let tree=Tree {items:[]}
+    scan(root,"",mut tree)?
+    let index=encode_tree(tree)?
+    let _=decode_tree(index)?
+    index
+}
+
+priv fn sync_session(ev:u64,d:u64,ctx:u64,req:Request) -> u8
+    needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let link=Link {ev,ctx,deadline:std.sys.Clock.now()+900000000000}
+    let stats=try {transfer(link,req)?} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);return 40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Filesystem error at $path ($kind)");return 41}
+    }
+    if !await_event(ev,ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {return 24}
+    if Dht.attempts(d)!=0 || Dht.relayed(d)!=0 {return 27}
+    std.sys.Stdio.write_out("SYNC files=${stats.files} skipped=${stats.skipped} bytes=${stats.bytes}\n") ?? return 28
+    0
+}

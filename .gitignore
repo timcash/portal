@@ -9,3 +9,5 @@ vendor/
 
 /portal
 /portal.exe
+
+.portal-sync

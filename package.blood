@@ -1,0 +1,12 @@
+Package {
+    name: "peer"
+    src: "src"
+    entry: "peer.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
+    ffi: Ffi {
+        macos: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","c++"], frameworks: ["CoreFoundation","CoreServices","IOKit","Security"] }
+        linux: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","peer_cpp","m","pthread","dl","rt"] }
+        windows: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht_static", "udx", "libsodium", "libuv", "bcrypt", "crypt32", "vcruntime", "msvcprt", "ws2_32", "iphlpapi", "userenv", "advapi32", "psapi", "shell32", "ole32", "dbghelp", "user32"] }
+        symbols: ["hyperdht_*","uv_*","peer_*","calloc","free","memcpy","memcmp"]
+    }
+}

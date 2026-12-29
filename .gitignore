@@ -1,0 +1,8 @@
+.peer-seed
+.blood/
+vendor/
+/peer
+/peer.exe
+*.pdb
+*.dll
+.DS_Store

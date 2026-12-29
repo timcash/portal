@@ -1,0 +1,76 @@
+namespace peer
+
+test "peer: enforce exactly 32 bytes of lowercase public key" {
+    let half = "0123456789abcdef0123456789abcdef"
+    assert valid_key("$half$half")
+    assert !valid_key("$half")
+    assert !valid_key("$half$half ")
+    assert !valid_key("${half}0123456789abcdef0123456789abcdeG")
+}
+
+test "peer: preserve leading zeros and high bits in session identifiers" {
+    assert hex([0, 1, 10, 26, 255]) == "00010a1aff"
+}
+
+test "peer: reject a partial frame at every boundary" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(word(0, false))
+    for n in 0..4 { assert !matches(b.view_of()[0..n], 0, word(0, false)) }
+    assert !matches(b, 5, 0)
+}
+
+test "peer: read coalesced big endian pings at a nonzero offset" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(76)
+    for i in 0..ROUNDS { b.push_u32_be(word(i, false)) }
+    for i in 0..ROUNDS {
+        assert matches(b, 1 + i * 4, 0x42540000 + i.to_u32())
+    }
+}
+
+test "peer: reject out of sequence and replayed replies" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x42550002)
+    assert matches(b, 0, word(2, true))
+    assert !matches(b, 0, word(1, true))
+    assert !matches(b, 0, word(3, true))
+}
+
+test "peer: a ping cannot acknowledge itself" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(word(0, false))
+    assert !matches(b, 0, word(0, true))
+}
+
+test "peer: ready frame is distinct from every timed request and reply" {
+    for i in 0..ROUNDS {
+        assert READY != word(i, false)
+        assert READY != word(i, true)
+    }
+}
+
+test "peer: limit retry to the dialer before session establishment" {
+    let codes:[u64;3]=[102,105,106]
+    for code in codes {
+        assert retryable("dial",code,0)
+        assert !retryable("listen",code,0)
+        assert !retryable("dial",code,1)
+    }
+    assert !retryable("dial",103,0)
+}
+
+test "peer: reject a different public key before opening the stream" {
+    provide {Dht} {
+        let ctx=Dht.alloc(1,DATA+LIMIT)
+        assert ctx!=0
+        defer Dht.free(ctx)
+        let a:[u8;32]=[1;32]
+        let _=Dht.write(ctx+PIN,a,32)
+        let b:[u8;32]=[2;32]
+        let _=Dht.write(ctx+DATA,b,32)
+        assert !admitted(ctx+DATA,ctx)
+        assert admitted(ctx+PIN,ctx)
+        put(ctx,STREAM,1)
+        assert !admitted(ctx+PIN,ctx)
+    }
+}

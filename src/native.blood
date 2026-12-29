@@ -1,0 +1,120 @@
+namespace peer
+
+// hyperdht-cpp 0.7.0. Native pointers and size_t are 64 bits on both targets.
+@repr(C) priv struct Options {
+    port:u16=0, ephemeral:i32=1, bootstrap:i32=1, keep_alive:u64=std.u64.MAX
+    seed:[u8;32]=[0;32], seeded:i32=1, pad:u32=0
+    host:u64=0, nodes:u64=0, count:u64=0
+}
+
+priv extern service Dht {
+    fn event_loop() -> u64 = "uv_default_loop"
+    fn run(event_loop:u64,mode:i32) -> i32 = "uv_run"
+    fn sleep(ms:u32) = "uv_sleep"
+    fn create(event_loop:u64,opts:Options) -> u64 = "hyperdht_create"
+    fn keys(dht:u64,@ptr mut pair:[u8]) = "hyperdht_default_keypair"
+    fn wipe(@ptr mut pair:[u8]) = "hyperdht_keypair_zero"
+    fn bind(dht:u64,port:u16) -> i32 = "hyperdht_bind"
+    fn server(dht:u64) -> u64 = "hyperdht_server_create"
+    fn firewall(s:u64,callback:u64,ctx:u64) = "hyperdht_server_set_firewall"
+    fn listening(s:u64,callback:u64,ctx:u64) = "hyperdht_server_on_listening"
+    fn listen(s:u64,@ptr pair:[u8],callback:u64,ctx:u64) -> i32 = "hyperdht_server_listen"
+    fn connect(dht:u64,pin:u64,callback:u64,ctx:u64) -> i32 = "hyperdht_connect"
+    fn stream(dht:u64,conn:u64,on_open:u64,on_data:u64,on_close:u64,ctx:u64) -> u64 = "hyperdht_stream_open"
+    fn send(s:u64,@ptr bytes:[u8],len:u64) -> i32 = "hyperdht_stream_write"
+    fn close(s:u64) = "hyperdht_stream_close"
+    fn attempts(dht:u64) -> i32 = "hyperdht_relay_stats_attempts"
+    fn relayed(dht:u64) -> i32 = "hyperdht_relay_stats_successes"
+    fn consistent(dht:u64) -> i32 = "hyperdht_punch_stats_consistent"
+    fn random_punch(dht:u64) -> i32 = "hyperdht_punch_stats_random"
+    fn destroy(dht:u64,cb:u64,ctx:u64) = "hyperdht_destroy"
+    fn release(dht:u64) = "hyperdht_free"
+    fn alloc(n:u64,size:u64) -> u64 = "calloc"
+    fn free(p:u64) = "free"
+    fn same(a:u64,b:u64,n:u64) -> i32 = "memcmp"
+    fn read(@ptr mut dst:[u8],src:u64,len:u64) -> u64 = "memcpy"
+    fn write(dst:u64,@ptr src:[u8],len:u64) -> u64 = "memcpy"
+    fn copy(dst:u64,src:u64,len:u64) -> u64 = "memcpy"
+    fn get(@ptr mut dst:[u64],src:u64,len:u64) -> u64 = "memcpy"
+    fn put(dst:u64,@ptr src:[u64],len:u64) -> u64 = "memcpy"
+    @c_symbol("peer_filter") fn filter_cb() -> std.ffi.CFn<fn(u64,u64,u16,u64)->i32>
+    @c_symbol("peer_listening") fn ready_cb() -> std.ffi.CFn<fn(u64)->()>
+    @c_symbol("peer_dial") fn dial_cb() -> std.ffi.CFn<fn(i32,u64,u64)->()>
+    @c_symbol("peer_accept") fn accept_cb() -> std.ffi.CFn<fn(u64,u64)->()>
+    @c_symbol("peer_open") fn open_cb() -> std.ffi.CFn<fn(u64)->()>
+    @c_symbol("peer_data") fn data_cb() -> std.ffi.CFn<fn(u64,u64,u64)->()>
+    @c_symbol("peer_close") fn close_cb() -> std.ffi.CFn<fn(u64)->()>
+}
+
+// Single-threaded context retained until uv_run has drained every callback.
+// Bytes 0..64 hold eight aligned words, then a pin, fingerprint and bounded transcript.
+priv const NODE:u64=0
+priv const STREAM:u64=8
+priv const LISTENING:u64=16
+priv const OPEN:u64=24
+priv const CLOSED:u64=32
+priv const ERROR:u64=40
+priv const RECEIVED:u64=48
+priv const DENIED:u64=56
+priv const PIN:u64=64
+priv const HASH:u64=96
+priv const DATA:u64=104
+priv const LIMIT:u64=4*(ROUNDS+1)
+
+priv fn get(p:u64,field:u64) -> u64 needs {Dht} {
+    let v:[u64;1]=[0]
+    let _=Dht.get(mut v,p+field,8)
+    v[0]
+}
+priv fn put(p:u64,field:u64,value:u64) needs {Dht} {
+    let _=Dht.put(p+field,[value],8)
+}
+priv fn admitted(pk:u64,ctx:u64) -> bool needs {Dht} {
+    pk!=0 && get(ctx,STREAM)==0 && Dht.same(ctx+PIN,pk,32)==0
+}
+
+@c_fn("peer_filter")
+pub fn filter_peer(pk:u64,_host:u64,_port:u16,ctx:u64) -> i32 {
+    provide {Dht} {
+        if admitted(pk,ctx) {return 0}
+        put(ctx,DENIED,1)
+        1
+    }
+}
+@c_fn("peer_listening")
+pub fn on_listening(ctx:u64) { provide {Dht} {put(ctx,LISTENING,1)} }
+@c_fn("peer_open")
+pub fn on_open(ctx:u64) { provide {Dht} {put(ctx,OPEN,1)} }
+@c_fn("peer_close")
+pub fn on_close(ctx:u64) { provide {Dht} {put(ctx,CLOSED,1)} }
+
+@c_fn("peer_data")
+pub fn on_data(src:u64,n:u64,ctx:u64) {
+    provide {Dht} {
+        let pos=get(ctx,RECEIVED)
+        if src==0 || pos>LIMIT || n>LIMIT-pos {put(ctx,ERROR,2); return}
+        let _=Dht.copy(ctx+DATA+pos,src,n)
+        put(ctx,RECEIVED,pos+n)
+    }
+}
+
+// In the pinned ABI, the connection starts with the remote key followed by
+// two traffic keys. Copy only the first 8 bytes of the handshake hash at +96.
+// Taking stream ownership here is mandatory before the callback returns.
+priv fn attach(conn:u64,ctx:u64) needs {Dht} {
+    if !admitted(conn,ctx) {put(ctx,ERROR,3); return}
+    let _=Dht.copy(ctx+HASH,conn+96,8)
+    let s=Dht.stream(get(ctx,NODE),conn,Dht.open_cb().raw(),Dht.data_cb().raw(),Dht.close_cb().raw(),ctx)
+    if s==0 {put(ctx,ERROR,4); return}
+    put(ctx,STREAM,s)
+}
+@c_fn("peer_accept")
+pub fn on_accept(conn:u64,ctx:u64) {provide {Dht} {attach(conn,ctx)}}
+
+@c_fn("peer_dial")
+pub fn on_dial(err:i32,conn:u64,ctx:u64) {
+    provide {Dht} {
+        if err!=0 {put(ctx,ERROR,100+err.to_i64().abs().to_u64()); return}
+        attach(conn,ctx)
+    }
+}

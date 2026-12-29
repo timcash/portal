@@ -1,0 +1,172 @@
+namespace peer
+
+priv const ROUNDS: u64 = 64
+priv const BUDGET: u64 = 90000000000
+priv const READY: u32 = 0x425400ff
+priv const IDLE: u64 = 10000000000
+priv fn valid_key(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for b in std.bytes.of_str(s) {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn word(i: u64, reply: bool) -> u32 {
+    (if reply { 0x42550000 } else { 0x42540000 }) + i.to_u32()
+}
+
+priv fn matches(data: [u8], at: u64, expected: u32) -> bool {
+    at <= data.len() && data.len() - at >= 4 && std.bytes.load_u32_be(data, at) == expected
+}
+
+priv fn identity() -> Vec<u8> needs { std.sys.Fs, std.sys.Random } {
+    let path = ".peer-seed"
+    if !(std.sys.Fs.exists(path) ?? return []) {
+        let seed = std.sys.Random.bytes(32) ?? return []
+        std.sys.Fs.write(path, seed) ?? return []
+    }
+    std.sys.Fs.read(path) ?? []
+}
+
+priv fn await_event(ev:u64,ctx:u64,field:u64,n:u64,deadline:u64) -> bool needs {Dht,std.sys.Clock} {
+    while get(ctx,field)<n {
+        if get(ctx,CLOSED)!=0 || get(ctx,ERROR)!=0 || std.sys.Clock.now()>=deadline {return false}
+        let _=Dht.run(ev,2) // UV_RUN_NOWAIT
+        if get(ctx,field)<n {Dht.sleep(1)}
+    }
+    get(ctx,ERROR)==0
+}
+priv fn receive(ev:u64,ctx:u64,pos:u64,expected:u32,end:u64) -> bool needs {Dht,std.sys.Clock} {
+    let idle=std.sys.Clock.now()+IDLE
+    if !await_event(ev,ctx,RECEIVED,pos+4,if end<idle {end} else {idle}) {return false}
+    let b:[u8;4]=[0;4]
+    let _=Dht.read(mut b,ctx+DATA+pos,4)
+    matches(b,0,expected)
+}
+priv fn send(ctx:u64,w:u32) -> bool needs {Dht} {
+    let b=std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(w)
+    get(ctx,CLOSED)==0 && Dht.send(get(ctx,STREAM),b,4)>=0
+}
+
+priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sys.Clock,std.sys.Stdio} {
+    let start=std.sys.Clock.now()
+    let end=start+BUDGET
+    let dial=role=="dial"
+    if Dht.bind(d,0)!=0 {return 10}
+    if dial {
+        if Dht.connect(d,ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {return 11}
+    } else {
+        let s=Dht.server(d)
+        if s==0 {return 12}
+        Dht.firewall(s,Dht.filter_cb().raw(),ctx)
+        Dht.listening(s,Dht.ready_cb().raw(),ctx)
+        if Dht.listen(s,pair,Dht.accept_cb().raw(),ctx)!=0 {return 13}
+        if !await_event(ev,ctx,LISTENING,1,end) {return 14}
+        std.sys.Stdio.write_out("LISTENING\n") ?? return 15
+    }
+    if !await_event(ev,ctx,OPEN,1,end) {return 16}
+    let hash:[u8;8]=[0;8]
+    let _=Dht.read(mut hash,ctx+HASH,8)
+    let ms=(std.sys.Clock.now()-start)/1000000
+    std.sys.Stdio.write_out("OPEN $role session ${hex(hash)} since_start_ms $ms\n") ?? return 17
+    if Dht.attempts(d)!=0 {return 18}
+    if dial {
+        if !receive(ev,ctx,0,READY,end) {return 19}
+    } else if !send(ctx,READY) {return 20}
+
+    let first=std.sys.Clock.now()
+    let base:u64=if dial {4} else {0}
+    for i in 0..ROUNDS {
+        if dial && !send(ctx,word(i,false)) {return 21}
+        if !receive(ev,ctx,base+i*4,word(i,dial),end) {
+            std.sys.Stdio.eprintln("invalid or missing frame $i")
+            return 22
+        }
+        if !dial && !send(ctx,word(i,true)) {return 23}
+    }
+    let elapsed=(std.sys.Clock.now()-first)/1000000
+    if dial && get(ctx,CLOSED)==0 { Dht.close(get(ctx,STREAM)) }
+    if !await_event(ev,ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {return 24}
+    if get(ctx,RECEIVED)!=base+4*ROUNDS {return 25}
+    let attempts=Dht.attempts(d)
+    let relays=Dht.relayed(d)
+    std.sys.Stdio.write_out("TRACE consistent=${Dht.consistent(d)} random=${Dht.random_punch(d)} relay_attempts=$attempts relay_successes=$relays rejected_pin=${get(ctx,DENIED)}\n") ?? return 26
+    if attempts!=0 || relays!=0 {return 27}
+    std.sys.Stdio.write_out("CHECKED $role $ROUNDS exchanges elapsed_ms $elapsed\n") ?? return 28
+    0
+}
+
+priv fn run(role:str,remote:str,seed:[u8]) -> u8 needs {Dht,std.sys.Stdio,std.sys.Clock} {
+    let opts=Options {}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {return 2}
+    let ctx=Dht.alloc(1,DATA+LIMIT)
+    defer {
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+        Dht.free(ctx)
+    }
+    if ctx==0 {return 3}
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    let pk=hex(pair[0..32])
+    if role=="id" {
+        std.sys.Stdio.write_out("$pk\n") ?? return 4
+        return 0
+    }
+    if pk==remote {return 5}
+    let pin=std.bytes.Bytes.new()
+    let _=pin.push_hex_decoded(remote) ?? return 6
+    if pin.len()!=32 {return 6}
+    let _=Dht.write(ctx+PIN,pin,32)
+    put(ctx,NODE,d)
+    let result=session(ev,d,ctx,pair,role)
+    if result!=0 {
+        let error=get(ctx,ERROR)
+        std.sys.Stdio.eprintln("failed stage=$result callback=$error")
+        if get(ctx,STREAM)!=0 && get(ctx,CLOSED)==0 {Dht.close(get(ctx,STREAM))}
+    }
+    if result==16 && retryable(role,get(ctx,ERROR),get(ctx,STREAM)) {return 30}
+    result
+}
+
+// Only retry lookup/path setup failures. Never replay any part of an opened session.
+priv fn retryable(role:str,code:u64,stream:u64) -> bool {
+    role=="dial" && stream==0 && (code==102 || code==105 || code==106)
+}
+
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        let id=a.len()==1 && a[0]=="id"
+        if !id && (a.len()!=2 || (a[0]!="listen" && a[0]!="dial") || !valid_key(a[1])) {
+            std.sys.Stdio.eprintln("usage: peer id | listen KEY | dial KEY")
+            return 1
+        }
+        let seed=identity()
+        if seed.len()!=32 {return 7}
+        let result=provide {Dht} {run(a[0],if id {""} else {a[1]},seed)}
+        if result==30 {
+            std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
+            provide {Dht} {
+                Dht.sleep(500)
+                result=run("dial",a[1],seed)
+            }
+        }
+        if !id && result==0 {std.sys.Stdio.write_out("PASS ${a[0]}\n") ?? return 8}
+        result
+    }
+}

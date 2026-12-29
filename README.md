@@ -1,62 +1,73 @@
-# Link
+# Portal
 
-`peer` is a small command-line tool for testing a direct connection between two machines. The peers find each other through the public HyperDHT network, check each other's public keys, exchange 64 numbered requests and replies, then exit. Each executable embeds the networking libraries. No account or background service is needed.
+**Hosts** run one precompiled `portal` binary. It can check a direct connection once or keep listening in the foreground for a specific peer. **Developers** use [`./portal-dev`](#develop) in a source checkout to set up libraries, run tests and build that binary.
+
+Peers find each other over the public HyperDHT network and check each other's public keys. Each session exchanges 64 numbered requests and replies. No account or developer toolchain is required on a host.
 
 ## Install
 
 On Apple silicon or Linux, run this in a terminal with curl and tar installed.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/timcash/link/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.2.0/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `peer` in `~/.local/bin`. Set `PREFIX` to choose another location. It won't replace a different binary.
+The [installer](install.sh) detects the CPU and OS, verifies the archive's SHA-256 and puts `portal` in `~/.local/bin`. Set `PREFIX` to choose another location. It won't replace a different binary.
 
 | Download | Requirements |
 |---|---|
-| [macOS ARM64](https://github.com/timcash/link/releases/download/v0.1.0/peer-macos-arm64.tar.gz) | Apple silicon, macOS 15 or newer |
-| [Linux x64](https://github.com/timcash/link/releases/download/v0.1.0/peer-linux-x64.tar.gz) | Includes Steam Deck, glibc 2.36+ and libgcc_s |
-| [Linux ARM64](https://github.com/timcash/link/releases/download/v0.1.0/peer-linux-arm64.tar.gz) | glibc 2.36+ and libgcc_s |
-| [Windows x64](https://github.com/timcash/link/releases/download/v0.1.0/peer-windows-x64.zip) | Microsoft Visual C++ x64 runtime |
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-macos-arm64.tar.gz) | Apple silicon, macOS 15 or newer |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-x64.tar.gz) | Includes Steam Deck, glibc 2.36+ and libgcc_s |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-linux-arm64.tar.gz) | glibc 2.36+ and libgcc_s |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.2.0/portal-windows-x64.zip) | Microsoft Visual C++ x64 runtime |
 
-On Windows, extract the ZIP into a private folder and run `.\\peer.exe` there in PowerShell. [Release checksums](https://github.com/timcash/link/releases/download/v0.1.0/SHA256SUMS) cover all downloads.
+On Windows, extract the ZIP into a private folder and run `.\portal.exe` there in PowerShell. [Release checksums](https://github.com/timcash/portal/releases/download/v0.2.0/SHA256SUMS) cover all downloads.
 
 ## Connect two machines
 
 On **each machine**, open a private writable directory. Stay in that directory for the entire test. On macOS or Linux you can use
 
 ```sh
-mkdir -p -m 700 "$HOME/.local/share/link-test"
-cd "$HOME/.local/share/link-test"
-peer id
+mkdir -p -m 700 "$HOME/.local/share/portal-test"
+cd "$HOME/.local/share/portal-test"
+portal id
 ```
 
-On Windows, run `.\\peer.exe id`. The command prints a 64-character public key. Exchange the two public keys through a trusted channel. **Keep the local file `.peer-seed` private.** It contains the unencrypted identity. The working directory determines which identity you use.
+On Windows, run `.\portal.exe id`. The command prints a 64-character public key. Exchange the two public keys through a trusted channel. **Keep the local file `.peer-seed` private.** It contains the unencrypted identity. The working directory determines which identity you use.
 
-1. On A, run `peer listen PUBLIC_KEY_OF_B`. Replace the placeholder with B's key.
-2. Once A prints `LISTENING`, run `peer dial PUBLIC_KEY_OF_A` on B with A's key.
+1. On A, run `portal listen PUBLIC_KEY_OF_B`. Replace the placeholder with B's key.
+2. Once A prints `LISTENING`, run `portal dial PUBLIC_KEY_OF_A` on B with A's key.
 3. Check that both ends print the same `session` fingerprint, `64 exchanges` and `PASS`.
 
 The command fails if the transport reports a data-relay attempt. Discovery and NAT traversal may still contact public infrastructure. If setup times out, check that both peers used the correct keys and that their networks permit UDP. Some NATs and firewalls prevent a direct connection.
 
+### Run the listener as a daemon
+
+On A, run `portal daemon PUBLIC_KEY_OF_B` instead of `portal listen PUBLIC_KEY_OF_B`. Wait for `LISTENING` before each dial from B. The daemon accepts one session at a time, then advertises again using the same identity. Stop it with Ctrl+C. It runs in the foreground and is never installed as a startup service. Use a fixed private working directory if you run it under a supervisor.
+
+The host CLI performs connectivity checks only. It provides no remote shell, file transfers or tunnel.
+
 ## Develop
 
-Install [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.23) 0.0.23 and its native toolchain. On Linux use Clang 16 or newer. Then run
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its native toolchain. Use Clang 16 or newer on Linux. On Windows, use Git Bash with Blood, LLVM and the Windows SDK available.
 
 ```sh
-git clone https://github.com/timcash/link.git
-cd link
-./install.sh --dev
-blood test --release
-blood check
-blood lint
-blood build --release -o peer
-./peer id
+git clone https://github.com/timcash/portal.git
+cd portal
+./portal-dev setup
+./portal-dev verify
+./portal --help
 ```
 
-`--dev` fetches only the matching static libraries and notices into `vendor/`. It leaves an existing vendor directory untouched. On Windows extract the [Windows SDK](https://github.com/timcash/link/releases/download/v0.1.0/peer-sdk-windows-x64.zip) into the checkout so the libraries land in `vendor/lib`. Run the same Blood commands from a developer shell using `-o peer.exe`.
+| Developer command | Purpose |
+|---|---|
+| `./portal-dev setup` | Verify and unpack the platform SDK into `vendor/` once |
+| `./portal-dev test` | Run the release tests |
+| `./portal-dev check` | Run the compiler checks and lint |
+| `./portal-dev build` | Compile the local host executable |
+| `./portal-dev verify` | Run tests, checks, build and a CLI smoke test |
+
+To build directly after setup, run `blood build --release -o portal` (Windows output `portal.exe`). The developer CLI stays in the repository.
 
 Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. Update [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.
-
-This experimental CLI runs one fixed connectivity check per invocation. It doesn't provide a remote shell, file transfer or persistent tunnel.

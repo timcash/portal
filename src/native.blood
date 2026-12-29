@@ -1,6 +1,6 @@
-namespace peer
+namespace portal
 
-// hyperdht-cpp 0.7.0. Native pointers and size_t are 64 bits on both targets.
+// hyperdht-cpp 0.7.0. Native pointers and size_t are 64 bits on all targets.
 @repr(C) priv struct Options {
     port:u16=0, ephemeral:i32=1, bootstrap:i32=1, keep_alive:u64=std.u64.MAX
     seed:[u8;32]=[0;32], seeded:i32=1, pad:u32=0

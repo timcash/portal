@@ -1,4 +1,4 @@
-namespace peer
+namespace portal
 
 priv const ROUNDS: u64 = 64
 priv const BUDGET: u64 = 90000000000
@@ -38,6 +38,11 @@ priv fn identity() -> Vec<u8> needs { std.sys.Fs, std.sys.Random } {
 priv fn await_event(ev:u64,ctx:u64,field:u64,n:u64,deadline:u64) -> bool needs {Dht,std.sys.Clock} {
     while get(ctx,field)<n {
         if get(ctx,CLOSED)!=0 || get(ctx,ERROR)!=0 || std.sys.Clock.now()>=deadline {return false}
+        // A daemon waiting for its next peer can sleep until a libuv event.
+        if deadline==std.u64.MAX {
+            let _=Dht.run(ev,1) // UV_RUN_ONCE
+            continue
+        }
         let _=Dht.run(ev,2) // UV_RUN_NOWAIT
         if get(ctx,field)<n {Dht.sleep(1)}
     }
@@ -72,7 +77,9 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],role:str) -> u8 needs {Dht,std.sy
         if !await_event(ev,ctx,LISTENING,1,end) {return 14}
         std.sys.Stdio.write_out("LISTENING\n") ?? return 15
     }
-    if !await_event(ev,ctx,OPEN,1,end) {return 16}
+    let persistent=role=="daemon"
+    if !await_event(ev,ctx,OPEN,1,if persistent {std.u64.MAX} else {end}) {return 16}
+    if persistent {end=std.sys.Clock.now()+BUDGET}
     let hash:[u8;8]=[0;8]
     let _=Dht.read(mut hash,ctx+HASH,8)
     let ms=(std.sys.Clock.now()-start)/1000000
@@ -148,25 +155,45 @@ priv fn retryable(role:str,code:u64,stream:u64) -> bool {
 }
 
 
+priv fn request_ok(a:[str]) -> bool {
+    if a.len()==1 {return a[0]=="id"}
+    a.len()==2 && (a[0]=="listen" || a[0]=="dial" || a[0]=="daemon") && valid_key(a[1])
+}
+
 pub fn main() -> u8 {
     provide {std.sys.Host} {
         let a=std.os.args()
-        let id=a.len()==1 && a[0]=="id"
-        if !id && (a.len()!=2 || (a[0]!="listen" && a[0]!="dial") || !valid_key(a[1])) {
-            std.sys.Stdio.eprintln("usage: peer id | listen KEY | dial KEY")
+        if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
+            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\n") ?? return 8
+            return 0
+        }
+        if !request_ok(a) {
+            std.sys.Stdio.eprintln("usage: portal id | listen KEY | dial KEY | daemon KEY")
             return 1
         }
         let seed=identity()
-        if seed.len()!=32 {return 7}
-        let result=provide {Dht} {run(a[0],if id {""} else {a[1]},seed)}
-        if result==30 {
-            std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
-            provide {Dht} {
-                Dht.sleep(500)
-                result=run("dial",a[1],seed)
-            }
+        if seed.len()!=32 {
+            std.sys.Stdio.eprintln("Cannot read or create .peer-seed in the working directory")
+            return 7
         }
-        if !id && result==0 {std.sys.Stdio.write_out("PASS ${a[0]}\n") ?? return 8}
-        result
+        let role=a[0]
+        let key=if role=="id" {""} else {a[1]}
+        while true {
+            let result=provide {Dht} {run(role,key,seed)}
+            if result==30 {
+                std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
+                provide {Dht} {
+                    Dht.sleep(500)
+                    result=run(role,key,seed)
+                }
+            }
+            if result==5 {std.sys.Stdio.eprintln("Use the other machine's public key")}
+            if role!="id" && result==0 {std.sys.Stdio.write_out("PASS $role\n") ?? return 8}
+            if role!="daemon" || (result!=0 && result<10) {return result}
+            // Recreate the one-shot listener with the same pinned identity.
+            // Back off after network errors. Never retry a dial after opening.
+            if result!=0 {provide {Dht} {Dht.sleep(2000)}}
+        }
+        0
     }
 }

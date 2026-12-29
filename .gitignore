@@ -6,3 +6,6 @@ vendor/
 *.pdb
 *.dll
 .DS_Store
+
+/portal
+/portal.exe

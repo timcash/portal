@@ -1,6 +1,6 @@
 # Native dependencies
 
-The peer uses [hyperdht-cpp 0.7.0](https://github.com/jjacke13/hyperdht-cpp/releases/tag/v0.7.0) under the GNU Lesser General Public License v3. Each binary archive includes the license texts and dependency notices. The [native sources](https://github.com/timcash/link/releases/download/v0.1.0/native-sources.tar.gz) contain the upstream code and its pinned submodules. The Blood application sources are in [this tag](https://github.com/timcash/link/tree/v0.1.0).
+Portal uses [hyperdht-cpp 0.7.0](https://github.com/jjacke13/hyperdht-cpp/releases/tag/v0.7.0) under the GNU Lesser General Public License v3. Each binary archive includes the license texts and dependency notices. The [native sources](https://github.com/timcash/portal/releases/download/v0.2.0/native-sources.tar.gz) contain the upstream code and its pinned submodules. The Blood application sources are in [this tag](https://github.com/timcash/portal/tree/v0.2.0).
 
 | Library | Upstream revision |
 |---|---|

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Repository-only developer CLI. Run in a POSIX shell or Git Bash.
+set -eu
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+cd "$(dirname "$0")"
+output=portal
+case "$(uname -s)" in MINGW*|MSYS*) output=portal.exe ;; esac
+
+setup() {
+    [ ! -e vendor ] && [ ! -L vendor ] || fail "Move the existing vendor directory aside before reinstalling."
+    ext=tar.gz
+    version=v0.2.0
+    url="https://github.com/timcash/portal/releases/download/$version"
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) platform=macos-arm64 ;;
+        Linux-x86_64) platform=linux-x64 ;;
+        Linux-aarch64|Linux-arm64) platform=linux-arm64 ;;
+        MINGW*-x86_64|MSYS*-x86_64) platform=windows-x64; ext=zip ;;
+        *) fail "Unsupported OS or architecture. See https://github.com/timcash/portal/releases" ;;
+    esac
+    asset=portal-sdk-$platform
+    case "$asset" in
+        portal-sdk-linux-arm64) expected=c9179ce5d10bb97e25371dec7577de1b147891202b597c222db940802059ab04 ;;
+        portal-sdk-linux-x64) expected=d25e7e5304e41342897b723d3fbae24bb84156b1169e05ad1a481329f55b9c4c ;;
+        portal-sdk-macos-arm64) expected=82cf94edeebcfa7977929cb79441cd5a373c9384772ff8399d3acd6e34894619 ;;
+        portal-sdk-windows-x64) expected=3a54d33094843e782ed4376051eac31d60bfdddd004b30cc2763c14d0c4bdde5 ;;
+    esac
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/portal.XXXXXXXX")
+    trap 'rm -r "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url/$asset.$ext" -o "$tmp/archive"
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum <"$tmp/archive")
+    else
+        digest=$(shasum -a 256 <"$tmp/archive")
+    fi
+    [ "${digest%% *}" = "$expected" ] || fail "SHA-256 mismatch for $asset"
+    if [ "$ext" = zip ]; then unzip -q "$tmp/archive" -d "$tmp"
+    else tar -xf "$tmp/archive" -C "$tmp"; fi
+    mv "$tmp/vendor" ./vendor
+    echo "Installed libraries for $platform"
+}
+
+case "${1:-help}" in
+    setup) setup ;;
+    test) blood test --release ;;
+    check) blood check && blood lint ;;
+    build) blood build --release -o "$output" ;;
+    verify)
+        blood test --release
+        blood check
+        blood lint
+        blood build --release -o "$output"
+        "./$output" --help ;;
+    help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify" ;;
+    *) fail "Unknown developer command. See ./portal-dev help" ;;
+esac

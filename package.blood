@@ -1,7 +1,7 @@
 Package {
-    name: "peer"
+    name: "portal"
     src: "src"
-    entry: "peer.main"
+    entry: "portal.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random]
     ffi: Ffi {
         macos: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","c++"], frameworks: ["CoreFoundation","CoreServices","IOKit","Security"] }

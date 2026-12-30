@@ -1,0 +1,104 @@
+namespace portal
+
+test "checkpoint: partial tail, tombstone, snapshots, watch index and complete audit agree" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(5,mut a)?
+        test_writer(6,mut b)?
+        folder(".portal",true)?
+        publish(".peer-seed",a[0..32])?
+        let room=empty_room(hex(a[0..32]))
+        save_room(room)?
+        let j=open_journal()?
+        let offline=empty_room(room.owner)
+        record(mut j.room,a,"+",hex(b[0..32]))?
+        commit_last(mut j)?
+        catch_up(mut offline,j.room)?
+        record(mut offline,b,KV_TOPIC,encode_changes(["put","gone","late"])?)?
+        record(mut j.room,a,KV_TOPIC,encode_changes(["put","gone","first","put","empty",""])?)?
+        commit_last(mut j)?
+        let first=tip_id(j.room,room.owner)
+        record(mut j.room,a,KV_TOPIC,encode_changes(["put","key","hidden","del","gone","put","key","shown"])?)?
+        commit_last(mut j)?
+        write_cache(j)?
+        let hit=open_journal()?
+        assert hit.room.cached.cursor==3
+        assert kv_read(hit.room,["get","empty"])?=="\n"
+        assert kv_read(hit.room,["get","key"])?=="shown\n"
+        assert kv_read(hit.room,["get","gone","--at",first.clone()])?=="first\n"
+        catch_up(mut j.room,offline)?
+        commit_last(mut j)?
+        let resumed=open_journal()?
+        let audited=open_store(false)?
+        assert resumed.room.cached.cursor==3 && resumed.room.events.len()==4
+        assert audited.room.cached.cursor==0
+        assert view_hash(resumed.room)?==view_hash(audited.room)?
+        assert kv_read(resumed.room,["ls"])?==kv_read(audited.room,["ls"])?
+        assert (try kv_read(resumed.room,["get","gone"])).is_err()
+        let api=api_new()
+        assert project(mut api,resumed.room,false)?.is_empty()
+        assert !api.values.contains("gone")
+        record(mut resumed.room,b,"messages","restart")?
+        commit_last(mut resumed)?
+        assert view_hash(open_journal()?.room)?==view_hash(open_store(false)?.room)?
+    }
+}
+
+test "checkpoint: damaged index, wrong local identity and modified committed segment" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let a:[u8;96]=[0;96]
+        test_writer(4,mut a)?
+        folder(".portal",true)?
+        publish(".peer-seed",a[0..32])?
+        save_room(empty_room(hex(a[0..32])))?
+        let j=open_journal()?
+        record(mut j.room,a,"messages","first")?
+        commit_last(mut j)?
+        write_cache(j)?
+        let data=std.sys.Fs.read(CHECKPOINT)?
+        for i in [0u64,47,120,159,160] {
+            let bad=data.clone()
+            bad[i]=bad[i]^1
+            publish(CHECKPOINT,bad)?
+            let recovered=open_journal()?
+            assert recovered.room.cached.cursor==0
+            assert view_hash(j.room)?==view_hash(recovered.room)?
+        }
+        publish(CHECKPOINT,data)?
+        publish(".peer-seed",a[32..64])?
+        assert open_journal()?.room.cached.cursor==0
+        publish(".peer-seed",a[0..32])?
+        assert open_journal()?.room.cached.cursor==1
+        let seg=std.sys.Fs.read(segment_path(0))?
+        seg[seg.len()-1]=seg[seg.len()-1]^1
+        publish(segment_path(0),seg)?
+        assert try {let _=open_journal()?;false} catch {SyncError {..}=>true,_=>?}
+    }
+}
+
+test "checkpoint: missing local seed cannot roll back a committed batch" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let a:[u8;96]=[0;96]
+        test_writer(7,mut a)?
+        folder(".portal",true)?
+        save_room(empty_room(hex(a[0..32])))?
+        let j=open_journal()?
+        let delta=std.bytes.Bytes.new()
+        for i in 0..INTERVAL {
+            record(mut j.room,a,"messages","item $i")?
+            add_record(mut delta,j.room.events[i])
+        }
+        commit_delta(mut j,delta)?
+        assert !std.sys.Fs.exists(CHECKPOINT)?
+        let reopened=open_journal()?
+        assert reopened.room.events.len()==INTERVAL
+        assert view_hash(reopened.room)?==view_hash(j.room)?
+        publish(".peer-seed",a[32..64])?
+        record(mut reopened.room,a,"messages","after recovery")?
+        commit_last(mut reopened)?
+        let restored=open_journal()?
+        assert restored.room.cached.cursor==INTERVAL+1
+        assert view_hash(restored.room)?==view_hash(open_store(false)?.room)?
+    }
+}

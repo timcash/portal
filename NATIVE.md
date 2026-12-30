@@ -56,3 +56,13 @@ clang -c -O3 -march=x86-64-v3 -ffp-contract=off -ffunction-sections -fdata-secti
 lld-link /out:portal.exe /subsystem:console /opt:ref /opt:icf /nodefaultlib:msvcrt /nodefaultlib:libucrt /defaultlib:ucrt /defaultlib:libcmt /defaultlib:libvcruntime /defaultlib:libcpmt /libpath:vendor\lib hyperdht.lib udx.lib libsodium.lib libuv.lib bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib userenv.lib advapi32.lib psapi.lib shell32.lib ole32.lib dbghelp.lib user32.lib kernel32.lib synchronization.lib legacy_stdio_definitions.lib (Get-ChildItem *.o -Name)
 llvm-readobj --coff-imports portal.exe
 ```
+
+### HyperDHT callback lifetime
+
+The checkpoint trial builds include [a local patch](ops/hyperdht-lifetime.patch) to the pinned hyperdht-cpp 0.7.0 source. On a failed connection, cleanup can release the final owner of the puncher while clearing a callback. The patch swaps the callbacks into local variables before invoking the abort handler, so their cleanup runs after the last access to the puncher. No wire fields change.
+
+For a fresh native build, apply the patch from the root of the pinned hyperdht-cpp checkout before compiling the library. Replace the corresponding archive in the development SDK and rebuild Portal. The older released SDK archives predate this fix.
+
+```sh
+patch -p1 < /path/to/portal/ops/hyperdht-lifetime.patch
+```

@@ -95,6 +95,14 @@ priv fn kv_order(room:Room,at:str) -> Vec<u64> fails {SyncError} {
 
 priv fn kv_index(room:Room,at:str) -> std.BTreeMap<str,str> fails {SyncError} {
     let index=std.BTreeMap.new<str,str>()
+    if at=="" && room.cached.cursor>0 {
+        let api=api_new()
+        let _=project(mut api,room,false)?
+        for k in api.values.keys_view() {
+            if api.values.get_view(k) is .Some(v) {index.insert(k.clone(),v.to_owned())}
+        }
+        return index
+    }
     for i in kv_order(room,at)? {
         let e=room.events[i]
         if e.topic!=KV_TOPIC {continue}
@@ -139,6 +147,17 @@ priv fn kv_read(room:Room,args:[str]) -> str fails {SyncError} {
             }
         }
     } else {
+        if args[0]=="get" && at=="" && room.cached.cursor>0 {
+            check_key(key)?
+            if room.cached.cursor==room.events.len() {
+                let value=room.cached.values.get_view(key) ?? fail SyncError {message:"Key not found"}
+                return "$value\n"
+            }
+            let api=api_new()
+            let _=project(mut api,room,false)?
+            let value=api.values.get_view(key) ?? fail SyncError {message:"Key not found"}
+            return "$value\n"
+        }
         let index=kv_index(room,at)?
         if args[0]=="get" {
             check_key(key)?

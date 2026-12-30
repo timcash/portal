@@ -112,6 +112,43 @@ async function replicate (a) {
   console.error('PASS  Watch catch-up and matching signed views')
 }
 
+function reopen (room, expected) {
+  const index = path.join(room, '.portal', 'checkpoint')
+  const status = run(room, 'status')
+  const m = status.match(/INDEX restored=(\d+) verified=(\d+)/)
+  assert(m && +m[1] > 0 && +m[1] + +m[2] === 8192, 'missing automatic checkpoint')
+  assert(run(room, 'checkpoint').endsWith('VIEW ' + expected))
+  const timings = { status: [], audit: [] }
+  for (let i = 0; i < 6; i++) {
+    for (const action of i % 2 ? ['status', 'audit'] : ['audit', 'status']) {
+      const start = performance.now()
+      const output = run(room, action)
+      timings[action].push(+(performance.now() - start).toFixed(2))
+      assert(output.endsWith('VIEW ' + expected))
+      if (action === 'status') assert(output.includes('restored=8192 verified=0'))
+    }
+  }
+  console.log(JSON.stringify({ engine: 'restart', events: 8192, index_bytes: fs.statSync(index).size,
+    cached_ms: timings.status, audit_ms: timings.audit }))
+  const saved = fs.readFileSync(index)
+  const bad = Buffer.from(saved)
+  bad[120] ^= 1
+  fs.writeFileSync(index, bad)
+  assert(run(room, 'status').includes('restored=0 verified=8192'))
+  assert.equal(view(room), expected)
+  fs.writeFileSync(index, saved)
+  const part = path.join(room, '.portal', 'segments', '0.seg')
+  const original = fs.readFileSync(part)
+  const corrupt = Buffer.from(original)
+  corrupt[200] ^= 1
+  fs.writeFileSync(part, corrupt)
+  assert.throws(() => execFileSync(exe, ['status'], { cwd: room, stdio: 'pipe', timeout: 30000 }),
+    err => err.status === 40 && /signature/.test(err.stderr.toString()))
+  fs.writeFileSync(part, original)
+  assert.equal(view(room), expected)
+  console.error('PASS  Repeated opens, corrupt index fallback and corrupt committed data rejection')
+}
+
 async function main () {
   const a = dir('primary')
   run(a, 'init')
@@ -127,6 +164,7 @@ async function main () {
   assert.equal(bytes.length + 32, head.readUInt32BE(40))
   assert(bytes.length > 2 ** 21)
   const expected = view(a)
+  reopen(a, expected)
   console.error('PASS  Reopened 8192 events in ' + fs.readdirSync(parts).length + ' segments')
   // A partial write beyond the published end must stay invisible on restart.
   const last = path.join(parts, Math.floor((bytes.length - 1) / 262144) + '.seg')

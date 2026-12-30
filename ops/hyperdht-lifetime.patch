@@ -1,0 +1,39 @@
+--- a/src/holepunch.cpp
++++ b/src/holepunch.cpp
+@@ -771,22 +771,23 @@
+         uv_timer_stop(punch_timer_);
+     }
+
+-    // Fire abort if not connected (JS: holepuncher.js:185-188)
+-    // NOTE: on_abort_ must not delete this Holepuncher synchronously.
+-    // The caller should use shared_ptr or deferred cleanup.
++    // Portal: a closure may own the last PunchState, which owns this
++    // puncher. Detach the closures before invoking or releasing any of
++    // them. Their destruction can now safely re-enter the destructor.
++    decltype(on_abort_) abort_cb;
++    decltype(on_connect_) connect_cb;
++    decltype(on_reset_) reset_cb;
++    decltype(send_fn_) send_cb;
++    decltype(send_ttl_fn_) ttl_cb;
++    abort_cb.swap(on_abort_);
++    connect_cb.swap(on_connect_);
++    reset_cb.swap(on_reset_);
++    send_cb.swap(send_fn_);
++    ttl_cb.swap(send_ttl_fn_);
+     if (!connected_) {
+         decrement_randomized();
+-        auto cb = std::move(on_abort_);
+-        if (cb) cb();
++        if (abort_cb) abort_cb();
+     }
+-
+-    // Break circular refs AFTER abort fires: these closures capture
+-    // PunchState shared_ptr, and PunchState owns us → cycle.
+-    send_fn_ = nullptr;
+-    send_ttl_fn_ = nullptr;
+-    on_connect_ = nullptr;
+-    on_abort_ = nullptr;
+-    on_reset_ = nullptr;  // holepunch_connect wires this capturing PunchState
+ }
+
+ // ---------------------------------------------------------------------------

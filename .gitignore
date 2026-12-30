@@ -14,3 +14,4 @@ vendor/
 .portal/
 /dev/holepunch/node_modules/
 /dev/holepunch/trial-*/
+/dev/metal/bin/

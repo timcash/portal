@@ -123,7 +123,7 @@ Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`.
 | `event` | New local or remote chat and topic records with `writer`, `seq`, `topic`, `text` and event `id`. |
 | `kv` | Winning changes with `writer`, event `id`, `key`, `value` and `deleted`. Only the final operation on each key in a batch is visible. |
 
-The worker verifies history once at startup, caches current key values and streams new changes without replaying old records. Use `get` for the initial value. Ordinary CLI writes are picked up by a journal check. The worker verifies new peer records before publishing them and restores the previous snapshot if a patch fails validation.
+The worker loads the local checkpoint, verifies any newer events, caches current key values and streams new changes without replaying old records. Use `get` for the initial value. Ordinary CLI writes are picked up by a journal check. The worker verifies new peer records before publishing them and restores the previous snapshot if a patch fails validation.
 
 Closing stdin stops the worker. A successful local reply does not guarantee delivery to other machines. Keep the worker running until the receiving application acknowledges delivery if that matters. Treat a process exit without a reply as an uncertain outcome and check history before retrying. Diagnostics go to stderr. The API uses inherited pipes and adds no local listening port or runtime package.
 
@@ -185,13 +185,27 @@ Topics are created on first use. Use 1–32 lowercase ASCII letters, digits, das
 
 Stop the old worker and back up both `.peer-seed` and the entire `.portal/` directory together before upgrading. The new executable reads existing rooms. The first write or incoming update copies their verified records to segments and replaces the legacy file with a commit record. **This is a one-way workspace migration.** Earlier binaries cannot open migrated rooms. Upgrade every peer before exceeding the previous 4,096-event or 2 MiB limit.
 
-Each `.portal/segments/N.seg` holds up to 256 KiB. Records can span segments. Portal writes only the new suffix, then atomically publishes the 80-byte `.portal/cores` file with the owner, committed size, event count and a hash chain over the physical record order. Existing readers can finish reading an older prefix. A running worker verifies only new records on refresh. Opening a room from scratch still verifies and indexes the full history in memory.
+Each `.portal/segments/N.seg` holds up to 256 KiB. Records can span segments. Portal writes only the new suffix, then atomically publishes the 80-byte `.portal/cores` file with the owner, committed size, event count and a hash chain over the physical record order. Existing readers can finish reading an older prefix. A running worker verifies only new records on refresh. Opening a room still reads its committed bytes and keeps the history in memory. A valid local checkpoint saves the cost of replaying every signature and KV operation.
 
 After a process interruption, bytes past the published end are ignored and replaced when the writer reaches them. A missing, truncated or corrupt committed history fails verification. Restore a consistent backup if this happens. Atomic publication does not force the data to stable media on each write. Sudden power loss can still lose data.
 
 For throughput, send several JSON lines together through `watch --stdio`. Portal groups up to 32 consecutive writes already available in the same pipe read and returns their individual replies after publication. Reads flush preceding writes. Each request has its own signed record and error handling. Use an explicit KV `batch` for all-or-nothing changes to multiple keys.
 
 Replicas transfer large backlogs in acknowledged pieces and verify the complete patch before publication. The 2 MiB frame bound stays independent of the room limit. A peer may buffer a full patch during catch-up.
+
+#### Checkpoints and independent verification
+
+The worker and CLI automatically try to save a [local checkpoint](src/checkpoint.blood) after 2,048 additional events. A large incoming patch can cross the threshold in one commit. These commands work in a room directory.
+
+| Command | Behavior |
+|---|---|
+| `portal status` | Prints the view hash and counts of events restored from the checkpoint and verified individually since it was saved. |
+| `portal checkpoint` | Checks all signatures and dependencies, then atomically replaces the local index. Requires a segmented room containing at least one event. |
+| `portal audit` | Ignores the index, verifies the entire committed history, and prints the independently computed view hash. |
+
+The disposable `.portal/checkpoint` file contains a prefix digest, event offsets, IDs, causal heights and a key index including deletion winners. A keyed BLAKE2b tag ties the index to the local identity. Opening a room checks the tag and hashes the exact committed prefix, then checks each newer signed record. A missing, foreign or damaged index falls back to a full replay. Invalid committed records still fail verification. A failed automatic checkpoint never undoes a journal commit. Run `portal checkpoint` to rebuild explicitly.
+
+Keep the index private. It contains unencrypted values. It never goes to peers. The fast path assumes exclusive control of the local identity and cannot detect rollback to a whole older copy. Use `portal audit` to check a local history independently of its cache and compare the view with another trusted writer.
 
 **Command distinction** — `portal sync KEY` exchanges signed room events in both directions. `portal sync KEY DIR` pulls a folder snapshot in one direction. Each needs its matching server command.
 
@@ -388,6 +402,7 @@ cd portal
 | `./portal-dev check` | Run the compiler checks and lint |
 | `./portal-dev build` | Compile the local host executable |
 | `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
+| `./portal-dev metal-test --list` | Show supported live Dialtone peers without starting a trial |
 | `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |
@@ -397,6 +412,25 @@ To build directly after setup, run `blood build --release -o portal` (Windows ou
 
 Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. The [folder code](src/folder.blood) handles scanning and conflict checks. The [transfer protocol](src/sync.blood) uses the same pinned stream. Update [folder_tests.blood](src/folder_tests.blood) and [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.
 
+
+### Checkpoint tests on real peers
+
+Run from Rosie with an existing Dialtone session. The [network test driver](dev/metal/test.cjs) uses Node.js 22+ built-ins locally. Remote hosts need Dialtone and their standard shell tools. The CLI builds the local executable and stages matching prebuilt host binaries from `dev/metal/bin` or `--bin-dir DIR`. Use `portal-x64` and `portal-arm` for Linux x86-64 and AArch64 and `portal.exe` for Windows x64. Build those binaries from the same revision with the [native dependency patch](NATIVE.md) before testing a new release. These artifacts are ignored by Git.
+
+```sh
+./portal-dev metal-test --list
+./portal-dev metal-test --node vm-us --node jetson-9
+./portal-dev metal-test --node cell001-debug-1 --owner vm-us
+./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=vm-us > network.jsonl
+```
+
+The driver checks the probe in `~/.dialtone-metal` and selects online names from the explicit platform list in the driver. No new peer is automatically trusted. Repeat `--node` for strict selection. A requested offline target fails the command. On Rosie, `--legion-main` explicitly selects the existing authorized `legion` alias on the main channel for the same Windows workstation. Other peers stay on metal. The driver never joins a channel, requests privileges or restarts Dialtone.
+
+By default, Rosie owns the room. With `--owner`, a separate online node grants access to both writers. The test requires all three histories to agree after both replication rounds. A three-writer result proves convergence, but does not identify which pair carried each event. Select targets distinct from the owner. Repeat `--owner-for TARGET=OWNER` to override ownership for individual trials in the same run. This keeps the other rooms on the two-writer test.
+
+Each target has a new private trial directory. Dialtone delivers a SHA-256 checked executable and runs commands. Portal carries the signed history over HyperDHT. The test checks automatic indexing after more than 2 MiB of replication, a deleted key, a one-record offline suffix, full audit, damaged checkpoint fallback, explicit rebuild and a restarted worker returning the offline value. Each participating writer must agree on the signed view. Finally, with the target worker stopped, the test corrupts the first signed grant in the disposable room. Both indexed startup and independent audit must reject it with a signature error. Tests use disposable identities and remove trial files on normal completion. A forced interruption can leave a trial directory. Check the reported host and directory before manual cleanup.
+
+Each JSON result includes the target and management channel. On a stalled, disconnected trial the driver can restart its own isolated Portal watcher after 16 seconds, within a 90-second polling budget. The result records any such retries in `restarts` and any delayed stops in `slow_stops`. `audit_ms` and `cached_ms` time separate commands on the target for the same 2,058-event history. They include process startup and view hashing. `catchup_ms` includes management and polling time. One observation per target is a smoke test. For repeated local measurements use `storage-test`. A failed check or cleanup sets a nonzero exit code.
 
 ### Storage performance
 
@@ -409,6 +443,8 @@ The [storage driver](dev/storage/test.cjs) uses Node.js 22+ built-ins and dispos
 ./portal-dev storage-test --baseline /path/to/previous/portal
 ./portal-dev storage-test --live
 ```
+
+The `restart` row compares six alternating indexed opens and audits of 8,192 events in separate processes. The test also damages a checkpoint, then a committed record, in its disposable fixture and checks that only the former recovers automatically.
 
 The default sends eight requests at a time. `--single` waits for each reply. `--limits` fills separate rooms to the event and byte ceilings, verifies the next write is rejected and checks the reopened history. The optional baseline must support `watch --stdio` and legacy rooms. It gets identical signed starting histories up to the previous limit. The live test also checks both manual and continuous replication of a backlog larger than 2 MiB using new local identities and public HyperDHT discovery.
 

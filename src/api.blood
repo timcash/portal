@@ -78,6 +78,13 @@ priv fn api_new() -> Api {
 // tombstone positions too, so a late offline record cannot undo a delete.
 priv fn project(mut api:Api,room:Room,emit:bool) -> std.bytes.Bytes fails {SyncError} {
     let rows=std.bytes.Bytes.new()
+    if !emit && api.cursor==0 && room.cached.cursor>0 {
+        api.cursor=room.cached.cursor
+        for k in room.cached.latest.keys_view() {
+            if room.cached.latest.get_view(k) is .Some(i) {api.latest.insert(k.clone(),i.to_owned())}
+            if room.cached.values.get_view(k) is .Some(v) {api.values.insert(k.clone(),v.to_owned())}
+        }
+    }
     if api.cursor==room.events.len() {return rows}
     for i in ordered_since(room,api.cursor) {
         let e=room.events[i]

@@ -1,0 +1,115 @@
+namespace portal
+
+// Local acceleration data, never replicated. A keyed BLAKE2b tag covers the
+// versioned index and a digest of the exact committed bytes (including owner).
+// No cached offsets or metadata are interpreted until the tag is checked.
+priv const CHECKPOINT:str=".portal/checkpoint"
+priv const INTERVAL:u64=2048
+priv const MAX_CACHE:u64=2*MAX_ROOM
+priv struct KeyIndex {cursor:u64=0,latest:Map<str,u64>,values:Map<str,str>}
+priv fn empty_index() -> KeyIndex {
+    KeyIndex {latest:Map.new<str,u64>(),values:Map.new<str,str>()}
+}
+priv fn invalid_cache() -> SyncError {SyncError {message:"Invalid local checkpoint"}}
+
+priv fn cache_tag(data:[u8]) -> Vec<u8> needs {std.sys.Fs,Box} fails {SyncError,std.sys.IoError} {
+    let seed=std.sys.Fs.read_regular_bounded_nofollow(".peer-seed",32)?
+    let key=std.bytes.Bytes.into_vec(move seed)
+    let n=key.len()
+    defer Box.wipe(mut key,n)
+    let out=Vec.filled<u8>(32,0)
+    if key.len()!=32 || Box.digest(mut out,32,data,data.len(),key,32)!=0 {fail invalid_cache()}
+    out
+}
+
+priv fn write_cache(j:Journal) needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    if !j.segmented {fail SyncError {message:"Write an event before checkpointing a segmented room"}}
+    let b=std.bytes.Bytes.new()
+    b.push_str("PRTLIDX1")
+    b.push_bytes(encode_head(j.room)?)
+    put_key(mut b,fingerprint(j.bytes)?)?
+    let offset:u64=32
+    for e in j.room.events {
+        b.push_u32_be(offset.to_u32())
+        b.push_u32_be(e.height.to_u32())
+        put_key(mut b,e.id)?
+        offset+=4+e.raw.len()
+    }
+    let api=api_new()
+    let _=project(mut api,j.room,false)?
+    for k in api.latest.keys_view() {
+        let idx=api.latest.get(k) ?? fail invalid_cache()
+        b.push_u32_be(idx.to_u32())
+        b.push_u32_be(k.len().to_u32())
+        b.push_str(k)
+        if api.values.get_view(k) is .Some(v) {
+            b.push_u32_be(v.len().to_u32())
+            b.push_str(v)
+        } else {b.push_u32_be(0xffffffff)}
+    }
+    if b.len()+32>MAX_CACHE {fail invalid_cache()}
+    let tag=cache_tag(b)?
+    b.push_bytes(tag)
+    publish(CHECKPOINT,b)?
+}
+
+priv fn restore_event(mut room:Room,bytes:[u8],row:[u8]) fails {SyncError} {
+    let at=std.bytes.load_u32_be(row,0).to_u64()
+    let height=std.bytes.load_u32_be(row,4).to_u64()
+    if at!=room.size || at+4>bytes.len() || height==0 || height>MAX_EVENTS {fail invalid_cache()}
+    let n=std.bytes.load_u32_be(bytes,at).to_u64()
+    if n<140 || n>MAX_RECORD || at+4+n>bytes.len() {fail invalid_cache()}
+    let raw=bytes[at+4..at+4+n]
+    let start=74+raw[72].to_u64()*32
+    let body=start+raw[73].to_u64()
+    if body>=n-64 {fail invalid_cache()}
+    let topic=std.text.from_utf8_slice(raw[start..body]) ?? fail invalid_cache()
+    let text=std.text.from_utf8_slice(raw[body..n-64]) ?? fail invalid_cache()
+    let seq=std.bytes.load_u32_be(raw,68).to_u64()
+    index_event(mut room,raw,hex(row[8..40]),hex(raw[36..68]),seq,height,topic,text)
+}
+
+priv fn restore_keys(mut room:Room,data:[u8]) fails {SyncError} {
+    let pos:u64=0
+    while pos<data.len() {
+        if pos+12>data.len() {fail invalid_cache()}
+        let index=std.bytes.load_u32_be(data,pos).to_u64()
+        let n=std.bytes.load_u32_be(data,pos+4).to_u64()
+        pos+=8
+        if n==0 || n>256 || pos+n+4>data.len() || index>=room.events.len() ||
+            room.events[index].topic!=KV_TOPIC {fail invalid_cache()}
+        let k=std.text.from_utf8_slice(data[pos..pos+n]) ?? fail invalid_cache()
+        pos+=n
+        let len=std.bytes.load_u32_be(data,pos).to_u64()
+        pos+=4
+        room.cached.latest.insert(k.clone(),index)
+        if len!=0xffffffff {
+            if len>4096 || pos+len>data.len() {fail invalid_cache()}
+            let v=std.text.from_utf8_slice(data[pos..pos+len]) ?? fail invalid_cache()
+            room.cached.values.insert(k,v)
+            pos+=len
+        }
+    }
+    room.cached.cursor=room.events.len()
+}
+
+priv fn restore_checkpoint(bytes:[u8]) -> Room needs {std.sys.Fs,Box} fails {SyncError,std.sys.IoError} {
+    let buf=std.sys.Fs.read_regular_bounded_nofollow(CHECKPOINT,MAX_CACHE)?
+    let b=buf.view_of()
+    if b.len()<152 || !matches(b,0,0x5052544c) || !matches(b,4,0x49445831) {fail invalid_cache()}
+    let end=b.len()-32
+    if Box.equal_tag(cache_tag(b[0..end])?,b[end..b.len()],32)!=0 {fail invalid_cache()}
+    let h=decode_head(b[8..88])?
+    if h.size>bytes.len() || 120+40*h.count>end || h.owner!=hex(bytes[0..32]) ||
+        fingerprint(bytes[0..h.size])?!=hex(b[88..120]) {fail invalid_cache()}
+    let room=empty_room(h.owner)
+    let at:u64=120
+    for _i in 0..h.count {
+        restore_event(mut room,bytes[0..h.size],b[at..at+40])?
+        at+=40
+    }
+    room.chain=h.chain.clone()
+    verify_head(h,room)?
+    restore_keys(mut room,b[at..end])?
+    room
+}

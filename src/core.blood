@@ -12,7 +12,7 @@ priv struct Event {
 }
 priv struct Room {
     owner:str, writers:Map<str,str>, tips:Map<str,u64>, by_id:Map<str,u64>,
-    events:Vec<Event>, size:u64=32, chain:str=""
+    cached:KeyIndex=empty_index(),events:Vec<Event>, size:u64=32, chain:str=""
 }
 
 priv fn empty_room(owner:str) -> Room {
@@ -134,11 +134,15 @@ priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
     if !connected {fail SyncError {message:"Missing writer predecessor or grant"}}
     let id=fingerprint(raw)?
     room.chain=fingerprint("${room.chain}$id")?
+    index_event(mut room,raw,id,pk,seq,height,topic,text)
+}
+
+priv fn index_event(mut room:Room,raw:[u8],id:str,pk:str,seq:u64,height:u64,topic:str,text:str) {
     if topic=="+" {room.writers.insert(text.clone(),id.clone())}
     room.by_id.insert(id.clone(),room.events.len())
     room.tips.insert(pk.clone(),room.events.len())
     room.size+=raw.len()+4
-    room.events.push(Event {id,writer:pk,seq,height,topic,text,raw:raw.to_vec()})
+    room.events.push(Event {id:id.clone(),writer:pk.clone(),seq,height,topic:topic.clone(),text:text.clone(),raw:raw.to_vec()})
 }
 
 // A parent always has a smaller height. Concurrent events at the same

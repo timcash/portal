@@ -8,7 +8,7 @@ priv const SEGMENT:u64=256*1024
 priv const SEGMENTS:str=".portal/segments"
 priv const MAX_ROOM:u64=16*1024*1024
 priv struct Journal {
-    stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room, segmented:bool
+    stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room, segmented:bool,saved:u64=0
 }
 priv struct Head { owner:str,size:u64,count:u64,chain:str }
 
@@ -86,6 +86,10 @@ priv fn write_segments(start:u64,data:[u8]) needs {std.sys.Fs} fails {std.sys.Io
 }
 
 priv fn open_journal() -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    open_store(true)?
+}
+
+priv fn open_store(use_cache:bool) -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
     let stamp=std.sys.Fs.stat(ROOM_FILE)?
     let data=room_bytes()?
     if !segmented(data) {
@@ -95,9 +99,14 @@ priv fn open_journal() -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,
     let bytes=std.bytes.Bytes.with_capacity(h.size)
     put_key(mut bytes,h.owner)?
     bytes.push_bytes(read_segments(0,h.size-32)?)
-    let room=parse_room(bytes)?
+    let room=if use_cache && (std.sys.Fs.exists(CHECKPOINT) ?? false) {
+        restore_checkpoint(bytes) ?? empty_room(h.owner)
+    } else {empty_room(h.owner)}
+    let saved=room.events.len()
+    let offset=room.size
+    ingest(mut room,bytes.view_of()[offset..bytes.len()])?
     verify_head(h,room)?
-    Journal {stamp,bytes,room,segmented:true}
+    Journal {stamp,bytes,room,segmented:true,saved}
 }
 
 // The journal keeps its last committed bytes until the publish succeeds.
@@ -119,6 +128,11 @@ priv fn commit_delta(mut t:Journal,delta:[u8]) needs {std.sys.Fs,Box} fails {std
     t.bytes.push_bytes(delta)
     t.segmented=true
     t.stamp=std.sys.Fs.stat(ROOM_FILE)?
+    // The journal commit stands even if this optional cache cannot be saved.
+    if t.room.events.len()>=t.saved+INTERVAL {
+        t.saved=t.room.events.len()
+        write_cache(t) ?? return
+    }
 }
 
 priv fn commit_last(mut t:Journal) needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {

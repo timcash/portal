@@ -1,7 +1,7 @@
 namespace portal
 
 priv fn local_command(role:str) -> bool {
-    kv_command(role) || role=="init" || role=="join" || role=="invite" || role=="chat" ||
+    kv_command(role) || role=="checkpoint" || role=="audit" || role=="init" || role=="join" || role=="invite" || role=="chat" ||
     role=="log" || role=="status" || role=="peers" || role=="core"
 }
 priv fn local_args(a:[str]) -> bool {
@@ -54,6 +54,17 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
         if role=="join" {std.sys.Stdio.write_out("Sync with the owner to receive your grant.\n")?}
         return
     }
+    if role=="checkpoint" || role=="audit" {
+        let journal=open_store(false)?
+        if role=="checkpoint" {
+            let lock=room_lock(1000)?
+            defer std.sys.close_quiet(move lock)
+            let _=refresh(mut journal)?
+            write_cache(journal)?
+        }
+        std.sys.Stdio.write_out("$role verified=${journal.room.events.len()}\nVIEW ${view_hash(journal.room)?}\n")?
+        return
+    }
     if kv_write(role) || role=="invite" || role=="chat" || (role=="core" && a[1]=="append") {
         // Verify the existing snapshot in parallel with other writers. Under
         // the lock, validate its prefix and ingest all intervening commits
@@ -73,7 +84,7 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
     if kv_command(role) && !kv_write(role) {
         std.sys.Stdio.write_out(kv_read(room,a)?)?
     } else if role=="status" {
-        std.sys.Stdio.write_out("ROOM ${room.owner}\nSELF $me writer=${room.writers.contains(me)}\nWRITERS ${room.writers.len()} EVENTS ${room.events.len()} BYTES ${room.size}\nVIEW ${view_hash(room)?}\n")?
+        std.sys.Stdio.write_out("ROOM ${room.owner}\nSELF $me writer=${room.writers.contains(me)}\nWRITERS ${room.writers.len()} EVENTS ${room.events.len()} BYTES ${room.size}\nINDEX restored=${room.cached.cursor} verified=${room.events.len()-room.cached.cursor}\nVIEW ${view_hash(room)?}\n")?
     } else if role=="peers" {
         for key in room.writers.keys_view() {
             let label=if key==room.owner {"owner"} else {"writer"}

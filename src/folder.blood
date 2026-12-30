@@ -41,7 +41,7 @@ priv fn check_name(name:str) fails {SyncError} {
 
 priv fn fingerprint(bytes:[u8]) -> str needs {Box} fails {SyncError} {
     let hash:[u8;32]=[0;32]
-    if Box.digest(mut hash,32,bytes,bytes.len(),0,0)!=0 {fail SyncError {message:"Hash failed"}}
+    if Box.digest(mut hash,32,bytes,bytes.len(),[],0)!=0 {fail SyncError {message:"Hash failed"}}
     hex(hash)
 }
 

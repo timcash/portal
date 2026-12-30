@@ -46,9 +46,8 @@ priv fn missing(room:Room,heads:Map<str,Tip>) -> std.bytes.Bytes fails {SyncErro
     }
     out
 }
-priv fn merge_delta(mut room:Room,heads:Map<str,Tip>,data:[u8]) needs {Box} fails {SyncError} {
-    let before=room.events.len()
-    let expected=before
+priv fn expected_count(room:Room,heads:Map<str,Tip>) -> u64 fails {SyncError} {
+    let expected=room.events.len()
     for key in heads.keys_view() {
         let tip=heads.get(key) ?? fail SyncError {message:"Missing writer"}
         let n=length(room,key)
@@ -58,6 +57,12 @@ priv fn merge_delta(mut room:Room,heads:Map<str,Tip>,data:[u8]) needs {Box} fail
             if room.events[i].writer!=key || room.events[i].seq!=tip.seq {fail SyncError {message:"Invalid writer tip"}}
         }
     }
+    expected
+}
+
+priv fn merge_delta(mut room:Room,heads:Map<str,Tip>,data:[u8]) needs {Box} fails {SyncError} {
+    let before=room.events.len()
+    let expected=expected_count(room,heads)?
     if expected>MAX_EVENTS || room.size+data.len()>MAX_INDEX {fail SyncError {message:"Merged room exceeds capacity"}}
     ingest(mut room,data)?
     if room.events.len()!=expected {fail SyncError {message:"Unexpected delta length"}}
@@ -78,7 +83,7 @@ priv fn swap_frame(link:Link,dial:bool,tag:u32,buf:[u8],limit:u64) -> Vec<u8>
 
 priv fn replicate(link:Link,dial:bool,peer:str,me:str)
     needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
-    let lock=room_lock()?
+    let lock=room_lock(100)?
     defer std.sys.close_quiet(move lock)
     let room=load_room()?
     if !room.writers.contains(peer) || (!room.writers.contains(me) && peer!=room.owner) {

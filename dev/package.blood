@@ -1,0 +1,6 @@
+Package {
+    name: "lab"
+    src: "src"
+    entry: "lab.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+}

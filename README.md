@@ -344,11 +344,40 @@ cd portal
 | Developer command | Purpose |
 |---|---|
 | `./portal-dev setup` | Verify and unpack the platform SDK into `vendor/` once |
-| `./portal-dev test` | Run the release tests |
+| `./portal-dev test` | Run release tests for the host and test driver |
 | `./portal-dev check` | Run the compiler checks and lint |
 | `./portal-dev build` | Compile the local host executable |
-| `./portal-dev verify` | Run tests, checks, build and a CLI smoke test |
+| `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
+| `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |
+| `./portal-dev system-test --live` | Also test discovery, replication, disconnects and end-to-end delivery |
 
 To build directly after setup, run `blood build --release -o portal` (Windows output `portal.exe`). The developer CLI stays in the repository.
 
 Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. The [folder code](src/folder.blood) handles scanning and conflict checks. The [transfer protocol](src/sync.blood) uses the same pinned stream. Update [folder_tests.blood](src/folder_tests.blood) and [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.
+
+
+### System tests and performance
+
+Run the same workload before and after a change, using the same machine and message count.
+
+```sh
+./portal-dev system-test
+./portal-dev system-test --live --messages 512 --json > before.jsonl
+# Make a change, then repeat the same run.
+./portal-dev system-test --live --messages 512 --json > after.jsonl
+./portal-dev system-test --live --max-p95-ms 500
+```
+
+The [Blood test driver](dev/src/main.blood) runs the actual release executable in a new private temporary directory. It uses four concurrent CLI processes to append 256 messages by default. Set `--messages` from 4 through 512 to change each burst. The test checks every message, then verifies atomic batches, exact-key filtering, delete and recreate through a running `portal tail` process. This part works offline and runs in `./portal-dev verify`.
+
+The [live scenario](dev/src/live.blood) starts three separate identities **on this machine** using the public HyperDHT network. It needs outbound UDP. Concurrent start requests must produce a working room. The third peer must stay empty and reject writes until the owner grants access. The test waits for all three peers to connect and checks the signed history hashes after the burst. It stops the owner, sends a KV update between the other writers, restarts the owner and checks every expected chat notification for omissions and duplicates. The wrapper stops the temporary workers on exit. If a stop fails it reports the directory and retains it for recovery.
+
+| Metric | Measurement |
+|---|---|
+| `local_append`, `live_append` | Per-command wall times, including process startup, verification, lock contention and disk writes. Throughput divides the number of writes by elapsed burst time. |
+| `first_connection` | Time from requesting the first workers to observing a connection on both sides. |
+| `live_delivery` | 20 sequential chats from launching the sender to observing a message in the other peer’s JSON output. The driver checks output every 10 ms. |
+| `burst_convergence` | Time from launching the live burst through confirming equal event counts and history hashes on all three peers. |
+| `recovery` | Time from restarting the owner through reconnection, history comparison and stream checks. |
+
+`--json` writes one JSON object per metric on stdout. Progress and failures go to stderr. Latencies use nearest-rank percentiles in milliseconds. `--max-p95-ms` makes a live delivery regression above your chosen limit fail the run. A nonzero exit also signals invalid options, a timeout, a failed check or a cleanup failure. Discovery time varies with network conditions. Repeat the runs before treating small differences as improvements. These timings describe a local multi-process workload and do not measure cross-region or cross-NAT performance.

@@ -62,7 +62,7 @@ priv fn fresh_records(room:Room,data:[u8]) -> std.bytes.Bytes needs {Box} fails 
 priv fn accept_patch(owner:str,me:str,peer:str,heads:Map<str,Tip>,data:[u8])
     needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
     // Take the lock only for read/merge/atomic replace, never during network I/O.
-    let lock=room_lock()?
+    let lock=room_lock(100)?
     defer std.sys.close_quiet(move lock)
     let room=load_room()?
     if room.owner!=owner || !room.writers.contains(peer) {fail SyncError {message:"Room or membership changed"}}
@@ -89,7 +89,13 @@ priv fn inbound(mut p:Neighbor,room:Room,me:str,tag:u32,b:[u8])
     let at=4+std.bytes.load_u32_be(b,0).to_u64()
     if at>b.len() || b.len()-at>MAX_INDEX || (hello && at!=b.len()) {fail SyncError {message:"Bad watch packet length"}}
     let heads=parse_heads(room.owner,b[4..at])?
-    if !hello {accept_patch(room.owner,me,p.pk,heads,b[at..b.len()])?}
+    if !hello {
+        // An acknowledgement with known, matching signed tips changes no
+        // state. Check it against the verified snapshot without a disk lock.
+        if at==b.len() && room.writers.contains(me) && room.writers.contains(p.pk) {
+            if expected_count(room,heads)?!=room.events.len() {fail SyncError {message:"Missing records in watch patch"}}
+        } else {accept_patch(room.owner,me,p.pk,heads,b[at..b.len()])?}
+    }
     p.heads=heads
     p.online=true
     p.wait=SECOND_NS
@@ -197,15 +203,18 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal)
     if Dht.listen(server,pair,Dht.accept_cb().raw(),root)!=0 {fail SyncError {message:"Cannot advertise watch server"}}
     let last=""
     let poll:u64=0
+    let active_until:u64=0
     while true {
         let _=Dht.run(ev,2)
         if Dht.relayed(d)!=0 {fail SyncError {message:"Watch requires direct connections"}}
         let now=std.sys.Clock.now()
         if now>=poll {
             if std.sys.Fs.exists(STOP)? {break}
-            let _=refresh(mut journal)?
-            enroll(root,journal.room,me,mut peers)?
-            poll=now+100000000
+            if refresh(mut journal)? {
+                enroll(root,journal.room,me,mut peers)?
+                active_until=now+SECOND_NS
+            }
+            poll=now+if now<active_until {10000000} else {100000000}
         }
         let online:u64=0
         for i in 0..peers.len() {
@@ -219,7 +228,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal)
             std.sys.Stdio.write_out(status)?
             last=status
         }
-        Dht.sleep(25)
+        Dht.sleep(if now<active_until {10} else {25})
     }
 }
 

@@ -113,3 +113,28 @@ test "watch: invalid patches, missing grants and forks never replace committed h
         assert view_hash(load_room()?)?==view_hash(room)?
     }
 }
+
+test "watch: record-free acknowledgements validate the full writer tip without opening the journal" {
+    provide {Dht,Box,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let owner=hex(a[0..32])
+        let me=hex(b[0..32])
+        let room=empty_room(owner)
+        record(mut room,a,"+",me)?
+        let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
+        let good=watch_payload(room,p.heads,true)?
+        inbound(mut p,room,me,PATCH,good)?
+        assert p.online
+        let other=empty_room(owner)
+        record(mut other,a,"messages","different first record")?
+        let fork=watch_payload(other,p.heads,true)?
+        assert try {inbound(mut p,room,me,PATCH,fork)?;false} catch {SyncError {..}=>true,_=>?}
+        record(mut other,a,"messages","missing second record")?
+        let ahead=watch_payload(other,p.heads,true)?
+        assert try {inbound(mut p,room,me,PATCH,ahead)?;false} catch {SyncError {..}=>true,_=>?}
+        assert (p.heads.get(owner)?).id==tip_id(room,owner)
+    }
+}

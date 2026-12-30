@@ -1,0 +1,171 @@
+namespace lab
+
+// Black-box tests. All paths below are relative to a new private directory
+// provisioned by portal-dev. Never use a developer's own identity or room.
+priv struct Fault { reason:str }
+priv struct Config { exe:str, live:bool=false, json:bool=false, count:u64=256, budget:u64=0 }
+priv const NS:u64=1000000000
+
+priv fn options(a:[str]) -> Config fails {Fault} {
+    if a.is_empty() {fail Fault {reason:"Run through portal-dev system-test"}}
+    let c=Config {exe:a[0].clone()}
+    let i:u64=1
+    while i<a.len() {
+        let arg=a[i]
+        if arg=="--live" {c.live=true}
+        else if arg=="--json" {c.json=true}
+        else if (arg=="--messages" || arg=="--max-p95-ms") && i+1<a.len() {
+            i+=1
+            let n=std.num.parse_u64(a[i]) ?? fail Fault {reason:"Expected a positive integer for $arg"}
+            if arg=="--messages" {
+                if n<4 || n>512 {fail Fault {reason:"--messages must be 4 to 512"}}
+                c.count=n
+            } else {
+                if n==0 {fail Fault {reason:"--max-p95-ms must be positive"}}
+                c.budget=n
+            }
+        } else {fail Fault {reason:"Unknown or incomplete system-test option. See ./portal-dev help"}}
+        i+=1
+    }
+    if c.budget>0 && !c.live {fail Fault {reason:"--max-p95-ms requires --live"}}
+    c
+}
+
+priv fn check(ok:bool,reason:str) fails {Fault} {
+    if !ok {fail Fault {reason:reason.clone()}}
+}
+
+priv fn command(c:Config,dir:str,args:Vec<str>) -> std.sys.Command {
+    let cmd=std.sys.command(c.exe)
+    cmd.cwd=dir.clone()
+    cmd.args=args.clone()
+    cmd.timeout_ns=15*NS
+    cmd
+}
+
+priv fn successful(out:std.sys.Output,stage:str) fails {Fault} {
+    if out.status!=(std.sys.Exit.Code {code:0}) || out.timed_out {
+        fail Fault {reason:"$stage failed (${out.status}) ${out.stderr.trim()}"}
+    }
+}
+
+priv fn run(c:Config,dir:str,args:Vec<str>) -> str needs {std.sys.Process} fails {Fault,std.sys.IoError} {
+    let out=std.sys.Process.run_status(command(c,dir,args))?
+    successful(out,"$dir ${args[0]}")?
+    out.stdout.trim()
+}
+
+priv fn rejected(c:Config,dir:str,args:Vec<str>,expected:str) needs {std.sys.Process} fails {Fault,std.sys.IoError} {
+    let out=std.sys.Process.run_status(command(c,dir,args))?
+    check(out.status==.Code {code:40} && out.stderr.contains(expected),"$dir ${args[0]} did not reject $expected cleanly")?
+}
+
+priv fn now() -> u64 needs {std.sys.Clock} {std.sys.Clock.now()}
+priv fn millis(start:u64) -> u64 needs {std.sys.Clock} {(now()-start+500000)/1000000}
+
+@derive(std.Json)
+priv struct Metric {
+    name:str, samples:u64, p50_ms:u64, p95_ms:u64, max_ms:u64,
+    elapsed_ms:u64, ops_per_sec:u64
+}
+
+priv fn percentile(sorted:[u64],p:u64) -> u64 {sorted[(p*sorted.len()+99)/100-1]}
+
+priv fn report(c:Config,name:str,mut times:Vec<u64>,elapsed:u64)
+    -> u64 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    times.sort()
+    let n=times.len()
+    let m=Metric {name:name.clone(),samples:n,p50_ms:percentile(times,50),p95_ms:percentile(times,95),
+        max_ms:times[n-1],elapsed_ms:elapsed,ops_per_sec:n*1000/std.num.max(elapsed,1)}
+    let line=if c.json {std.json.encode(m)}
+        else {"$name  n=$n  p50=${m.p50_ms}ms  p95=${m.p95_ms}ms  max=${m.max_ms}ms  ${m.ops_per_sec}/s"}
+    std.sys.Stdio.write_out("$line\n")?
+    m.p95_ms
+}
+
+priv fn read(path:str) -> str needs {std.sys.Fs} fails {Fault,std.sys.IoError} {
+    try {std.sys.Fs.read_text(path)?} catch {std.Malformed {..}=>fail Fault {reason:"Invalid UTF-8 in $path"},_=>?}
+}
+
+priv fn await_text(file:str,needle:str,seconds:u64) needs {std.sys.Fs,std.sys.Clock} fails {Fault,std.sys.IoError} {
+    let end=now()+seconds*NS
+    while now()<end {
+        if std.sys.Fs.exists(file)? && read(file)?.contains(needle) {return}
+        std.time.sleep(std.time.millis(10))
+    }
+    fail Fault {reason:"Timed out waiting for $needle in $file"}
+}
+
+priv fn reader(c:Config,dir:str,args:Vec<str>) -> std.sys.IoChild needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=command(c,dir,args)
+    cmd.timeout_ns=0
+    std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null,stdout:.File {path:"$dir.out"},stderr:.File {path:"$dir.err"},
+        own_group:true,reset_sigpipe:true
+    })?
+}
+
+priv fn burst(c:Config,dirs:[str],name:str) needs {std.sys.Clock,std.sys.Process,std.sys.Stdio}
+    fails {Fault,std.sys.IoError} {
+    let jobs=Vec.new<std.sys.Command>()
+    for i in 0..c.count {jobs.push(command(c,dirs[i%dirs.len()],["chat","burst-$i"]))}
+    let start=now()
+    let results=std.sys.run_batch(jobs,4)?
+    let total=millis(start)
+    let times=Vec.new<u64>()
+    for i in 0..results.len() {
+        successful(results[i],"$name message $i")?
+        times.push(results[i].elapsed_ms)
+    }
+    check(times.len()==c.count,"Lost a subprocess result")?
+    let _=report(c,name,mut times,total)?
+}
+
+priv fn local(c:Config) needs {std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Fault,std.sys.IoError} {
+    std.sys.Fs.create_dir("local")?
+    let _=run(c,"local",["init"])?
+    burst(c,["local"],"local_append")?
+    let log=run(c,"local",["log"])?
+    let seen=Set.new<str>()
+    for line in log.lines() {
+        let fields=line.split(" ")
+        check(fields.len()==2 && seen.insert(fields[1].clone()),"Malformed or repeated chat record")?
+    }
+    check(seen.len()==c.count,"Wrong chat record count")?
+    for i in 0..c.count {check(seen.contains("burst-$i"),"Missing chat record $i")?}
+
+    let _=run(c,"local",["put","k","initial"])?
+    let t=reader(c,"local",["tail","k"])?
+    defer std.sys.IoChild.abort(move t)
+    await_text("local.out","initial\n",5)?
+    let _=run(c,"local",["batch","put","key","other","put","k","skip","put","k","final"])?
+    let _=run(c,"local",["del","k"])?
+    let _=run(c,"local",["put","k","recreated"])?
+    await_text("local.out","recreated\n",5)?
+    check(read("local.out")?=="put\tk\tinitial\nput\tk\tfinal\ndel\tk\nput\tk\trecreated\n","Invalid tail stream")?
+    check(run(c,"local",["get","key"])?=="other","Batch lost neighboring key")?
+    std.sys.Stdio.eprintln("PASS  Concurrent writes, atomic batch, exact-key stream and delete/recreate")
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        try {
+            let c=options(std.os.args())?
+            local(c)?
+            if c.live {live(c)?}
+            0
+        } catch {
+            Fault {reason}=>{std.sys.Stdio.eprintln("FAIL  $reason");1},
+            std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("FAIL  $path ($kind)");2}
+        }
+    }
+}
+
+test "nearest-rank percentiles and option bounds" {
+    assert percentile([1,3,4,100],50)==3
+    assert percentile([1,3,4,100],95)==100
+    assert (try options(["exe","--messages","0"])).is_err()
+    assert (try options(["exe","--messages","513"])).is_err()
+    assert (try options(["exe","--max-p95-ms","1"])).is_err()
+    assert options(["exe","--live","--max-p95-ms","200","--messages","10"])?.count==10
+}

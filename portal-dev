@@ -43,17 +43,59 @@ setup() {
     echo "Installed libraries for $platform"
 }
 
+system_test() (
+    umask 077
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/portal-test.XXXXXXXX")
+    tmp=$(cd "$tmp" && pwd -P)
+    keep=0
+    cleanup() {
+        result=$?
+        trap - EXIT HUP INT TERM
+        for peer in a b c; do
+            if [ -f "$tmp/$peer/.portal/watch.lock" ]; then
+                if ! (cd "$tmp/$peer" && "$tmp/$output" watch stop >/dev/null); then
+                    echo "Could not stop test worker in $tmp/$peer" >&2
+                    result=1
+                    keep=1
+                fi
+            fi
+        done
+        if [ "${keep:-0}" = 0 ]; then rm -r "$tmp"; fi
+        exit "$result"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' HUP INT TERM
+    lab=lab
+    if [ "$output" = portal.exe ]; then lab=lab.exe; fi
+    if [ "$1" = built ]; then
+        cp "$output" "$tmp/$output"
+    else
+        blood build --release -o "$tmp/$output" >&2
+    fi
+    shift
+    (cd dev && blood build --release -o "$tmp/$lab" >&2)
+    (cd "$tmp" && "./$lab" "$tmp/$output" "$@")
+)
+
 case "${1:-help}" in
     setup) setup ;;
-    test) blood test --release ;;
-    check) blood check && blood lint ;;
+    test) blood test --release; (cd dev && blood test --release) ;;
+    system-test) shift; system_test build "$@" ;;
+    check) blood check && blood lint && (cd dev && blood check && blood lint) ;;
     build) blood build --release -o "$output" ;;
     verify)
         blood test --release
         blood check
         blood lint
         blood build --release -o "$output"
-        "./$output" --help ;;
-    help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify" ;;
+        "./$output" --help
+        (cd dev && blood test --release && blood check && blood lint)
+        system_test built ;;
+    help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify
+       ./portal-dev system-test [--messages 4..512] [--json] [--live [--max-p95-ms N]]
+
+system-test runs four concurrent writers (default 256 messages) and a KV subscriber in a private temp directory.
+--live adds three real HyperDHT workers, JSON streaming, authorization and recovery.
+--json writes one metric per line on stdout. --max-p95-ms sets a live delivery limit." ;;
     *) fail "Unknown developer command. See ./portal-dev help" ;;
 esac

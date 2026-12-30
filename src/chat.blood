@@ -15,24 +15,25 @@ priv fn local_args(a:[str]) -> bool {
     a.len()==1
 }
 
-priv fn room_lock() -> std.os.Fd needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
+priv fn room_lock(wait_ms:u64) -> std.os.Fd needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
     folder(".portal",false)?
     let fd=std.sys.Fs.open(".portal/lock",.ReadWriteCreateNoFollow)?
     errdefer std.sys.close_quiet(move fd)
-    if !exclusive_lock(fd)? {fail SyncError {message:"Workspace busy. Retry after the other operation."}}
+    if !exclusive_lock(fd,wait_ms)? {fail SyncError {message:"Workspace busy. Retry after the other operation."}}
     move fd
 }
 
-priv fn exclusive_lock(fd:std.os.Fd) -> bool needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+priv fn exclusive_lock(fd:std.os.Fd,wait_ms:u64) -> bool needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
     // Allow short journal commits to finish, but never block indefinitely
     // behind a manual sync that is waiting on a network response.
-    for attempt in 0..21 {
+    let deadline=std.sys.Clock.now()+wait_ms*1000000
+    while true {
         let held=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {
             std.sys.IoError {kind:.WouldBlock,..}=>false,_=>?
         }
         if held {return true}
-        if attempt==20 {break}
-        std.time.sleep(std.time.millis(5))
+        if std.sys.Clock.now()>=deadline {break}
+        std.time.sleep(std.time.millis(2))
     }
     false
 }
@@ -41,10 +42,10 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
     let role=a[0]
     let me=hex(pair[0..32])
     let create=role=="init" || role=="join"
-    if create {folder(".portal",true)?}
-    let lock=room_lock()?
-    defer std.sys.close_quiet(move lock)
     if create {
+        folder(".portal",true)?
+        let lock=room_lock(100)?
+        defer std.sys.close_quiet(move lock)
         if std.sys.Fs.exists(ROOM_FILE)? {fail SyncError {message:"Already initialized. Use another working directory."}}
         let owner=if role=="init" {me} else {a[1]}
         if role=="join" && owner==me {fail SyncError {message:"Use a different identity to join this owner"}}
@@ -53,6 +54,19 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
         if role=="join" {std.sys.Stdio.write_out("Sync with the owner to receive your grant.\n")?}
         return
     }
+    if kv_write(role) || role=="invite" || role=="chat" || (role=="core" && a[1]=="append") {
+        // Verify the existing snapshot in parallel with other writers. Under
+        // the lock, validate its prefix and ingest all intervening commits
+        // before choosing the sequence number and signing the new record.
+        let journal=open_journal()?
+        let lock=room_lock(1000)?
+        defer std.sys.close_quiet(move lock)
+        let _=refresh(mut journal)?
+        append_local(a,pair,me,mut journal.room)?
+        return
+    }
+    // Atomic replacement lets readers verify one snapshot without waiting
+    // on a writer or holding its lock while stdout is blocked.
     let room=load_room()?
     if kv_command(role) && !kv_write(role) {
         std.sys.Stdio.write_out(kv_read(room,a)?)?
@@ -69,17 +83,21 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
             let e=room.events[i]
             if e.topic==topic {std.sys.Stdio.write_out("${e.writer[0..12]}#${e.seq} ${e.text}\n")?}
         }
-    } else {
-        let topic=if kv_write(role) {KV_TOPIC} else if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
-        let text=if kv_write(role) {
-            let from=if role=="batch" {1} else {0}
-            encode_changes(a[from..a.len()])?
-        } else if role=="core" {a[3].clone()} else {a[1].clone()}
-        let event=signed_event(room,pair,topic,text)?
-        apply_event(mut room,event)?
-        save_room(room)?
-        std.sys.Stdio.write_out("APPENDED $topic #${length(room,me)} ${tip_id(room,me)}\n")?
     }
+}
+
+priv fn append_local(a:[str],pair:[u8],me:str,mut room:Room)
+    needs {std.sys.Fs,std.sys.Stdio,Box} fails {std.sys.IoError,SyncError} {
+    let role=a[0]
+    let topic=if kv_write(role) {KV_TOPIC} else if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
+    let text=if kv_write(role) {
+        let from=if role=="batch" {1} else {0}
+        encode_changes(a[from..a.len()])?
+    } else if role=="core" {a[3].clone()} else {a[1].clone()}
+    let event=signed_event(room,pair,topic,text)?
+    apply_event(mut room,event)?
+    save_room(room)?
+    std.sys.Stdio.write_out("APPENDED $topic #${length(room,me)} ${tip_id(room,me)}\n")?
 }
 
 priv fn local_cli(a:[str],seed:[u8]) -> u8 needs {Dht,Box,std.sys.Fs,std.sys.Stdio,std.sys.Clock} {

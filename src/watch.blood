@@ -91,13 +91,15 @@ priv fn follow_room(topic:str) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys
     let journal=open_journal()?
     launch_worker()?
     std.sys.Stdio.eprintln("Following $topic. Ctrl+C detaches. Use portal watch stop to stop replication.")
+    let active_until:u64=0
     while lease_active()? {
         let start=journal.room.events.len()
         if refresh(mut journal)? {
+            active_until=std.sys.Clock.now()+SECOND_NS
             let rows=notices(journal.room,start,topic)
             if !rows.is_empty() {std.sys.Stdio.write_out(rows)?}
         }
-        std.time.sleep(std.time.millis(100))
+        std.time.sleep(std.time.millis(if std.sys.Clock.now()<active_until {15} else {100}))
     }
 }
 
@@ -116,7 +118,7 @@ priv fn watch_command(a:[str]) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys
     if a[1]=="run" {
         let fd=std.sys.Fs.open(LEASE,.ReadWriteCreateNoFollow)?
         defer std.sys.close_quiet(move fd)
-        if !exclusive_lock(fd)? {fail SyncError {message:"A watcher already owns this workspace"}}
+        if !exclusive_lock(fd,100)? {fail SyncError {message:"A watcher already owns this workspace"}}
         if std.sys.Fs.exists(REPORT)? {std.sys.Fs.remove(REPORT)?}
         if std.sys.Fs.exists(STOP)? {std.sys.Fs.remove(STOP)?}
         let seed=std.sys.Fs.read_regular_bounded_nofollow(".peer-seed",32)?

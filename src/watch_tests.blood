@@ -54,12 +54,13 @@ test "watch: signed catch-up preserves concurrent writes, filters duplicate deli
         let room=empty_room(owner)
         folder(".portal",true)?
         save_room(room)?
+        let journal=open_journal()?
         let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
         let src=empty_room(owner)
         record(mut src,a,"+",me)?
         record(mut src,a,"messages","prior")?
         let first=watch_payload(src,p.heads,false)?
-        inbound(mut p,room,me,PATCH,first)?
+        inbound(mut p,mut journal,me,PATCH,first)?
         let disk=load_room()?
         assert disk.writers.contains(me)
         record(mut disk,b,"messages","local")?
@@ -68,8 +69,8 @@ test "watch: signed catch-up preserves concurrent writes, filters duplicate deli
         record(mut src,a,"notes","skip")?
         record(mut src,a,"messages","say \"hi\"")?
         let all=watch_payload(src,Map.new<str,Tip>(),false)?
-        inbound(mut p,room,me,PATCH,all)?
-        inbound(mut p,room,me,PATCH,all)?
+        inbound(mut p,mut journal,me,PATCH,all)?
+        inbound(mut p,mut journal,me,PATCH,all)?
         let result=load_room()?
         assert result.events.len()==start+2
         assert length(result,me)==1
@@ -95,21 +96,23 @@ test "watch: invalid patches, missing grants and forks never replace committed h
         record(mut room,a,"messages","local")?
         folder(".portal",true)?
         save_room(room)?
+        let journal=open_journal()?
         let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
         let fork=empty_room(owner)
         record(mut fork,a,"messages","other")?
         record(mut fork,a,"+",me)?
         let bad=watch_payload(fork,p.heads,false)?
-        assert try {inbound(mut p,room,me,PATCH,bad)?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PATCH,bad)?;false} catch {SyncError {..}=>true,_=>?}
         let src=empty_room(owner)
         catch_up(mut src,room)?
         record(mut src,a,"messages","no grant")?
         let data=watch_payload(src,p.heads,false)?
-        assert try {inbound(mut p,room,me,PATCH,data)?;false} catch {SyncError {..}=>true,_=>?}
-        assert try {inbound(mut p,room,me,PULSE,[])?;false} catch {SyncError {..}=>true,_=>?}
-        assert try {inbound(mut p,room,me,PATCH,[255,255,255,255])?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PATCH,data)?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PULSE,[])?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PATCH,[255,255,255,255])?;false} catch {SyncError {..}=>true,_=>?}
         assert (try fresh_records(room,[0,0,0,1,1])).is_err()
         assert (try fresh_records(room,[0])).is_err()
+        assert view_hash(journal.room)?==view_hash(room)?
         assert view_hash(load_room()?)?==view_hash(room)?
     }
 }
@@ -125,16 +128,20 @@ test "watch: record-free acknowledgements validate the full writer tip without o
         let room=empty_room(owner)
         record(mut room,a,"+",me)?
         let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
+        folder(".portal",true)?
+        save_room(room)?
+        let journal=open_journal()?
+        std.sys.Fs.remove(ROOM_FILE)?
         let good=watch_payload(room,p.heads,true)?
-        inbound(mut p,room,me,PATCH,good)?
+        inbound(mut p,mut journal,me,PATCH,good)?
         assert p.online
         let other=empty_room(owner)
         record(mut other,a,"messages","different first record")?
         let fork=watch_payload(other,p.heads,true)?
-        assert try {inbound(mut p,room,me,PATCH,fork)?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PATCH,fork)?;false} catch {SyncError {..}=>true,_=>?}
         record(mut other,a,"messages","missing second record")?
         let ahead=watch_payload(other,p.heads,true)?
-        assert try {inbound(mut p,room,me,PATCH,ahead)?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,mut journal,me,PATCH,ahead)?;false} catch {SyncError {..}=>true,_=>?}
         assert (p.heads.get(owner)?).id==tip_id(room,owner)
     }
 }

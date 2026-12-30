@@ -91,6 +91,7 @@ Now run `portal chat "Hello from A"` on the owner machine. B prints one JSON obj
 | `portal watch start` | Starts one detached worker per room directory. Safe to repeat. |
 | `portal watch status` | Reports listener state, connected peers, known peers and event count. |
 | `portal watch stop` | Stops this directory’s worker. Attached message streams exit. |
+| `portal watch --stdio` | [Keep one process open](#persistent-application-api) for reads, writes and live notifications. |
 | `portal watch run` | Runs the worker in the foreground with connection diagnostics, useful under a supervisor. |
 
 Ctrl+C in a subscriber detaches that reader. The worker keeps syncing chat, topics, grants and KV changes in the background. Multiple readers can follow independently. Use `portal tail robots/1475/status` for a live view of a single replicated key. The worker does not sync folders or start automatically after a reboot.
@@ -98,6 +99,33 @@ Ctrl+C in a subscriber detaches that reader. The worker keeps syncing chat, topi
 **Delivery.** Each subscription starts at the end of the verified local journal. It includes offline messages that arrive during catch-up. Messages already on disk are available through `portal log` or `portal core read notes`. Within a newly received batch, parents come first. Late arrivals may change the final ordering. Use the full event `id` to deduplicate when combining history and a live subscription. Topic selection filters output only. Every writer receives the whole room.
 
 **Discovery.** Run a worker on each device. The owner can invite additional writers while running. A joiner first connects to its pinned owner to receive its signed grant. Once writers know each other’s grants, they can connect directly through HyperDHT even while the owner is offline. The [worker](src/mesh.blood) exchanges writer summaries and missing signed records, sends idle keepalives and retries unavailable peers. It requires a direct path. A running worker can still have zero connected peers. Check `portal status` for `writer=true` and compare `VIEW` hashes after catch-up.
+
+### Persistent application API
+
+In the source build, launch `portal watch --stdio` as a child process in a private room directory with piped stdin and stdout. It owns the room worker. Use `portal watch stop` first if a detached worker is running. Other short-lived CLI commands can still write to the room.
+
+Try this in a new directory with the source-built executable on PATH. For a live session keep the input pipe open.
+
+```sh
+portal init
+printf '%s\n' \
+  '{"id":1,"args":["chat","Online"]}' \
+  '{"id":2,"args":["batch","put","robot/state","moving","put","robot/zone","A"]}' \
+  '{"id":3,"args":["get","robot/state"]}' | portal watch --stdio
+```
+
+Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`. The `args` array accepts `chat`, `core append`, `put`, `del`, `batch` and single-key `get` using the CLI argument order. Room permissions and record limits still apply. Drain stdout continuously while sending. Match responses by `kind` and `id` because notifications can arrive between replies.
+
+| Output kind | Meaning |
+|---|---|
+| `reply` | Request ID, `ok` and string `result`. A successful write returns the signed event ID after the local journal is atomically replaced. A successful read returns the current value. Errors include a reason. Unparseable or oversized requests use ID 0. |
+| `status` | Counts of `connected` peers, known `peers` and `events`, plus a `writer` authorization flag. A joiner should wait for `writer: true` before writing. |
+| `event` | New local or remote chat and topic records with `writer`, `seq`, `topic`, `text` and event `id`. |
+| `kv` | Winning changes with `writer`, event `id`, `key`, `value` and `deleted`. Only the final operation on each key in a batch is visible. |
+
+The worker verifies history once at startup, caches current key values and streams new changes without replaying old records. Use `get` for the initial value. Ordinary CLI writes are picked up by a journal check. The worker verifies new peer records before publishing them and restores the previous snapshot if a patch fails validation.
+
+Closing stdin stops the worker. A successful local reply does not guarantee delivery to other machines. Keep the worker running until the receiving application acknowledges delivery if that matters. Treat a process exit without a reply as an uncertain outcome and check history before retrying. Diagnostics go to stderr. The API uses inherited pipes and adds no local listening port or runtime package.
 
 ### Manual first exchange
 
@@ -347,6 +375,7 @@ cd portal
 | `./portal-dev test` | Run release tests for the host and test driver |
 | `./portal-dev check` | Run the compiler checks and lint |
 | `./portal-dev build` | Compile the local host executable |
+| `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |
 | `./portal-dev system-test --live` | Also test discovery, replication, disconnects and end-to-end delivery |
@@ -391,13 +420,15 @@ From a development checkout with the Portal SDK installed, run the two stacks on
 ./portal-dev compare --rounds 2 --messages 32 --probes 10 --json > comparison.jsonl
 ./portal-dev compare --only holepunch
 ./portal-dev compare --only portal
+./portal-dev compare --only portal-cli
 ```
 
 This optional lab needs Node.js 22+ and npm on the development machines. First use installs [locked dependencies](dev/holepunch/package-lock.json) inside the lab and builds the Portal host. The distributed host executable and installers have no dependency on Node or Bare. The command uses public HyperDHT discovery and needs UDP connectivity even for two peers on one machine.
 
-* **Portal** uses the compiled CLI, a foreground replication worker, a JSON subscriber and the KV tail. Each write launches a CLI process against the signed journal.
+* **Portal** keeps one compiled `portal watch --stdio` process per peer open for replication, writes, reads and notifications.
+* **Portal CLI** is available with `--only portal-cli` for comparison. It uses a foreground worker, separate chat and KV subscribers and a new CLI process for each write.
 * **Holepunch** runs a [separate application in Bare](dev/holepunch/peer.js). It uses [Hyperswarm](https://github.com/holepunchto/hyperswarm) with pinned Noise keys, [Corestore](https://github.com/holepunchto/corestore) and Hypercore replication, an [Autobase](https://github.com/holepunchto/autobase) owner granting a second writer, and a [Hyperbee](https://github.com/holepunchto/hyperbee) view. An already-running Bare process handles writes. The view reader assumes the scripted turn order and a single sender during the burst.
-* The [Node driver](dev/holepunch/compare.cjs) controls processes and measures wall time. Each stack delivers its own data over its own connections. The experiment compares application paths, including the cost of starting Portal commands. It cannot isolate network transport, database or language performance.
+* The [Node driver](dev/holepunch/compare.cjs) controls processes and measures wall time. Each stack delivers its own data over its own connections. The experiment compares application paths, including command startup costs when using `portal-cli`. It cannot isolate network transport, database or language performance.
 
 Each round uses new identities and disk stores. Odd rounds run Portal first and even rounds run Holepunch first. The default is one round. Use 1–10 rounds, 1–50 probes and 1–512 burst messages. Each JSON line describes one successful stack and round. A failed peer, missing message, duplicate, incorrect KV read or timeout fails the command. Check the exit status before comparing results.
 

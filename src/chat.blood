@@ -62,7 +62,9 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
         let lock=room_lock(1000)?
         defer std.sys.close_quiet(move lock)
         let _=refresh(mut journal)?
-        append_local(a,pair,me,mut journal.room)?
+        let topic=append_record(a,pair,mut journal.room)?
+        save_room(journal.room)?
+        std.sys.Stdio.write_out("APPENDED $topic #${length(journal.room,me)} ${tip_id(journal.room,me)}\n")?
         return
     }
     // Atomic replacement lets readers verify one snapshot without waiting
@@ -86,8 +88,7 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
     }
 }
 
-priv fn append_local(a:[str],pair:[u8],me:str,mut room:Room)
-    needs {std.sys.Fs,std.sys.Stdio,Box} fails {std.sys.IoError,SyncError} {
+priv fn append_record(a:[str],pair:[u8],mut room:Room) -> str needs {Box} fails {SyncError} {
     let role=a[0]
     let topic=if kv_write(role) {KV_TOPIC} else if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
     let text=if kv_write(role) {
@@ -96,8 +97,7 @@ priv fn append_local(a:[str],pair:[u8],me:str,mut room:Room)
     } else if role=="core" {a[3].clone()} else {a[1].clone()}
     let event=signed_event(room,pair,topic,text)?
     apply_event(mut room,event)?
-    save_room(room)?
-    std.sys.Stdio.write_out("APPENDED $topic #${length(room,me)} ${tip_id(room,me)}\n")?
+    topic.clone()
 }
 
 priv fn local_cli(a:[str],seed:[u8]) -> u8 needs {Dht,Box,std.sys.Fs,std.sys.Stdio,std.sys.Clock} {

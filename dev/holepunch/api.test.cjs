@@ -1,0 +1,72 @@
+// Exercise the shipping process boundary with built-in modules only.
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { spawn, execFileSync } = require('node:child_process')
+const { mkdtempSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { createInterface } = require('node:readline')
+const { once } = require('node:events')
+const exe = join(__dirname, '../..', process.platform === 'win32' ? 'portal.exe' : 'portal')
+
+test('framed input, commit notifications, external writes and restart', { timeout: 15000 }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'portal-api-'))
+  const cli = (...args) => execFileSync(exe, args, { cwd, timeout: 5000, encoding: 'utf8' }).trim()
+  let p
+  t.after(async () => {
+    if (p && p.exitCode === null && !p.signalCode) {
+      const ended = once(p, 'close')
+      p.kill()
+      await ended
+    }
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  function start () {
+    p = spawn(exe, ['watch', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'inherit'] })
+    const stream = createInterface({ input: p.stdout })[Symbol.asyncIterator]()
+    return async function next () {
+      for (;;) {
+        const row = await stream.next()
+        assert.equal(row.done, false, 'unexpected EOF')
+        const msg = JSON.parse(row.value)
+        if (msg.kind !== 'status') return msg
+      }
+    }
+  }
+  async function stop () {
+    const closed = once(p, 'close')
+    p.stdin.end()
+    assert.deepEqual(await closed, [0, null])
+  }
+  const line = (id, ...args) => JSON.stringify({ id, args }) + '\n'
+  cli('init')
+  const read = start()
+  // Valid JSON larger than one read chunk, followed by bad frames.
+  p.stdin.write(' '.repeat(9500) + line(1, 'chat', 'first'))
+  const chat = await read()
+  assert.equal(chat.ok, true)
+  const event = await read()
+  assert.equal(event.id, chat.result)
+  assert.equal(event.text, 'first')
+  p.stdin.write('bad\n' + 'x'.repeat(32769) + '\n' + line(2, 'core') + line(3, 'get', ''))
+  for (const id of [0, 0, 2, 3]) {
+    const r = await read()
+    assert.equal(r.ok, false)
+    assert.equal(r.id, id)
+  }
+  p.stdin.write(line(4, 'batch', 'put', 'k', 'hidden', 'put', 'k', 'visible') + line(5, 'get', 'k'))
+  const batch = await read()
+  const update = await read()
+  assert.equal(update.kind, 'kv')
+  assert.equal(update.value, 'visible')
+  assert.equal(update.id, batch.result)
+  assert.deepEqual(await read(), { kind: 'reply', ok: true, id: 5, result: 'visible' })
+  cli('chat', 'external')
+  assert.equal((await read()).text, 'external')
+  await stop()
+  assert.equal(cli('get', 'k'), 'visible')
+  const again = start()
+  p.stdin.write(line(6, 'get', 'k'))
+  assert.deepEqual(await again(), { kind: 'reply', ok: true, id: 6, result: 'visible' })
+  await stop()
+})

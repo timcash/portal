@@ -55,7 +55,11 @@ priv fn refresh(mut t:Journal) -> bool needs {std.sys.Fs,Box} fails {std.sys.IoE
     if bytes.len()<n || !std.bytes.eq(t.bytes,bytes.view_of()[0..n]) {
         fail SyncError {message:"Room history was replaced or truncated. Restart the reader."}
     }
-    ingest(mut t.room,bytes.view_of()[n..bytes.len()])?
+    try {ingest(mut t.room,bytes.view_of()[n..bytes.len()])?}
+    catch {SyncError {message}=>{
+        t.room=parse_room(t.bytes)?
+        fail SyncError {message}
+    }}
     t.bytes=bytes
     t.stamp=stamp
     true

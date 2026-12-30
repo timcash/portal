@@ -1,0 +1,45 @@
+namespace portal
+
+test "stdio: only explicit watch mode, strict JSON framing" {
+    assert request_ok(["watch","--stdio"])
+    assert !request_ok(["watch","--stdio","anything"])
+    let c=request(std.bytes.of_str("{\"id\":9,\"args\":[\"chat\",\"hi\"]}"))?
+    assert c.id==9 && c.args.len()==2 && c.args[1]=="hi"
+    assert (try request([255])).is_err()
+    assert (try request([123])).is_err()
+}
+
+test "stdio: snapshot does not replay, batches coalesce, late writes cannot undo deletes" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let room=empty_room(hex(a[0..32]))
+        let other=empty_room(room.owner)
+        record(mut room,a,"+",hex(b[0..32]))?
+        catch_up(mut other,room)?
+        record(mut other,b,KV_TOPIC,encode_changes(["put","k","late"])?)?
+        record(mut room,a,KV_TOPIC,encode_changes(["put","k","initial"])?)?
+        let api=api_new()
+        assert project(mut api,room,false)?.is_empty()
+        assert api.values.get("k")?=="initial"
+        record(mut room,a,KV_TOPIC,encode_changes(["put","k","skip","del","k"])?)?
+        let event=room.events[room.events.len()-1]
+        let expected=std.json.encode(KeyUpdate {writer:room.owner.clone(),key:"k",value:"",deleted:true,id:event.id.clone()})
+        assert project(mut api,room,true)?.to_str()?=="${expected}\n"
+        catch_up(mut room,other)?
+        assert project(mut api,room,true)?.is_empty()
+        assert !api.values.contains("k")
+        record(mut room,a,"notes","hi")?
+        assert !project(mut api,room,true)?.is_empty()
+        assert project(mut api,room,true)?.is_empty()
+    }
+}
+
+test "watch: a queued reply skips the empty acknowledgement delay" {
+    let p=Neighbor {pk:"peer",ctx:0,dial:true,heads:Map.new<str,Tip>(),turn:true,received_count:9,ack_at:100}
+    assert waiting_for_reply(p,9,99)
+    assert !waiting_for_reply(p,10,99)
+    assert !waiting_for_reply(p,9,100)
+}

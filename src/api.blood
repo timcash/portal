@@ -1,0 +1,188 @@
+namespace portal
+
+// Inherited pipes only. One application owns the room worker. libuv
+// delivers at most one chunk per tick so stdin cannot starve peer traffic.
+priv const INPUT_LIMIT:u64=32768
+priv const CHUNK_BYTES:u64=8192
+priv const PIPE_HANDLE:i32=7
+priv const TIMER_HANDLE:i32=13
+
+@c_fn("peer_buffer")
+pub fn input_buffer(handle:u64,_suggested:u64,buf:u64) {
+    provide {Dht} {
+        let ptr=Dht.handle_data(handle)+DATA
+        // uv_buf_t is {ULONG len, char *base} on Win64 and reversed on Unix.
+        put(buf,0,if std.os.windows() {CHUNK_BYTES} else {ptr})
+        put(buf,8,if std.os.windows() {ptr} else {CHUNK_BYTES})
+    }
+}
+
+@c_fn("peer_input")
+pub fn input_ready(handle:u64,n:i64,_buf:u64) {
+    provide {Dht} {
+        if n==0 {return}
+        let ctx=Dht.handle_data(handle)
+        let _=Dht.read_stop(handle)
+        if n<0 {put(ctx,CLOSED,1)}
+        else {put(ctx,RECEIVED,n.to_u64())}
+    }
+}
+
+@c_fn("peer_wake")
+pub fn wake(_timer:u64) {}
+
+priv fn resume_input(pipe:u64) needs {Dht} fails {SyncError} {
+    if Dht.read_start(pipe,Dht.buffer_cb().raw(),Dht.input_cb().raw())!=0 {
+        fail SyncError {message:"Could not read application pipe"}
+    }
+}
+
+priv fn open_input(ev:u64,ctx:u64) needs {Dht} fails {SyncError} {
+    let pipe=Dht.alloc(1,Dht.handle_size(PIPE_HANDLE))
+    if pipe==0 || Dht.pipe_init(ev,pipe,0)!=0 {
+        Dht.free(pipe)
+        fail SyncError {message:"Cannot initialize input pipe"}
+    }
+    put(ctx,STREAM,pipe)
+    Dht.set_data(pipe,ctx)
+    if Dht.pipe_open(pipe,0)!=0 {fail SyncError {message:"Use a pipe for stdin with watch --stdio"}}
+    let timer=Dht.alloc(1,Dht.handle_size(TIMER_HANDLE))
+    if timer==0 || Dht.timer_init(ev,timer)!=0 {
+        Dht.free(timer)
+        fail SyncError {message:"Cannot initialize wake timer"}
+    }
+    put(ctx,NODE,timer)
+    resume_input(pipe)?
+}
+
+@derive(std.Json)
+priv struct Call {id:u64,args:Vec<str>}
+@derive(std.Json)
+priv struct Reply {kind:str="reply",id:u64,ok:bool,result:str}
+@derive(std.Json)
+priv struct State {kind:str="status",connected:u64,peers:u64,events:u64,writer:bool}
+@derive(std.Json)
+priv struct Message {kind:str="event",writer:str,topic:str,text:str,seq:u64,id:str}
+@derive(std.Json)
+priv struct KeyUpdate {kind:str="kv",writer:str,key:str,value:str,deleted:bool,id:str}
+priv struct Api {
+    line:std.bytes.Bytes,overflow:bool=false,cursor:u64=0,
+    latest:Map<str,u64>,values:Map<str,str>
+}
+
+priv fn api_new() -> Api {
+    Api {line:std.bytes.Bytes.new(),latest:Map.new<str,u64>(),values:Map.new<str,str>()}
+}
+
+// Only the last write per key in a transaction is visible. Remember
+// tombstone positions too, so a late offline record cannot undo a delete.
+priv fn project(mut api:Api,room:Room,emit:bool) -> std.bytes.Bytes fails {SyncError} {
+    let rows=std.bytes.Bytes.new()
+    if api.cursor==room.events.len() {return rows}
+    for i in ordered_since(room,api.cursor) {
+        let e=room.events[i]
+        if e.topic==KV_TOPIC {
+            let ops=decode_changes(e.text)?
+            let j=ops.len()
+            while j>0 {
+                j-=1
+                let op=ops[j]
+                if api.latest.get_view(op.key) is .Some(prev) {
+                    let old=room.events[prev]
+                    if e.height<old.height || (e.height==old.height && std.text.cmp(e.id,old.id)!=.Greater) {continue}
+                }
+                api.latest.insert(op.key.clone(),i)
+                if op.deleted {let _=api.values.remove(op.key)}
+                else {api.values.insert(op.key.clone(),op.value.clone())}
+                if emit {
+                    rows.push_str(std.json.encode(KeyUpdate {writer:e.writer.clone(),key:op.key.clone(),
+                        value:op.value.clone(),deleted:op.deleted,id:e.id.clone()}))
+                    rows.push_byte(10)
+                }
+            }
+        } else if emit && e.topic!="+" {
+            rows.push_str(std.json.encode(Message {writer:e.writer.clone(),topic:e.topic.clone(),
+                text:e.text.clone(),seq:e.seq,id:e.id.clone()}))
+            rows.push_byte(10)
+        }
+    }
+    api.cursor=room.events.len()
+    rows
+}
+
+priv fn reply(id:u64,ok:bool,result:str) -> str {
+    let row=std.json.encode(Reply {id,ok,result:result.clone()})
+    "${row}\n"
+}
+
+priv fn request(line:[u8]) -> Call fails {SyncError} {
+    let text=std.text.from_utf8_slice(line) ?? fail SyncError {message:"Invalid UTF-8"}
+    std.json.decode<Call>(text) ?? fail SyncError {message:"Expected JSON with id and args"}
+}
+
+priv fn api_call(mut api:Api,mut journal:Journal,pair:[u8],call:Call)
+    needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,Box} fails {SyncError,std.sys.IoError} {
+    let a=call.args
+    let id=call.id
+    if id==0 || a.is_empty() || !local_args(a) || !(a[0]=="chat" || kv_write(a[0]) ||
+        (a[0]=="core" && a[1]=="append") || (a[0]=="get" && a.len()==2)) {
+        std.sys.Stdio.write_out(reply(id,false,"Use a positive id and chat, core append, put, del, batch or get"))?
+        return
+    }
+    let answer=""
+    if a[0]=="get" {
+        try {check_key(a[1])?} catch {SyncError {message}=>{
+            std.sys.Stdio.write_out(reply(id,false,message))?
+            return
+        }}
+        let _=refresh(mut journal)?
+        let changes=project(mut api,journal.room,true)?
+        if !changes.is_empty() {std.sys.Stdio.write_out(changes)?}
+        answer=if api.values.get_view(a[1]) is .Some(value) {reply(id,true,value)} else {reply(id,false,"Key not found")}
+    } else {
+        // A failure refreshing or publishing the journal is fatal: never
+        // acknowledge a write from an uncommitted in-memory state.
+        let lock=try {room_lock(100)?} catch {
+            SyncError {message}=>{std.sys.Stdio.write_out(reply(id,false,message))?;return},
+            _=>?
+        }
+        defer std.sys.close_quiet(move lock)
+        let _=refresh(mut journal)?
+        answer=try {
+            let _=append_record(a,pair,mut journal.room)?
+            let e=journal.room.events[journal.room.events.len()-1]
+            add_record(mut journal.bytes,e)
+            publish(ROOM_FILE,journal.bytes)?
+            journal.stamp=std.sys.Fs.stat(ROOM_FILE)?
+            reply(id,true,e.id)
+        } catch {SyncError {message}=>reply(id,false,message),_=>?}
+    }
+    std.sys.Stdio.write_out(answer)?
+}
+
+priv fn handle_input(ctx:u64,mut api:Api,mut journal:Journal,pair:[u8])
+    needs {Dht,std.sys.Clock,std.sys.Fs,std.sys.Stdio,Box} fails {SyncError,std.sys.IoError} {
+    let n=get(ctx,RECEIVED)
+    if n==0 {return}
+    if n>CHUNK_BYTES {fail SyncError {message:"Invalid input size"}}
+    let bytes=Vec.filled<u8>(n,0)
+    let _=Dht.read(mut bytes,ctx+DATA,n)
+    put(ctx,RECEIVED,0)
+    for b in bytes {
+        if b==10 {
+            let input=try {
+                if api.overflow {fail SyncError {message:"Request exceeds 32768 bytes"}}
+                request(api.line)?
+            } catch {SyncError {message}=>{
+                std.sys.Stdio.write_out(reply(0,false,message))?
+                api.line.clear()
+                api.overflow=false
+                continue
+            }}
+            api_call(mut api,mut journal,pair,input)?
+            api.line.clear()
+        } else if api.line.len()==INPUT_LIMIT {api.overflow=true}
+        else {api.line.push_byte(b)}
+    }
+    resume_input(get(ctx,STREAM))?
+}

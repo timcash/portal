@@ -8,6 +8,19 @@ namespace portal
 }
 
 priv extern service Dht {
+    fn handle_size(kind:i32) -> u64 = "uv_handle_size"
+    fn handle_data(handle:u64) -> u64 = "uv_handle_get_data"
+    fn set_data(handle:u64,data:u64) = "uv_handle_set_data"
+    fn pipe_init(ev:u64,handle:u64,ipc:i32) -> i32 = "uv_pipe_init"
+    fn pipe_open(handle:u64,fd:i32) -> i32 = "uv_pipe_open"
+    fn read_start(handle:u64,allocate:u64,read:u64) -> i32 = "uv_read_start"
+    fn read_stop(handle:u64) -> i32 = "uv_read_stop"
+    fn timer_init(ev:u64,handle:u64) -> i32 = "uv_timer_init"
+    fn timer_start(handle:u64,cb:u64,ms:u64,repeat:u64) -> i32 = "uv_timer_start"
+    fn close_handle(handle:u64,cb:u64) = "uv_close"
+    @c_symbol("peer_buffer") fn buffer_cb() -> std.ffi.CFn<fn(u64,u64,u64)->()>
+    @c_symbol("peer_input") fn input_cb() -> std.ffi.CFn<fn(u64,i64,u64)->()>
+    @c_symbol("peer_wake") fn wake_cb() -> std.ffi.CFn<fn(u64)->()>
     fn executable(@ptr mut path:[u8],@ptr mut len:[u64]) -> i32 = "uv_exepath"
     fn event_loop() -> u64 = "uv_default_loop"
     fn run(event_loop:u64,mode:i32) -> i32 = "uv_run"

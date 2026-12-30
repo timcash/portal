@@ -15,6 +15,7 @@ const exe = process.platform === 'win32' ? 'portal.exe' : 'portal'
 const portal = process.env.PORTAL_BIN || (fs.existsSync(path.join(__dirname,exe))
   ? path.join(__dirname,exe) : path.resolve(__dirname,'../..',exe))
 const engines = ['portal', 'holepunch']
+const supported = [...engines, 'portal-cli']
 const clock = () => performance.now()
 const ms = t => Math.round(clock() - t)
 const parse = s => JSON.parse(s.trim())
@@ -44,7 +45,7 @@ async function prepare (dir) {
 
 async function endpoint (dir, role, engine, other, count, probes) {
   const server = role === 'serve'
-  check(engines.includes(engine) && ['serve','connect'].includes(role), 'Invalid test role')
+  check(supported.includes(engine) && ['serve','connect'].includes(role), 'Invalid test role')
   check(Number.isInteger(count) && count >= 1 && count <= 512 && Number.isInteger(probes) && probes >= 1 && probes <= 50, 'Invalid workload')
   const start = clock()
   const incoming = new Set()
@@ -54,7 +55,19 @@ async function endpoint (dir, role, engine, other, count, probes) {
   let task
   let worker
   let kvReader
-  const isPortal = engine === 'portal'
+  const isPortal = engine !== 'holepunch'
+  const api = engine === 'portal'
+  const replies = new Map()
+  let serial = 0
+  async function request (args) {
+    const id = ++serial
+    task.stdin.write(JSON.stringify({ id, args }) + '\n')
+    await wait(() => replies.has(id), 'API reply')
+    const res = replies.get(id)
+    replies.delete(id)
+    check(res.ok, 'API request failed: ' + res.result)
+    return res.result
+  }
   const fail = e => { failure = e }
   async function wait (fn, stage, limit = 30000) {
     const deadline = clock() + limit
@@ -86,6 +99,7 @@ async function endpoint (dir, role, engine, other, count, probes) {
     incoming.add(text)
   }
   async function send (text, kv = false) {
+    if (api) return request(kv ? ['put','state',text] : ['chat',text])
     if (isPortal) return kv ? cli(dir, 'put', 'state', text) : cli(dir, 'chat', text)
     task.stdin.write(JSON.stringify({ text, kv }) + '\n')
     await wait(() => stored.has(text), 'local append')
@@ -97,17 +111,28 @@ async function endpoint (dir, role, engine, other, count, probes) {
         await cli(dir,'init')
         await cli(dir,'invite',other.portal)
       } else await cli(dir,'join',other.portal)
-      let running = false
-      worker = launch(portal,['watch','run'], s => { running = true; if (s.includes('connected=1 ')) ready = true })
-      await wait(() => running, 'worker startup')
-      let subscribed = false
-      task = launch(portal,['watch'], s => {
-        const msg = parse(s)
-        if (msg.writer === other.portal) receive(msg.text)
-      }, s => { if (s.includes('Following messages')) subscribed = true })
-      await wait(() => subscribed, 'subscriber')
-      if (server) {
-        kvReader = launch(portal,['tail','state'], s => { if (s === 'put\tstate\tupdated') receive('updated') })
+      if (api) {
+        task = launch(portal,['watch','--stdio'], s => {
+          const msg = parse(s)
+          if (msg.kind === 'status') ready = msg.connected === 1 && msg.writer
+          if (msg.kind === 'reply') replies.set(msg.id, msg)
+          if (msg.writer !== other.portal) return
+          if (msg.kind === 'event') receive(msg.text)
+          if (msg.kind === 'kv' && msg.key === 'state' && !msg.deleted) receive(msg.value)
+        })
+      } else {
+        let running = false
+        worker = launch(portal,['watch','run'], s => { running = true; if (s.includes('connected=1 ')) ready = true })
+        await wait(() => running, 'worker startup')
+        let subscribed = false
+        task = launch(portal,['watch'], s => {
+          const msg = parse(s)
+          if (msg.writer === other.portal) receive(msg.text)
+        }, s => { if (s.includes('Following messages')) subscribed = true })
+        await wait(() => subscribed, 'subscriber')
+        if (server) {
+          kvReader = launch(portal,['tail','state'], s => { if (s === 'put\tstate\tupdated') receive('updated') })
+        }
       }
     } else {
       task = launch(bare,[peer,role,other.noise,other.writer], line => {
@@ -130,7 +155,7 @@ async function endpoint (dir, role, engine, other, count, probes) {
       check(incoming.size === 1 + probes + count, 'Unexpected event count')
       await send('replicated')
       await received('updated')
-      if (isPortal) check(await cli(dir,'get','state') === 'updated', 'Incorrect KV state')
+      if (isPortal) check((api ? await request(['get','state']) : await cli(dir,'get','state')) === 'updated', 'Incorrect KV state')
       await send('kv-ok')
       await received('finished')
       return
@@ -168,8 +193,8 @@ async function endpoint (dir, role, engine, other, count, probes) {
       kv_ms: kvMs, samples_ms: samples }
   } finally {
     if (worker) await cli(dir,'watch','stop').catch(() => {})
-    if (task && !isPortal) task.stdin.end()
-    if (task && !isPortal && task.exitCode === null) {
+    if (task && !worker) task.stdin.end()
+    if (task && !worker && task.exitCode === null) {
       for (let i=0; i<50 && task.exitCode === null; i++) await sleep(20)
     }
     for (const p of [task,worker,kvReader]) if (p && children.has(p)) p.kill()
@@ -256,7 +281,7 @@ async function main (args) {
       default: throw Error('Unknown option')
     }
   }
-  check(c.engines.every(e=>engines.includes(e)) && Number.isInteger(c.count) && c.count>=1 && c.count<=512 &&
+  check(c.engines.every(e=>supported.includes(e)) && Number.isInteger(c.count) && c.count>=1 && c.count<=512 &&
     Number.isInteger(c.probes) && c.probes>=1 && c.probes<=50, 'Choose 1..512 messages and 1..50 probes')
   check(!!c.node===!!c.remoteDir && (!c.windows || c.node), 'Use --node with --remote-dir')
   check(Number.isInteger(c.rounds) && c.rounds>=1 && c.rounds<=10, 'Choose 1..10 rounds')

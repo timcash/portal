@@ -420,11 +420,14 @@ Run from Rosie with an existing Dialtone session. The [network test driver](dev/
 ```sh
 ./portal-dev metal-test --list
 ./portal-dev metal-test --node vm-us --node jetson-9
+./portal-dev metal-test --storage-only --legion-main
 ./portal-dev metal-test --node cell001-debug-1 --owner vm-us
-./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=vm-us > network.jsonl
+./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=jetson-9 > network.jsonl
 ```
 
 The driver checks the probe in `~/.dialtone-metal` and selects online names from the explicit platform list in the driver. No new peer is automatically trusted. Repeat `--node` for strict selection. A requested offline target fails the command. On Rosie, `--legion-main` explicitly selects the existing authorized `legion` alias on the main channel for the same Windows workstation. Other peers stay on metal. The driver never joins a channel, requests privileges or restarts Dialtone.
+
+To isolate disk and signature checks from connectivity problems, `--storage-only` runs a four-event fixture locally on each selected remote host. It checks a deletion, offline append, audit, cache corruption, rebuild and signed grant rejection. It skips the large automatic checkpoint, discovery and replication tests. These results are labeled separately.
 
 By default, Rosie owns the room. With `--owner`, a separate online node grants access to both writers. The test requires all three histories to agree after both replication rounds. A three-writer result proves convergence, but does not identify which pair carried each event. Select targets distinct from the owner. Repeat `--owner-for TARGET=OWNER` to override ownership for individual trials in the same run. This keeps the other rooms on the two-writer test.
 

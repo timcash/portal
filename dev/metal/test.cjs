@@ -43,11 +43,13 @@ function options (args) {
         check(Object.hasOwn(targets, opts.owner), 'Choose a supported owner')
         break
       case '--legion-main': opts.main = true; break
+      case '--storage-only': opts.storage = true; break
       case '--list': opts.list = true; break
       case '--jobs': opts.jobs = Number(args.shift()); break
       default: throw Error('Unknown metal-test option')
     }
   }
+  check(!opts.storage || (!opts.owner && !opts.owners.size), 'Choose storage-only or a replicated room')
   check(Number.isInteger(opts.jobs) && opts.jobs >= 1 && opts.jobs <= 5, 'Choose 1–5 jobs')
 }
 // Never propagate child errors containing raw commands, tickets, or daemon output.
@@ -163,6 +165,15 @@ async function seed (p, start) {
   }
   p.stdout.resume()
 }
+async function cleanTrial (target) {
+  // An in-flight connect may outlast the CLI's first stop request.
+  // The trial directory and stop request are both idempotent.
+  try { await target.clean() } catch (e) {
+    if (e.message !== 'Dialtone exit 40' && e.message !== 'Dialtone exit 11') throw e
+    await sleep(2000)
+    await target.clean()
+  }
+}
 async function trial (name) {
   const id = 'portal-trial-' + randomBytes(10).toString('hex')
   const remote = peer(name, id)
@@ -215,50 +226,63 @@ async function trial (name) {
     const guest = await cmd('id')
     const owner = await local('id')
     check(key(owner) && key(guest), 'public identities')
-    if (third) {
-      result.room_owner = roomOwner
-      result.owner_channel = third.channel
-      await third.stage()
-      const pk = await third.command('id')
-      check(key(pk), 'owner identity')
-      await third.command('init')
-      await third.command('invite', owner)
-      await third.command('invite', guest)
-      await local('join', pk)
-      await cmd('join', pk)
-      await third.command('watch', 'start')
+    let original
+    const prefix = opts.storage ? 3 : 2057
+    if (opts.storage) {
+      result.mode = 'storage-only'
+      step = 'local fixture'
+      await cmd('init')
+      await cmd('invite', owner)
+      await cmd('put', 'test/old', 'old')
+      await cmd('batch', 'put', 'test/key', 'live', 'del', 'test/old')
+      original = snapshot(await cmd('audit'))
+      snapshot(await cmd('checkpoint'), original)
     } else {
-      await local('init')
-      await local('invite', guest)
-      await cmd('join', owner)
+      if (third) {
+        result.room_owner = roomOwner
+        result.owner_channel = third.channel
+        await third.stage()
+        const pk = await third.command('id')
+        check(key(pk), 'owner identity')
+        await third.command('init')
+        await third.command('invite', owner)
+        await third.command('invite', guest)
+        await local('join', pk)
+        await cmd('join', pk)
+        await third.command('watch', 'start')
+      } else {
+        await local('init')
+        await local('invite', guest)
+        await cmd('join', owner)
+      }
+      step = 'seed'
+      proc = spawn(host, ['watch', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'ignore'] })
+      proc.stdin.on('error', () => {})
+      proc.done = once(proc, 'close')
+      const timer = setTimeout(() => proc.kill(), 100000)
+      try { await seed(proc, third ? 2 : 1) } finally { clearTimeout(timer) }
+      original = snapshot(await local('audit'))
+      if (third) {
+        step = 'owner catch-up'
+        await until(async () => (await third.command('watch', 'status')).includes('events=2057'))
+        snapshot(await third.command('audit'), original)
+      }
+      step = 'initial replication'
+      const t = Date.now()
+      await syncUntil(line => /events=2057\b/.test(line))
+      result.catchup_ms = Date.now() - t
+      step = 'automatic index'
+      const status = await cmd('status')
+      snapshot(status, original)
+      const counts = status.match(/INDEX restored=(\d+) verified=(\d+)/)
+      check(counts && +counts[1] >= 2048 && +counts[1] + +counts[2] === 2057, 'automatic index')
+      if (+counts[2] > 0) snapshot(await cmd('checkpoint'), original)
     }
-    step = 'seed'
-    proc = spawn(host, ['watch', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'ignore'] })
-    proc.stdin.on('error', () => {})
-    proc.done = once(proc, 'close')
-    const timer = setTimeout(() => proc.kill(), 100000)
-    try { await seed(proc, third ? 2 : 1) } finally { clearTimeout(timer) }
-    const original = snapshot(await local('audit'))
-    if (third) {
-      step = 'owner catch-up'
-      await until(async () => (await third.command('watch', 'status')).includes('events=2057'))
-      snapshot(await third.command('audit'), original)
-    }
-    step = 'initial replication'
-    const t = Date.now()
-    await syncUntil(line => /events=2057\b/.test(line))
-    result.catchup_ms = Date.now() - t
-    step = 'automatic index'
-    const status = await cmd('status')
-    snapshot(status, original)
-    const counts = status.match(/INDEX restored=(\d+) verified=(\d+)/)
-    check(counts && +counts[1] >= 2048 && +counts[1] + +counts[2] === 2057, 'automatic index')
-    if (+counts[2] > 0) snapshot(await cmd('checkpoint'), original)
     check(await cmd('ls', 'test/') === 'test/key\tlive', 'tombstone view')
     step = 'offline suffix'
     await cmd('put', 'test/reply', 'received')
     const partial = await cmd('status')
-    check(/INDEX restored=2057 verified=1/.test(partial), 'one verified suffix')
+    check(partial.includes(`INDEX restored=${prefix} verified=1`), 'one verified suffix')
     const expected = snapshot(partial)
     check(expected !== original, 'missing offline append')
     const audit = await remote.timed('audit')
@@ -267,21 +291,23 @@ async function trial (name) {
     step = 'corrupt cache fallback'
     await remote.corrupt()
     const recovered = await cmd('status')
-    check(/INDEX restored=0 verified=2058/.test(recovered), 'full verification')
+    check(recovered.includes(`INDEX restored=0 verified=${prefix + 1}`), 'full verification')
     snapshot(recovered, expected)
     step = 'rebuild'
     snapshot(await cmd('checkpoint'), expected)
     const {text: restored, ms} = await remote.timed('status')
     result.cached_ms = ms
-    check(/INDEX restored=2058 verified=0/.test(restored), 'rebuilt index')
+    check(restored.includes(`INDEX restored=${prefix + 1} verified=0`), 'rebuilt index')
     snapshot(restored, expected)
-    step = 'restart and return replication'
-    await syncUntil(async () => (await local('watch', 'status')).includes('events=2058'))
-    check(await local('get', 'test/reply') === 'received', 'reply value')
-    snapshot(await local('audit'), expected)
-    if (third) {
-      await until(async () => (await third.command('watch', 'status')).includes('events=2058'))
-      snapshot(await third.command('audit'), expected)
+    if (!opts.storage) {
+      step = 'restart and return replication'
+      await syncUntil(async () => (await local('watch', 'status')).includes('events=2058'))
+      check(await local('get', 'test/reply') === 'received', 'reply value')
+      snapshot(await local('audit'), expected)
+      if (third) {
+        await until(async () => (await third.command('watch', 'status')).includes('events=2058'))
+        snapshot(await third.command('audit'), expected)
+      }
     }
     step = 'signed grant tamper rejection'
     await remote.damageGrant()
@@ -293,7 +319,7 @@ async function trial (name) {
       check(rejected, 'accepted damaged history')
     }
     result.tamper_rejected = true
-    result.events = 2058
+    result.events = prefix + 1
     result.view = expected
     result.passed = true
   } catch (e) {
@@ -310,9 +336,9 @@ async function trial (name) {
     }
     try { rmSync(cwd, { recursive: true, force: true, maxRetries: 3 }) } catch { result.passed = false; result.localCleanup = false }
     if (third) {
-      try { await third.clean() } catch { result.passed = false; result.ownerDirectory = id + '-owner' }
+      try { await cleanTrial(third) } catch { result.passed = false; result.ownerDirectory = id + '-owner' }
     }
-    try { await remote.clean(); result.cleaned = true } catch {
+    try { await cleanTrial(remote); result.cleaned = true } catch {
       result.passed = false
       result.cleaned = false
       result.directory = id

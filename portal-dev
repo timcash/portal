@@ -120,7 +120,7 @@ case "${1:-help}" in
         (cd dev && blood test --release && blood check && blood lint)
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
-       ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
+       ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
        ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
        ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
                             [--node NAME --remote-dir DIR [--windows]]

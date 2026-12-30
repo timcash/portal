@@ -94,6 +94,11 @@ case "${1:-help}" in
     setup) setup ;;
     test) blood test --release; (cd dev && blood test --release) ;;
     system-test) shift; system_test build "$@" ;;
+    storage-test)
+        shift
+        command -v node >/dev/null || fail "The storage test requires Node.js 22+."
+        blood build --release -o "$output"
+        exec node dev/storage/test.cjs "$@" ;;
     api-test)
         command -v node >/dev/null || fail "The pipe integration test requires Node.js 22+."
         blood build --release -o "$output"
@@ -110,6 +115,7 @@ case "${1:-help}" in
         (cd dev && blood test --release && blood check && blood lint)
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
+       ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
        ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
                             [--node NAME --remote-dir DIR [--windows]]
        ./portal-dev system-test [--messages 4..512] [--json] [--live [--max-p95-ms N]]

@@ -68,5 +68,18 @@ test('framed input, commit notifications, external writes and restart', { timeou
   const again = start()
   p.stdin.write(line(6, 'get', 'k'))
   assert.deepEqual(await again(), { kind: 'reply', ok: true, id: 6, result: 'visible' })
+  p.stdin.write(line(7, 'put', 'k', 'before') + line(8, 'chat', '') +
+    line(9, 'put', 'k', 'after') + line(10, 'get', 'k'))
+  const replies = []
+  const values = []
+  while (replies.length < 4) {
+    const m = await again()
+    if (m.kind === 'reply') replies.push(m)
+    if (m.kind === 'kv') values.push(m.value)
+  }
+  assert.deepEqual(replies.map(r => [r.id, r.ok]), [[7, true], [8, false], [9, true], [10, true]])
+  assert.equal(replies[3].result, 'after')
+  assert.deepEqual(values, ['before', 'after'])
   await stop()
+  assert.equal(cli('get', 'k'), 'after')
 })

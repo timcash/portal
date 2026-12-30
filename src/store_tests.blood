@@ -1,0 +1,92 @@
+namespace portal
+
+test "segments: rolling over a record is atomic even if the last segment is torn" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let pair:[u8;96]=[0;96]
+        test_writer(1,mut pair)?
+        folder(".portal",true)?
+        save_room(empty_room(hex(pair[0..32])))?
+        let j=open_journal()?
+        let text=std.text.from_utf8(Vec.filled<u8>(4000,97))?
+        let batch=std.bytes.Bytes.new()
+        while batch.len()<SEGMENT-5000 {
+            record(mut j.room,pair,"messages",text)?
+            add_record(mut batch,j.room.events[j.room.events.len()-1])
+        }
+        commit_delta(mut j,batch)?
+        let reader=open_journal()?
+        let prior=view_hash(reader.room)?
+        let extra=std.bytes.Bytes.new()
+        for i in 0..2 {
+            record(mut j.room,pair,"messages","$i$text")?
+            add_record(mut extra,j.room.events[j.room.events.len()-1])
+        }
+        // A publisher dies between filling the next segment and the rename.
+        write_segments(batch.len(),extra)?
+        assert std.sys.Fs.exists(segment_path(1))?
+        assert view_hash(load_room()?)?==prior
+        assert !refresh(mut reader)?
+        publish(segment_path(1),[1,2,3])?
+        commit_delta(mut j,extra)?
+        assert refresh(mut reader)?
+        assert view_hash(reader.room)?==view_hash(j.room)?
+        assert view_hash(load_room()?)?==view_hash(j.room)?
+        let fixed=std.sys.Fs.stat(segment_path(0))?
+        record(mut j.room,pair,"messages","next")?
+        commit_last(mut j)?
+        assert std.sys.Fs.stat(segment_path(0))?==fixed
+        assert refresh(mut reader)?
+        assert reader.room.events.len()==j.room.events.len()
+        publish(segment_path(1),[0])?
+        assert try {let _=open_journal()?;false} catch {SyncError {..}=>true,_=>?}
+    }
+}
+
+test "segments: reject changed commit chain without advancing the reader" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let pair:[u8;96]=[0;96]
+        test_writer(2,mut pair)?
+        folder(".portal",true)?
+        let legacy=empty_room(hex(pair[0..32]))
+        record(mut legacy,pair,"messages","first")?
+        save_room(legacy)?
+        let reader=open_journal()?
+        let writer=open_journal()?
+        record(mut writer.room,pair,"messages","second")?
+        commit_last(mut writer)?
+        let head=room_bytes()?
+        assert head.len()==80
+        let bad=head.view_of().to_vec()
+        bad[79]=bad[79]^1
+        publish(ROOM_FILE,bad)?
+        assert try {let _=refresh(mut reader)?;false} catch {SyncError {..}=>true,_=>?}
+        assert reader.room.events.len()==1 && !reader.segmented
+        assert try {let _=open_journal()?;false} catch {SyncError {..}=>true,_=>?}
+        publish(ROOM_FILE,head)?
+        assert refresh(mut reader)?
+        assert reader.segmented && reader.room.events.len()==2
+        let seg=std.sys.Fs.read(segment_path(0))?
+        seg[seg.len()-1]=seg[seg.len()-1]^1
+        publish(segment_path(0),seg)?
+        assert try {let _=open_journal()?;false} catch {SyncError {..}=>true,_=>?}
+    }
+}
+
+test "segments: bounded head, legacy rollback and truncated manifests" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let pair:[u8;96]=[0;96]
+        test_writer(3,mut pair)?
+        folder(".portal",true)?
+        save_room(empty_room(hex(pair[0..32])))?
+        let j=open_journal()?
+        record(mut j.room,pair,"messages","hello")?
+        commit_last(mut j)?
+        let data=room_bytes()?
+        for i in 8..80 {assert (try decode_head(data.view_of()[0..i])).is_err()}
+        let bad=data.view_of().to_vec()
+        bad[40]=255
+        assert (try decode_head(bad)).is_err()
+        save_room(j.room)?
+        assert try {let _=refresh(mut j)?;false} catch {SyncError {..}=>true,_=>?}
+    }
+}

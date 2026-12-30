@@ -6,11 +6,12 @@ namespace portal
 priv const INTRO:u32=0x50574a31
 priv const PATCH:u32=0x50574431
 priv const PULSE:u32=0x50575031
-priv const WATCH_CAP:u64=MAX_INDEX+MAX_WRITERS*68+64
+priv const WATCH_CAP:u64=FRAME_LIMIT+MAX_WRITERS*68+64
 priv const SECOND_NS:u64=1000000000
 priv struct Neighbor {
     pk:str,ctx:u64,dial:bool,heads:Map<str,Tip>,
     pending:bool=false,closing:bool=false,online:bool=false,turn:bool=false,
+    inbox:std.bytes.Bytes=std.bytes.Bytes.new(),outbox:std.bytes.Bytes=std.bytes.Bytes.new(),offset:u64=0,
     ack_at:u64=0,received_count:u64=0,
     sent:u64=std.u64.MAX,retry:u64=0,wait:u64=SECOND_NS,
     deadline:u64=0,last:u64=0,active_until:u64=0
@@ -78,9 +79,7 @@ priv fn accept_patch(mut journal:Journal,me:str,peer:str,heads:Map<str,Tip>,data
         fail SyncError {message}
     }}
     if !fresh.is_empty() {
-        journal.bytes.push_bytes(fresh)
-        publish(ROOM_FILE,journal.bytes)?
-        journal.stamp=std.sys.Fs.stat(ROOM_FILE)?
+        commit_delta(mut journal,fresh)?
     }
 }
 
@@ -99,7 +98,7 @@ priv fn inbound(mut p:Neighbor,mut journal:Journal,me:str,tag:u32,b:[u8])
     let hello=!p.dial && !p.online
     if tag!=(if hello {INTRO} else {PATCH}) || b.len()<4 {fail SyncError {message:"Unexpected watch packet"}}
     let at=4+std.bytes.load_u32_be(b,0).to_u64()
-    if at>b.len() || b.len()-at>MAX_INDEX || (hello && at!=b.len()) {fail SyncError {message:"Bad watch packet length"}}
+    if at>b.len() || b.len()-at>MAX_ROOM || (hello && at!=b.len()) {fail SyncError {message:"Bad watch packet length"}}
     let heads=parse_heads(journal.room.owner,b[4..at])?
     if !hello {
         // An acknowledgement with known, matching signed tips changes no
@@ -113,6 +112,44 @@ priv fn inbound(mut p:Neighbor,mut journal:Journal,me:str,tag:u32,b:[u8])
     p.wait=SECOND_NS
 }
 
+priv fn continue_patch(mut p:Neighbor,link:Link) needs {Dht} fails {SyncError} {
+    let total=p.outbox.len()
+    if total-p.offset>FRAME_LIMIT {
+        packet(link,PART,p.outbox.view_of()[p.offset..p.offset+PIECE])?
+        p.offset+=PIECE
+    } else {
+        packet(link,PATCH,p.outbox.view_of()[p.offset..total])?
+        p.outbox=std.bytes.Bytes.new()
+        p.offset=0
+    }
+}
+priv fn receive_patch(mut p:Neighbor,mut journal:Journal,me:str,tag:u32,data:[u8]) -> bool
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let link=Link {ev:0,ctx:p.ctx,deadline:0}
+    if !p.outbox.is_empty() {
+        if tag!=NEXT || !data.is_empty() {fail SyncError {message:"Expected patch acknowledgement"}}
+        continue_patch(mut p,link)?
+        return false
+    }
+    if tag==PART {
+        if (!p.online && !p.dial) || data.len()!=PIECE || p.inbox.len()+PIECE>MAX_ROOM {
+            fail SyncError {message:"Invalid patch part"}
+        }
+        p.inbox.push_bytes(data)
+        packet(link,NEXT,[])?
+        return false
+    }
+    if !p.inbox.is_empty() {
+        if tag!=PATCH || data.is_empty() || p.inbox.len()+data.len()>MAX_ROOM+MAX_WRITERS*68+64 {
+            fail SyncError {message:"Invalid patch end"}
+        }
+        p.inbox.push_bytes(data)
+        let complete=std.mem.replace(mut p.inbox,std.bytes.Bytes.new())
+        inbound(mut p,mut journal,me,tag,complete)?
+    } else {inbound(mut p,mut journal,me,tag,data)?}
+    true
+}
+
 priv fn consume(mut p:Neighbor,mut journal:Journal,me:str,now:u64) needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
     let n=get(p.ctx,RECEIVED)
     if n==0 {return}
@@ -124,14 +161,15 @@ priv fn consume(mut p:Neighbor,mut journal:Journal,me:str,now:u64) needs {Dht,Bo
     if std.bytes.load_u32_be(bytes,4).to_u64()!=n-8 {fail SyncError {message:"Bad watch frame"}}
     let tag=std.bytes.load_u32_be(bytes,0)
     let before=journal.room.events.len()
-    inbound(mut p,mut journal,me,tag,bytes.view_of()[8..n])?
+    let complete=receive_patch(mut p,mut journal,me,tag,bytes.view_of()[8..n])?
+    put(p.ctx,RECEIVED,0)
+    p.deadline=now+20*SECOND_NS
+    if !complete {return}
     p.received_count=journal.room.events.len()
     // A subscriber may read the projection before writing a reply. Coalesce
     // an empty acknowledgement with that reply, but never delay local data.
     p.ack_at=if p.sent==before && p.received_count>before {now+8000000} else {0}
-    put(p.ctx,RECEIVED,0)
     p.turn=true
-    p.deadline=now+20*SECOND_NS
 }
 
 // A writer may have just used its turn to acknowledge a patch before its
@@ -165,7 +203,10 @@ priv fn drive(mut p:Neighbor,mut journal:Journal,me:str,now:u64)
     let intro=p.dial && !p.online
     if intro || p.sent!=journal.room.events.len() {
         let b=watch_payload(journal.room,p.heads,intro)?
-        packet(link,if intro {INTRO} else {PATCH},b)?
+        if b.len()>FRAME_LIMIT {
+            p.outbox=b
+            continue_patch(mut p,link)?
+        } else {packet(link,if intro {INTRO} else {PATCH},b)?}
         // The intro carries no records. Always send a first delta afterwards.
         if !intro {p.sent=journal.room.events.len();p.active_until=now+SECOND_NS}
     } else {
@@ -189,6 +230,9 @@ priv fn reset_peer(mut p:Neighbor,now:u64) needs {Dht} {
     p.closing=false
     p.turn=p.dial
     p.sent=std.u64.MAX
+    p.inbox=std.bytes.Bytes.new()
+    p.outbox=std.bytes.Bytes.new()
+    p.offset=0
     p.ack_at=0
     p.deadline=0
     p.active_until=0

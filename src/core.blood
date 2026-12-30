@@ -4,7 +4,7 @@ namespace portal
 // records cite its previous tip. Additional parents capture observations
 // of other writers. All identifiers hash the complete signed record.
 priv const MAX_WRITERS:u64=16
-priv const MAX_EVENTS:u64=4096
+priv const MAX_EVENTS:u64=65536
 priv const MAX_RECORD:u64=5000
 priv const ROOM_FILE:str=".portal/cores"
 priv struct Event {
@@ -12,7 +12,7 @@ priv struct Event {
 }
 priv struct Room {
     owner:str, writers:Map<str,str>, tips:Map<str,u64>, by_id:Map<str,u64>,
-    events:Vec<Event>, size:u64=32
+    events:Vec<Event>, size:u64=32, chain:str=""
 }
 
 priv fn empty_room(owner:str) -> Room {
@@ -116,8 +116,8 @@ priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
     let text=std.text.from_utf8_slice(raw[body..end]) ?? fail SyncError {message:"Invalid text"}
     check_entry(room,pk,topic,text)?
     if seq!=length(room,pk)+1 {fail SyncError {message:"Duplicate, fork or gap in writer history"}}
-    if room.events.len()>=MAX_EVENTS || room.size+raw.len()+4>MAX_INDEX {
-        fail SyncError {message:"Room exceeds 4096 events or 2 MiB"}
+    if room.events.len()>=MAX_EVENTS || room.size+raw.len()+4>MAX_ROOM {
+        fail SyncError {message:"Room exceeds 65536 events or 16 MiB"}
     }
     let required=if seq>1 {tip_id(room,pk)} else {room.writers.get(pk) ?? ""}
     let connected=required==""
@@ -133,6 +133,7 @@ priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
     }
     if !connected {fail SyncError {message:"Missing writer predecessor or grant"}}
     let id=fingerprint(raw)?
+    room.chain=fingerprint("${room.chain}$id")?
     if topic=="+" {room.writers.insert(text.clone(),id.clone())}
     room.by_id.insert(id.clone(),room.events.len())
     room.tips.insert(pk.clone(),room.events.len())
@@ -171,7 +172,7 @@ priv fn ingest(mut room:Room,data:[u8]) needs {Box} fails {SyncError} {
 }
 
 priv fn load_room() -> Room needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
-    parse_room(room_bytes()?)?
+    open_journal()?.room
 }
 priv fn room_bytes() -> std.bytes.Bytes needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
     folder(".portal",false)?

@@ -37,11 +37,25 @@ priv fn parse_heads(owner:str,b:[u8]) -> Map<str,Tip> fails {SyncError} {
 }
 priv fn missing(room:Room,heads:Map<str,Tip>) -> std.bytes.Bytes fails {SyncError} {
     let out=std.bytes.Bytes.new()
-    for event in room.events {
-        if heads.get_view(event.writer) is .Some(tip) {
-            if event.seq==tip.seq && event.id!=tip.id {fail SyncError {message:"Conflicting writer histories"}}
-            if event.seq<=tip.seq {continue}
-        }
+    // Find the shortest physical suffix covering every missing writer.
+    // In steady state this visits only the new records and the writer tips.
+    let _=expected_count(room,heads)?
+    let need:u64=0
+    for pk in room.tips.keys_view() {
+        let known=if heads.get_view(pk) is .Some(tip) {tip.seq} else {0}
+        let n=length(room,pk)
+        if n>known {need+=n-known}
+    }
+    let start=room.events.len()
+    while need>0 {
+        start-=1
+        let e=room.events[start]
+        if heads.get_view(e.writer) is .Some(tip) {if e.seq<=tip.seq {continue}}
+        need-=1
+    }
+    for i in start..room.events.len() {
+        let event=room.events[i]
+        if heads.get_view(event.writer) is .Some(tip) {if event.seq<=tip.seq {continue}}
         add_record(mut out,event)
     }
     out
@@ -63,7 +77,7 @@ priv fn expected_count(room:Room,heads:Map<str,Tip>) -> u64 fails {SyncError} {
 priv fn merge_delta(mut room:Room,heads:Map<str,Tip>,data:[u8]) needs {Box} fails {SyncError} {
     let before=room.events.len()
     let expected=expected_count(room,heads)?
-    if expected>MAX_EVENTS || room.size+data.len()>MAX_INDEX {fail SyncError {message:"Merged room exceeds capacity"}}
+    if expected>MAX_EVENTS || room.size+data.len()>MAX_ROOM {fail SyncError {message:"Merged room exceeds capacity"}}
     ingest(mut room,data)?
     if room.events.len()!=expected {fail SyncError {message:"Unexpected delta length"}}
     for i in before..room.events.len() {
@@ -81,29 +95,73 @@ priv fn swap_frame(link:Link,dial:bool,tag:u32,buf:[u8],limit:u64) -> Vec<u8>
     theirs
 }
 
+// Preserve the original single-frame exchange for small deltas. Larger
+// transfers use stop-and-wait parts with a normal final DELTA or PATCH.
+// Never merge or publish an intermediate frame.
+priv const PART:u32=0x50525431
+priv const NEXT:u32=0x4e585431
+priv const PIECE:u64=256*1024
+priv const FRAME_LIMIT:u64=2*1024*1024
+
+priv fn send_delta(link:Link,data:[u8]) needs {Dht,std.sys.Clock} fails {SyncError} {
+    let at:u64=0
+    while data.len()-at>FRAME_LIMIT {
+        packet(link,PART,data[at..at+PIECE])?
+        let _=take_packet(link,NEXT,0)?
+        at+=PIECE
+    }
+    packet(link,DELTA,data[at..data.len()])?
+}
+priv fn read_delta(link:Link,budget:u64) -> std.bytes.Bytes needs {Dht,std.sys.Clock} fails {SyncError} {
+    let b=std.bytes.Bytes.new()
+    while true {
+        if !await_event(link.ev,link.ctx,RECEIVED,8,std.num.min(link.deadline,std.sys.Clock.now()+IDLE)) {
+            fail SyncError {message:"Incomplete room exchange"}
+        }
+        let tag:[u8;4]=[0;4]
+        let _=Dht.read(mut tag,link.ctx+DATA,4)
+        if !matches(tag,0,PART) {
+            b.push_bytes(take_packet(link,DELTA,std.num.min(FRAME_LIMIT,budget-b.len()))?)
+            break
+        }
+        let part=take_packet(link,PART,PIECE)?
+        if part.len()!=PIECE || b.len()+PIECE>budget {fail SyncError {message:"Invalid room part"}}
+        b.push_bytes(part)
+        packet(link,NEXT,[])?
+    }
+    b
+}
+priv fn exchange_delta(link:Link,dial:bool,outgoing:[u8],budget:u64) -> std.bytes.Bytes
+    needs {Dht,std.sys.Clock} fails {SyncError} {
+    if dial {send_delta(link,outgoing)?}
+    let incoming=read_delta(link,budget)?
+    if !dial {send_delta(link,outgoing)?}
+    incoming
+}
+
 priv fn replicate(link:Link,dial:bool,peer:str,me:str)
     needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
     let lock=room_lock(100)?
     defer std.sys.close_quiet(move lock)
-    let room=load_room()?
-    if !room.writers.contains(peer) || (!room.writers.contains(me) && peer!=room.owner) {
+    let journal=open_journal()?
+    if !journal.room.writers.contains(peer) || (!journal.room.writers.contains(me) && peer!=journal.room.owner) {
         fail SyncError {message:"Peer must be an authorized writer. Join through the owner first."}
     }
-    let before=room.events.len()
-    let remote=swap_frame(link,dial,HEADS,summary(room)?,32+68*MAX_WRITERS)?
-    let heads=parse_heads(room.owner,remote)?
-    let outgoing=missing(room,heads)?
-    let incoming=swap_frame(link,dial,DELTA,outgoing,MAX_INDEX)?
-    merge_delta(mut room,heads,incoming)?
-    if !room.writers.contains(me) {fail SyncError {message:"Owner has not granted this writer"}}
-    let view=view_hash(room)?
+    let before=journal.room.events.len()
+    let remote=swap_frame(link,dial,HEADS,summary(journal.room)?,32+68*MAX_WRITERS)?
+    let heads=parse_heads(journal.room.owner,remote)?
+    let outgoing=missing(journal.room,heads)?
+    let incoming=exchange_delta(link,dial,outgoing,MAX_ROOM-journal.room.size)?
+    merge_delta(mut journal.room,heads,incoming)?
+    if !journal.room.writers.contains(me) {fail SyncError {message:"Owner has not granted this writer"}}
+    let view=view_hash(journal.room)?
     let other=swap_frame(link,dial,VIEW,view,64)?
     if (std.text.from_utf8_slice(other) ?? "")!=view {fail SyncError {message:"History mismatch"}}
-    if before!=room.events.len() {save_room(room)?}
+    if before!=journal.room.events.len() {commit_delta(mut journal,incoming)?}
     let _=swap_frame(link,dial,SAVED,[],0)?
     if dial && get(link.ctx,CLOSED)==0 {Dht.close(get(link.ctx,STREAM))}
     if !await_event(link.ev,link.ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {fail SyncError {message:"Close timeout"}}
-    std.sys.Stdio.write_out("CORE sent_bytes=${outgoing.len()} received_bytes=${incoming.len()} added=${room.events.len()-before} events=${room.events.len()}\nVIEW $view\n")?
+    std.sys.Stdio.write_out("CORE sent_bytes=${outgoing.len()} received_bytes=${incoming.len()} added=${journal.room.events.len()-before} events=${journal.room.events.len()}\nVIEW $view\n")?
 }
 
 priv fn core_session(ev:u64,ctx:u64,req:Request,me:str) -> u8

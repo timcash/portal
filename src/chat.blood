@@ -63,7 +63,7 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
         defer std.sys.close_quiet(move lock)
         let _=refresh(mut journal)?
         let topic=append_record(a,pair,mut journal.room)?
-        save_room(journal.room)?
+        commit_last(mut journal)?
         std.sys.Stdio.write_out("APPENDED $topic #${length(journal.room,me)} ${tip_id(journal.room,me)}\n")?
         return
     }

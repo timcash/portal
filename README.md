@@ -118,7 +118,7 @@ Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`.
 
 | Output kind | Meaning |
 |---|---|
-| `reply` | Request ID, `ok` and string `result`. A successful write returns the signed event ID after the local journal is atomically replaced. A successful read returns the current value. Errors include a reason. Unparseable or oversized requests use ID 0. |
+| `reply` | Request ID, `ok` and string `result`. A successful write returns the signed event ID after the local commit record is atomically replaced. A successful read returns the current value. Errors include a reason. Unparseable or oversized requests use ID 0. |
 | `status` | Counts of `connected` peers, known `peers` and `events`, plus a `writer` authorization flag. A joiner should wait for `writer: true` before writing. |
 | `event` | New local or remote chat and topic records with `writer`, `seq`, `topic`, `text` and event `id`. |
 | `kv` | Winning changes with `writer`, event `id`, `key`, `value` and `deleted`. Only the final operation on each key in a batch is visible. |
@@ -178,8 +178,20 @@ Topics are created on first use. Use 1–32 lowercase ASCII letters, digits, das
 - [Core records](src/core.blood) carry a room ID, author, sequence, parent IDs, topic and UTF-8 text. Portal signs them with Ed25519 and identifies the signed bytes with BLAKE2b-256 using the existing libsodium library. Only the owner can authorize a new writer. The writer's first event references that grant. Later events reference its preceding event. Local appends also cite the other writer tips visible at the time.
 - [Replication](src/replicate.blood) uses a pinned direct HyperDHT stream. Both peers advertise sequence numbers and tip hashes, exchange only missing records, validate signatures and dependencies, and compare the merged history hash. A peer can forward signed messages from an offline third party. A fork in a single writer's history stops the exchange.
 - The chat order sorts by causal height and then event ID. Parents are always earlier than their children. Concurrent messages can move when another peer catches up. There is no global clock or finality checkpoint.
-- [Workspace commands](src/chat.blood) verify the log when reading it. The logical writer logs are append-only. Portal rewrites their combined bounded file `.portal/cores` using atomic replacement and a local file lock. The identity in `.peer-seed` and local history are unencrypted on disk. Use a private directory, avoid copying the identity to another writer and keep backups. The protocol cannot detect every local rollback without another copy.
-- Limits are 16 writers including the owner, 4,096 events including grants, 4,096 UTF-8 bytes per message and 2 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing or relay support for room data.
+- [Workspace commands](src/chat.blood) verify the log when reading it. The [segmented journal](src/store.blood) appends new records under the room lock. The identity in `.peer-seed` and local history are unencrypted on disk. Use a private directory, avoid copying the identity to another writer and keep backups. The protocol cannot detect every local rollback without another copy.
+- Limits are 16 writers including the owner, 65,536 events including grants, 4,096 UTF-8 bytes per message and 16 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing or relay support for room data.
+
+#### Upgrading a room
+
+Stop the old worker and back up both `.peer-seed` and the entire `.portal/` directory together before upgrading. The new executable reads existing rooms. The first write or incoming update copies their verified records to segments and replaces the legacy file with a commit record. **This is a one-way workspace migration.** Earlier binaries cannot open migrated rooms. Upgrade every peer before exceeding the previous 4,096-event or 2 MiB limit.
+
+Each `.portal/segments/N.seg` holds up to 256 KiB. Records can span segments. Portal writes only the new suffix, then atomically publishes the 80-byte `.portal/cores` file with the owner, committed size, event count and a hash chain over the physical record order. Existing readers can finish reading an older prefix. A running worker verifies only new records on refresh. Opening a room from scratch still verifies and indexes the full history in memory.
+
+After a process interruption, bytes past the published end are ignored and replaced when the writer reaches them. A missing, truncated or corrupt committed history fails verification. Restore a consistent backup if this happens. Atomic publication does not force the data to stable media on each write. Sudden power loss can still lose data.
+
+For throughput, send several JSON lines together through `watch --stdio`. Portal groups up to 32 consecutive writes already available in the same pipe read and returns their individual replies after publication. Reads flush preceding writes. Each request has its own signed record and error handling. Use an explicit KV `batch` for all-or-nothing changes to multiple keys.
+
+Replicas transfer large backlogs in acknowledged pieces and verify the complete patch before publication. The 2 MiB frame bound stays independent of the room limit. A peer may buffer a full patch during catch-up.
 
 **Command distinction** — `portal sync KEY` exchanges signed room events in both directions. `portal sync KEY DIR` pulls a folder snapshot in one direction. Each needs its matching server command.
 
@@ -376,6 +388,7 @@ cd portal
 | `./portal-dev check` | Run the compiler checks and lint |
 | `./portal-dev build` | Compile the local host executable |
 | `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
+| `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |
 | `./portal-dev system-test --live` | Also test discovery, replication, disconnects and end-to-end delivery |
@@ -384,6 +397,20 @@ To build directly after setup, run `blood build --release -o portal` (Windows ou
 
 Start in [main.blood](src/main.blood) to change the message format or session loop. [native.blood](src/native.blood) handles callbacks and bounded buffers. The [folder code](src/folder.blood) handles scanning and conflict checks. The [transfer protocol](src/sync.blood) uses the same pinned stream. Update [folder_tests.blood](src/folder_tests.blood) and [wire_tests.blood](src/wire_tests.blood) alongside the protocol. See [native builds and licenses](NATIVE.md) for the pinned libraries and relinking instructions.
 
+
+### Storage performance
+
+The [storage driver](dev/storage/test.cjs) uses Node.js 22+ built-ins and disposable directories. It times 128 writes of 240 bytes each at several history sizes through the real piped worker. JSON output measures local replies. Startup and peer delivery are outside the timing window.
+
+```sh
+./portal-dev storage-test
+./portal-dev storage-test --single
+./portal-dev storage-test --limits
+./portal-dev storage-test --baseline /path/to/previous/portal
+./portal-dev storage-test --live
+```
+
+The default sends eight requests at a time. `--single` waits for each reply. `--limits` fills separate rooms to the event and byte ceilings, verifies the next write is rejected and checks the reopened history. The optional baseline must support `watch --stdio` and legacy rooms. It gets identical signed starting histories up to the previous limit. The live test also checks both manual and continuous replication of a backlog larger than 2 MiB using new local identities and public HyperDHT discovery.
 
 ### System tests and performance
 

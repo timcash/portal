@@ -1,0 +1,158 @@
+namespace portal
+
+// The 80-byte commit record in .portal/cores points to a prefix of the
+// length-framed event stream. Physical order is local, independent of view_hash.
+// A publisher holds room_lock across refresh, segment writes and atomic rename.
+// Readers with an older head can safely read its entire prefix without a lock.
+priv const SEGMENT:u64=256*1024
+priv const SEGMENTS:str=".portal/segments"
+priv const MAX_ROOM:u64=16*1024*1024
+priv struct Journal {
+    stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room, segmented:bool
+}
+priv struct Head { owner:str,size:u64,count:u64,chain:str }
+
+priv fn segment_path(number:u64) -> str {"$SEGMENTS/$number.seg"}
+
+priv fn segmented(data:[u8]) -> bool {
+    matches(data,0,0x5052544c) && matches(data,4,0x53454731)
+}
+priv fn decode_head(data:[u8]) -> Head fails {SyncError} {
+    if data.len()!=80 || !segmented(data) {fail SyncError {message:"Invalid segment manifest"}}
+    let size=std.bytes.load_u32_be(data,40).to_u64()
+    let count=std.bytes.load_u32_be(data,44).to_u64()
+    if size<=32 || size>MAX_ROOM || count==0 || count>MAX_EVENTS {
+        fail SyncError {message:"Invalid committed journal length"}
+    }
+    Head {owner:hex(data[8..40]),size,count,chain:hex(data[48..80])}
+}
+priv fn encode_head(room:Room) -> std.bytes.Bytes fails {SyncError} {
+    let b=std.bytes.Bytes.with_capacity(80)
+    b.push_str("PRTLSEG1")
+    put_key(mut b,room.owner)?
+    b.push_u32_be(room.size.to_u32())
+    b.push_u32_be(room.events.len().to_u32())
+    put_key(mut b,room.chain)?
+    b
+}
+priv fn verify_head(h:Head,room:Room) fails {SyncError} {
+    if h.owner!=room.owner || h.count!=room.events.len() || h.size!=room.size || h.chain!=room.chain {
+        fail SyncError {message:"Segment history does not match commit"}
+    }
+}
+
+priv fn read_segments(start:u64,end:u64) -> std.bytes.Bytes needs {std.sys.Fs}
+    fails {std.sys.IoError,SyncError} {
+    folder(SEGMENTS,false)?
+    let bytes=std.bytes.Bytes.with_capacity(end-start)
+    let at=start
+    while at<end {
+        let pos=at%SEGMENT
+        let n=std.num.min(SEGMENT-pos,end-at)
+        let fd=std.sys.Fs.open(segment_path(at/SEGMENT),.ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?.kind!=.File || std.sys.Fs.read_at(fd,pos,n,mut bytes)?!=n {
+            fail SyncError {message:"Missing or truncated journal segment"}
+        }
+        at+=n
+    }
+    bytes
+}
+
+priv fn write_segments(start:u64,data:[u8]) needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
+    folder(SEGMENTS,start==0)?
+    let i:u64=0
+    while i<data.len() {
+        let at=start+i
+        let path=segment_path(at/SEGMENT)
+        let pos=at%SEGMENT
+        let n=std.num.min(SEGMENT-pos,data.len()-i)
+        if pos==0 {
+            // A file beyond the committed prefix can be left by an interrupted
+            // rollover. Replace it without following or modifying any links.
+            publish(path,data[i..i+n])?
+        } else {
+            let fd=std.sys.Fs.open(path,.ReadWriteNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let meta=std.sys.Fs.stat_fd(fd)?
+            if meta.kind!=.File || meta.nlink>1 || meta.len<pos {
+                fail SyncError {message:"Unsafe or truncated journal segment"}
+            }
+            if meta.len>pos {std.sys.Fs.truncate(fd,pos)?}
+            let _=std.sys.Fs.write_at(fd,pos,data[i..i+n])?
+        }
+        i+=n
+    }
+}
+
+priv fn open_journal() -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    let stamp=std.sys.Fs.stat(ROOM_FILE)?
+    let data=room_bytes()?
+    if !segmented(data) {
+        return Journal {stamp,room:parse_room(data)?,bytes:data,segmented:false}
+    }
+    let h=decode_head(data)?
+    let bytes=std.bytes.Bytes.with_capacity(h.size)
+    put_key(mut bytes,h.owner)?
+    bytes.push_bytes(read_segments(0,h.size-32)?)
+    let room=parse_room(bytes)?
+    verify_head(h,room)?
+    Journal {stamp,bytes,room,segmented:true}
+}
+
+// The journal keeps its last committed bytes until the publish succeeds.
+// Restore from those bytes on rejected input, including a valid prefix followed
+// by a bad record. I/O failures terminate the worker without a success reply.
+priv fn commit_delta(mut t:Journal,delta:[u8]) needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    try {
+        if t.room.size!=t.bytes.len()+delta.len() {fail SyncError {message:"Journal size mismatch"}}
+        let head=encode_head(t.room)?
+        if !t.segmented && t.bytes.len()>32 {
+            write_segments(0,t.bytes.view_of()[32..t.bytes.len()])?
+        }
+        write_segments(t.bytes.len()-32,delta)?
+        publish(ROOM_FILE,head)?
+    } catch {
+        SyncError {message}=>{t.room=parse_room(t.bytes)?;fail SyncError {message}},
+        _=>?
+    }
+    t.bytes.push_bytes(delta)
+    t.segmented=true
+    t.stamp=std.sys.Fs.stat(ROOM_FILE)?
+}
+
+priv fn commit_last(mut t:Journal) needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    let delta=std.bytes.Bytes.new()
+    add_record(mut delta,t.room.events[t.room.events.len()-1])
+    commit_delta(mut t,delta)?
+}
+
+priv fn refresh(mut t:Journal) -> bool needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    let stamp=std.sys.Fs.stat(ROOM_FILE)?
+    if stamp==t.stamp {return false}
+    let data=room_bytes()?
+    let n=t.bytes.len()
+    let delta=std.bytes.Bytes.new()
+    try {
+        if segmented(data) {
+            let h=decode_head(data)?
+            if h.size<n || h.owner!=t.room.owner {fail SyncError {message:"Journal was replaced or truncated"}}
+            delta=read_segments(n-32,h.size-32)?
+            ingest(mut t.room,delta)?
+            verify_head(h,t.room)?
+            t.segmented=true
+        } else {
+            if t.segmented || data.len()<n || !std.bytes.eq(t.bytes,data.view_of()[0..n]) {
+                fail SyncError {message:"Room history was replaced or truncated. Restart the reader."}
+            }
+            delta.push_bytes(data.view_of()[n..data.len()])
+            ingest(mut t.room,delta)?
+        }
+    } catch {
+        SyncError {message}=>{t.room=parse_room(t.bytes)?;fail SyncError {message}},
+        _=>?
+    }
+    t.bytes.push_bytes(delta)
+    t.stamp=stamp
+    !delta.is_empty()
+}

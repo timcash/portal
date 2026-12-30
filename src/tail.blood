@@ -2,7 +2,6 @@ namespace portal
 
 // Read the atomically published journal without taking the writers' lock.
 // Its physical order only grows. Its causal order can change on replication.
-priv struct Journal { stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room }
 priv struct Tail {
     key:str, journal:Journal,
     cursor:u64=0, winner:u64=std.u64.MAX
@@ -12,13 +11,6 @@ priv fn open_tail(key:str) -> Tail needs {std.sys.Fs,Box} fails {std.sys.IoError
     check_key(key)?
     Tail {key:key.clone(),journal:open_journal()?}
 }
-priv fn open_journal() -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
-    let stamp=std.sys.Fs.stat(ROOM_FILE)?
-    let bytes=room_bytes()?
-    let room=parse_room(bytes)?
-    Journal {stamp,bytes,room}
-}
-
 priv fn tail_changes(mut t:Tail,initial:bool) -> Vec<Change> fails {SyncError} {
     let updates=Vec.new<Change>()
     for i in ordered_since(t.journal.room,t.cursor) {
@@ -47,23 +39,6 @@ priv fn tail_changes(mut t:Tail,initial:bool) -> Vec<Change> fails {SyncError} {
     updates
 }
 
-priv fn refresh(mut t:Journal) -> bool needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
-    let stamp=std.sys.Fs.stat(ROOM_FILE)?
-    if stamp==t.stamp {return false}
-    let bytes=room_bytes()?
-    let n=t.bytes.len()
-    if bytes.len()<n || !std.bytes.eq(t.bytes,bytes.view_of()[0..n]) {
-        fail SyncError {message:"Room history was replaced or truncated. Restart the reader."}
-    }
-    try {ingest(mut t.room,bytes.view_of()[n..bytes.len()])?}
-    catch {SyncError {message}=>{
-        t.room=parse_room(t.bytes)?
-        fail SyncError {message}
-    }}
-    t.bytes=bytes
-    t.stamp=stamp
-    true
-}
 priv fn poll_tail(mut t:Tail) -> Vec<Change> needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
     if !refresh(mut t.journal)? {return []}
     tail_changes(mut t,false)?

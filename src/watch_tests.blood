@@ -61,11 +61,11 @@ test "watch: signed catch-up preserves concurrent writes, filters duplicate deli
         record(mut src,a,"messages","prior")?
         let first=watch_payload(src,p.heads,false)?
         inbound(mut p,mut journal,me,PATCH,first)?
-        let disk=load_room()?
-        assert disk.writers.contains(me)
-        record(mut disk,b,"messages","local")?
-        save_room(disk)?
-        let start=disk.events.len()
+        let disk=open_journal()?
+        assert disk.room.writers.contains(me)
+        record(mut disk.room,b,"messages","local")?
+        commit_last(mut disk)?
+        let start=disk.room.events.len()
         record(mut src,a,"notes","skip")?
         record(mut src,a,"messages","say \"hi\"")?
         let all=watch_payload(src,Map.new<str,Tip>(),false)?

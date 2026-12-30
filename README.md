@@ -381,3 +381,43 @@ The [live scenario](dev/src/live.blood) starts three separate identities **on th
 | `recovery` | Time from restarting the owner through reconnection, history comparison and stream checks. |
 
 `--json` writes one JSON object per metric on stdout. Progress and failures go to stderr. Latencies use nearest-rank percentiles in milliseconds. `--max-p95-ms` makes a live delivery regression above your chosen limit fail the run. A nonzero exit also signals invalid options, a timeout, a failed check or a cleanup failure. Discovery time varies with network conditions. Repeat the runs before treating small differences as improvements. These timings describe a local multi-process workload and do not measure cross-region or cross-NAT performance.
+
+### Compare Portal with Holepunch
+
+From a development checkout with the Portal SDK installed, run the two stacks on fresh, independent pairs of peers.
+
+```sh
+./portal-dev compare
+./portal-dev compare --rounds 2 --messages 32 --probes 10 --json > comparison.jsonl
+./portal-dev compare --only holepunch
+./portal-dev compare --only portal
+```
+
+This optional lab needs Node.js 22+ and npm on the development machines. First use installs [locked dependencies](dev/holepunch/package-lock.json) inside the lab and builds the Portal host. The distributed host executable and installers have no dependency on Node or Bare. The command uses public HyperDHT discovery and needs UDP connectivity even for two peers on one machine.
+
+* **Portal** uses the compiled CLI, a foreground replication worker, a JSON subscriber and the KV tail. Each write launches a CLI process against the signed journal.
+* **Holepunch** runs a [separate application in Bare](dev/holepunch/peer.js). It uses [Hyperswarm](https://github.com/holepunchto/hyperswarm) with pinned Noise keys, [Corestore](https://github.com/holepunchto/corestore) and Hypercore replication, an [Autobase](https://github.com/holepunchto/autobase) owner granting a second writer, and a [Hyperbee](https://github.com/holepunchto/hyperbee) view. An already-running Bare process handles writes. The view reader assumes the scripted turn order and a single sender during the burst.
+* The [Node driver](dev/holepunch/compare.cjs) controls processes and measures wall time. Each stack delivers its own data over its own connections. The experiment compares application paths, including the cost of starting Portal commands. It cannot isolate network transport, database or language performance.
+
+Each round uses new identities and disk stores. Odd rounds run Portal first and even rounds run Holepunch first. The default is one round. Use 1–10 rounds, 1–50 probes and 1–512 burst messages. Each JSON line describes one successful stack and round. A failed peer, missing message, duplicate, incorrect KV read or timeout fails the command. Check the exit status before comparing results.
+
+| Output | What the initiating host times |
+|---|---|
+| `startup_ms` | Endpoint startup through discovery, writer authorization and the first confirmed warmup message. Excludes preparation of identities and dependencies. |
+| `samples_ms`, `p50_ms`, `p95_ms` | Sequential application round trips. The other writer must observe each message through its view and persist its reply. Percentiles use nearest rank. |
+| `append_ms` | Time to complete the local burst with up to four requests outstanding. |
+| `confirmed_ms`, `confirmed_per_s` | Burst start through receipt of a reply after the other application has read every numbered message. |
+| `kv_ms` | A KV write through the peer reading the expected value and the sender receiving its chat acknowledgement. |
+
+#### Run across hosts
+
+Prepare both development checkouts at the same revision with `./portal-dev setup` if the SDK is missing, then `./portal-dev compare --setup`. The responder needs Node on its noninteractive PATH or an executable named `node` next to `compare.cjs`. No permanent benchmark service is required.
+
+```sh
+# Linux or macOS. The remote directory is relative to the remote home.
+./portal-dev compare --node vm-us --remote-dir portal/dev/holepunch --rounds 2 --json
+# Windows. Supply an absolute working directory.
+./portal-dev compare --node legion --windows --remote-dir 'C:/Users/timca/builds/portal/dev/holepunch'
+```
+
+The initiator uses the existing Dialtone CLI and channel. Set `DIALTONE_BIN` or `DIALTONE_STATE_DIR` when needed. Dialtone starts the remote responder, exchanges public test identities and returns its exit status. Portal and Hyperswarm carry the measured messages. The responder stores disposable identities in a private `trial-*` directory. Normal cleanup removes the trial directories and leaves the developer packages available for another run. After a forced interruption, check for abandoned trial directories before sharing a workspace.

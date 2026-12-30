@@ -138,3 +138,12 @@ test "watch: record-free acknowledgements validate the full writer tip without o
         assert (p.heads.get(owner)?).id==tip_id(room,owner)
     }
 }
+
+test "watch: quick reply turns expire even when idle peers exchange pulses" {
+    let p=Neighbor {pk:"",ctx:0,dial:false,heads:Map.new<str,Tip>(),last:SECOND_NS,active_until:2*SECOND_NS}
+    assert !pulse_due(p,SECOND_NS+39000000)
+    assert pulse_due(p,SECOND_NS+40000000)
+    p.last=2*SECOND_NS-10000000
+    assert !pulse_due(p,2*SECOND_NS+50000000)
+    assert pulse_due(p,p.last+SECOND_NS)
+}

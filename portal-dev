@@ -77,10 +77,24 @@ system_test() (
     (cd "$tmp" && "./$lab" "$tmp/$output" "$@")
 )
 
+compare() (
+    command -v node >/dev/null || fail "Comparison requires Node.js 22+ and npm on the development machine."
+    blood build --release -o "$output" >&2
+    cd dev/holepunch
+    if [ ! -f node_modules/.comparison-lock ] || ! cmp -s package-lock.json node_modules/.comparison-lock; then
+        npm ci --ignore-scripts --no-fund --no-audit >&2
+        node -e 'if (process.platform !== "win32") require("node:fs").chmodSync(require("bare-runtime")(), 0o755)'
+        cp package-lock.json node_modules/.comparison-lock
+    fi
+    if [ "${1:-}" = --setup ]; then exit 0; fi
+    exec node compare.cjs "$@"
+)
+
 case "${1:-help}" in
     setup) setup ;;
     test) blood test --release; (cd dev && blood test --release) ;;
     system-test) shift; system_test build "$@" ;;
+    compare) shift; compare "$@" ;;
     check) blood check && blood lint && (cd dev && blood check && blood lint) ;;
     build) blood build --release -o "$output" ;;
     verify)
@@ -92,8 +106,12 @@ case "${1:-help}" in
         (cd dev && blood test --release && blood check && blood lint)
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify
+       ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|holepunch] [--json]
+                            [--node NAME --remote-dir DIR [--windows]]
        ./portal-dev system-test [--messages 4..512] [--json] [--live [--max-p95-ms N]]
 
+compare uses real peer connections and installs pinned developer packages on first use.
+Run compare --setup to prepare a responder without starting a test.
 system-test runs four concurrent writers (default 256 messages) and a KV subscriber in a private temp directory.
 --live adds three real HyperDHT workers, JSON streaming, authorization and recovery.
 --json writes one metric per line on stdout. --max-p95-ms sets a live delivery limit." ;;

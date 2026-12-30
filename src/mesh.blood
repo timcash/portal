@@ -12,7 +12,7 @@ priv struct Neighbor {
     pk:str,ctx:u64,dial:bool,heads:Map<str,Tip>,
     pending:bool=false,closing:bool=false,online:bool=false,turn:bool=false,
     sent:u64=std.u64.MAX,retry:u64=0,wait:u64=SECOND_NS,
-    deadline:u64=0,last:u64=0
+    deadline:u64=0,last:u64=0,active_until:u64=0
 }
 
 priv fn initiates(owner:str,me:str,peer:str) -> bool {
@@ -117,6 +117,14 @@ priv fn consume(mut p:Neighbor,room:Room,me:str,now:u64) needs {Dht,Box,std.sys.
     p.deadline=now+20*SECOND_NS
 }
 
+// A writer may have just used its turn to acknowledge a patch before its
+// application posted a reply. Return the turn promptly while traffic is
+// recent. Pulses alone must never extend this faster exchange.
+priv fn pulse_due(p:Neighbor,now:u64) -> bool {
+    let interval=if now<p.active_until {40000000} else {SECOND_NS}
+    now>=p.last+interval
+}
+
 priv fn drive(mut p:Neighbor,room:Room,me:str,now:u64)
     needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
     let ctx=p.ctx
@@ -138,9 +146,9 @@ priv fn drive(mut p:Neighbor,room:Room,me:str,now:u64)
         let b=watch_payload(room,p.heads,intro)?
         packet(link,if intro {INTRO} else {PATCH},b)?
         // The intro carries no records. Always send a first delta afterwards.
-        if !intro {p.sent=room.events.len()}
+        if !intro {p.sent=room.events.len();p.active_until=now+SECOND_NS}
     } else {
-        if now<p.last+SECOND_NS {return}
+        if !pulse_due(p,now) {return}
         packet(link,PULSE,[])?
     }
     p.last=now
@@ -161,6 +169,7 @@ priv fn reset_peer(mut p:Neighbor,now:u64) needs {Dht} {
     p.turn=p.dial
     p.sent=std.u64.MAX
     p.deadline=0
+    p.active_until=0
     p.retry=now+p.wait
     p.wait=std.num.min(p.wait*2,15*SECOND_NS)
     p.heads=Map.new<str,Tip>()

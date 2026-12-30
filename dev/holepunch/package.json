@@ -1,0 +1,16 @@
+{
+  "name": "portal-holepunch-comparison",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "autobase": "7.28.2",
+    "bare": "1.40.2",
+    "bare-buffer": "3.7.4",
+    "bare-process": "4.5.1",
+    "bare-runtime": "1.40.2",
+    "corestore": "7.16.1",
+    "hyperbee": "2.27.3",
+    "hypercore": "11.43.2",
+    "hyperswarm": "4.17.2"
+  }
+}

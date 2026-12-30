@@ -9,7 +9,7 @@ These commands require the source build on all participating devices. If you hav
 - [Sync manually](#manual-first-exchange) or [write offline](#write-offline-then-reconnect)
 - [Understand the journal](#storage-and-replication) and [verify a checkpoint](#checkpoints-and-independent-verification)
 - [Read and write keys](#replicated-key-value-store), [stream changes](#tail-a-key) or [read earlier values](#read-earlier-values)
-- [Copy a folder](#sync-a-folder)
+- [Copy a folder](#sync-a-folder) or [stream saves](#live-folder-sync)
 - [Relay a connection check](#relay-a-connection-check)
 
 ## Share a chat room
@@ -271,7 +271,7 @@ Use nonblank UTF-8 keys of up to 256 bytes. Keys and values are single-line text
 
 ## Sync a folder
 
-Use the new `portal` executable on both machines. Each command handles one snapshot and exits. The sender only offers files to the receiver whose public key you specify. The receiver chooses the local destination. Both use a direct, encrypted HyperDHT connection.
+Use the new `portal` executable on both machines. Without `--live`, each command handles one snapshot and exits. The sender only offers files to the receiver whose public key you specify. The receiver chooses the local destination. Both use a direct, encrypted HyperDHT connection.
 
 1. Run `portal id` in a private working directory on each machine and exchange the public keys as described above. Keep using those same working directories. Use a separate folder for the data.
 2. On A, replace `PUBLIC_KEY_OF_B` with B's 64-character public key and start the share.
@@ -288,14 +288,33 @@ Use the new `portal` executable on both machines. Each command handles one snaps
 
 4. Look for matching session fingerprints, the `SYNC` summary and `PASS` on both sides. Repeat both commands to update the copy. With identical files you should see `files=0` and `bytes=0`. Bytes count file contents only. Peers still exchange the index and requests.
 
+### Live folder sync
+
+Use the same identities as above. Keep the sender and receiver in their own private working directories. Start A first and wait for `LISTENING`.
+
+```sh
+# A owns the source folder
+portal share PUBLIC_KEY_OF_B ./projects --live
+
+# B keeps a local copy
+portal sync PUBLIC_KEY_OF_A ./projects-copy --live
+```
+
+Both peers need a matching build and the same mode. After the initial copy, save a file on A and watch for another `SYNC` line. Applications on B can use ordinary filesystem operations. Press Ctrl+C on both ends to stop. A lost connection triggers a reconnect and a new comparison. To resume after quitting, rerun both commands with the same keys and directories. If a local edit conflicts, move that copy aside and restart the receiver.
+
+- The sender combines bursts of OS notifications, checks file metadata and reuses hashes of unchanged files. It checks for missed changes every four seconds, falls back to 500 ms checks when watching is unavailable and periodically refreshes hashes. Rapid edits can collapse into one update. This follows file contents, not every write.
+- A single changed file up to 16 KiB can travel with the index update. Larger files use fixed 64 KiB blocks. The receiver reuses matching blocks at the same offsets. Inserting bytes near the beginning can shift many blocks. Up to 1 MiB of requested data, including multiple files, travels per window.
+- B assembles each file in a temporary file and checks the entire digest before publishing it. Allow space for both copies of the largest file. An application holding the old file open may need to reopen the path. A rename on A leaves the old name on B.
+- `SYNC` reports files updated, files skipped and content bytes. `index_bytes` counts the index patch. Neither count includes transport overhead. Sender `elapsed_ms` covers scanning through acknowledgment and excludes notification delay and connection setup.
+
 ### What gets copied
 
 - Regular files and directories, including empty ones. File permissions, timestamps and ownership stay local. Dot-prefixed entries (including `.peer-seed` and `.git`), entries flagged hidden on the sender, symlinks and special files are skipped. Hard-linked source files are refused. Review the visible files before sharing, since Portal does not use ignore files.
-- B compares BLAKE2b-256 hashes and requests only missing or changed files. Each changed file is sent in full in blocks of up to 256 KiB, verified and atomically replaced. B saves the sender key and verified index in `.portal-sync` inside the copy. Keep that file for subsequent runs.
+- B compares BLAKE2b-256 hashes and requests only missing or changed files. In one-time mode, each changed file is sent in full in blocks of up to 256 KiB, verified and atomically replaced. B saves the sender key and verified index in `.portal-sync` inside the copy. Keep that file for subsequent runs.
 - Files removed on A stay on B. A missing file on B is restored. If B already has different content that doesn't match the previous sync, the run stops. Move the local version aside to keep it and retry. A different sender requires a separate destination.
 - Use private, stable directories on both machines. Avoid concurrent writers and untrusted local access. The operation is atomic per file. If interrupted, completed files and directories remain. Repeat both commands to pick up missing files.
 
-This first version supports direct connections only. It runs on demand, with no background watcher, automatic deletions or two-way merge. Limits per snapshot are 4,096 entries, 16 MiB per file, 256 MiB total file contents and a 2 MiB index. Relative paths are UTF-8 with up to 32 components and 1,024 bytes. Portable naming rules reject case collisions, traversal and Windows device names. The transfer has a 15-minute budget and a 30-second timeout per frame.
+Both modes use a direct connection and keep changes one-way. The room worker runs separately. Limits per folder are 4,096 entries, 16 MiB per file, 256 MiB total file contents and a 2 MiB index. Relative paths are UTF-8 with up to 32 components and 1,024 bytes. Portable naming rules reject case collisions, traversal and Windows device names. One-time copies have a 15-minute budget. Live sessions stay open between batches. Both modes limit individual frame waits to 30 seconds.
 
 ## Relay a connection check
 

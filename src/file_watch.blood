@@ -1,0 +1,86 @@
+namespace portal
+
+// The event name is never used as a path. It only invalidates the scan.
+// One recursive handle on macOS/Windows, per-directory inotify on Linux.
+priv const FS_EVENT_HANDLE:i32=3
+priv struct Monitors {
+    handles:Map<str,u64>,poll:bool=false
+}
+
+@c_fn("peer_dispose")
+pub fn dispose_monitor(handle:u64) {provide {Dht} {Dht.free(handle)}}
+
+@c_fn("peer_dirty")
+pub fn mark_dirty(handle:u64,_name:u64,_events:i32,status:i32) {
+    provide {Dht} {
+        let ctx=Dht.handle_data(handle)
+        // The listener slot has no further network role after OPEN.
+        put(ctx,LISTENING,if status<0 || get(ctx,LISTENING)==2 {2} else {1})
+    }
+}
+priv fn drop_handle(handle:u64) needs {Dht} {
+    Dht.close_handle(handle,Dht.dispose_cb().raw())
+}
+priv fn close_monitors(monitors:Monitors) needs {Dht} {
+    for path in monitors.handles.keys_view() {
+        if monitors.handles.get_view(path) is .Some(h) {drop_handle(h.to_owned())}
+    }
+}
+priv fn monitor(link:Link,path:str,mut watchers:Monitors) needs {Dht} {
+    if watchers.handles.contains(path) {return}
+    if watchers.handles.len()>=1024 {watchers.poll=true;return}
+    let h=Dht.alloc(1,Dht.handle_size(FS_EVENT_HANDLE))
+    if h==0 || Dht.fs_init(link.ev,h)!=0 {Dht.free(h);watchers.poll=true;return}
+    Dht.set_data(h,link.ctx)
+    let s=std.bytes.Bytes.new()
+    s.push_str(path)
+    s.push_byte(0)
+    if Dht.fs_start(h,Dht.dirty_cb().raw(),s,if std.os.linux() {0} else {4})!=0 {
+        drop_handle(h)
+        watchers.poll=true
+        return
+    }
+    watchers.handles.insert(path.clone(),h)
+}
+priv fn refresh_monitors(link:Link,root:str,tree:Tree,mut watchers:Monitors)
+    needs {Dht,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    if !std.os.linux() {return}
+    let live=Set.new<str>()
+    let _=live.insert(root.clone())
+    for f in tree.items {
+        if f.size!=DIRECTORY {continue}
+        let path=local_path(root,f.name)?
+        let _=live.insert(path.clone())
+        if !watchers.handles.contains(path) {
+            monitor(link,path,mut watchers)
+            // A child may have changed between enumeration and registration.
+            if watchers.handles.contains(path) {put(link.ctx,LISTENING,1)}
+        }
+    }
+    let gone=Vec.new<str>()
+    for path in watchers.handles.keys_view() {
+        if !live.contains(path) {gone.push(path.clone())}
+    }
+    for path in gone {
+        if watchers.handles.remove(path) is .Some(h) {drop_handle(h)}
+    }
+}
+
+priv fn file_timer(ev:u64) -> u64 needs {Dht} fails {SyncError} {
+    let timer=Dht.alloc(1,Dht.handle_size(TIMER_HANDLE))
+    if timer==0 || Dht.timer_init(ev,timer)!=0 {
+        Dht.free(timer)
+        fail SyncError {message:"Cannot initialize file timer"}
+    }
+    timer
+}
+priv fn idle_until(link:Link,timer:u64,ms:u64,source:bool) needs {Dht,std.sys.Clock} fails {SyncError} {
+    let end=std.sys.Clock.now()+ms*1000000
+    if Dht.timer_start(timer,Dht.wake_cb().raw(),ms,1000)!=0 {fail SyncError {message:"Cannot schedule file check"}}
+    while std.sys.Clock.now()<end {
+        if get(link.ctx,CLOSED)!=0 || get(link.ctx,ERROR)!=0 {fail SyncError {message:"File peer disconnected"}}
+        if source && get(link.ctx,LISTENING)!=0 {return}
+        if !source && get(link.ctx,RECEIVED)>0 {return}
+        let _=Dht.run(link.ev,1)
+    }
+}

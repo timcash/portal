@@ -66,7 +66,7 @@ priv fn send(ctx:u64,w:u32) -> bool needs {Dht} {
 }
 
 priv struct Request {
-    role:str, remote:str, via:str, root:str, source:std.bytes.Bytes, watch:str
+    role:str, remote:str, via:str, root:str, live:bool=false, source:std.bytes.Bytes, watch:str
 }
 
 priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request,prefer_lan:bool) -> u8
@@ -96,6 +96,7 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request,prefer_lan:bool) -> u
     if role!="tail" {std.sys.Stdio.write_out("OPEN $role session ${hex(hash)} since_start_ms $ms route=${route_label(get(ctx,ROUTE))}\n") ?? return 17}
     if Dht.attempts(d)!=0 {return 18}
     if req.watch!="" {return stream_session(ev,ctx,req,hex(pair[0..32]))}
+    if req.live {return live_files(ev,ctx,req)}
     if req.root!="" {return sync_session(ev,d,ctx,req)}
     if role=="serve" || role=="sync" {
         let code=core_session(ev,ctx,req,hex(pair[0..32]))
@@ -137,7 +138,7 @@ priv fn run(req:Request,seed:[u8],prefer_lan:bool) -> u8 needs {Dht,Box,std.sys.
     let ev=Dht.event_loop()
     let d=Dht.create(ev,opts)
     if d==0 {return 2}
-    let cap=if req.watch!="" {TAIL_LIMIT+8} else if req.root!="" || role=="sync" || role=="serve" {SYNC_CAP} else if via=="" {LIMIT} else {RELAY_LIMIT}
+    let cap=if req.live {OFFER_LIMIT+8} else if req.watch!="" {TAIL_LIMIT+8} else if req.root!="" || role=="sync" || role=="serve" {SYNC_CAP} else if via=="" {LIMIT} else {RELAY_LIMIT}
     let ctx=Dht.alloc(if role=="relay" {2} else {1},DATA+cap)
     defer {
         Dht.destroy(d,0,0)
@@ -204,7 +205,7 @@ priv fn request_ok(a:[str]) -> bool {
     if a.len()>0 && local_command(a[0]) {return local_args(a)}
     if a.len()==2 && (a[0]=="serve" || a[0]=="sync") {return valid_key(a[1])}
     if a.len()==1 {return a[0]=="id"}
-    if a.len()==3 && (a[0]=="share" || a[0]=="sync") {
+    if (a.len()==3 || (a.len()==4 && a[3]=="--live")) && (a[0]=="share" || a[0]=="sync") {
         return valid_key(a[1]) && a[2]!="" && !a[2].starts_with("-")
     }
     if a.len()==3 && a[0]=="relay" {return distinct_keys(a[1],a[2])}
@@ -220,7 +221,7 @@ pub fn main() -> u8 {
         let kv=args.len()>0 && args[0]=="kv"
         let a=args.view_of()[if kv {1} else {0}..args.len()]
         if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
-            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal init               Start a room here using this identity as owner\nportal invite KEY         Authorize a room writer (owner only)\nportal join OWNER_KEY     Pin a room, then sync with its owner\nportal chat TEXT          Append a signed message offline\nportal log                Read merged messages\nportal core append NAME TEXT | core read NAME\nportal put KEY VALUE | del KEY | batch (put KEY VALUE | del KEY)...\nportal get KEY | ls [PREFIX] | range FROM TO | history [KEY]\nportal tail KEY [--new]            Follow a local key until Ctrl+C\nportal stream KEY READER_KEY       Send one live key to a room writer\nportal tail KEY --peer SOURCE_KEY  Follow that peer directly\nportal diff FROM_EVENT [TO_EVENT]   Compare snapshots\nKV commands also accept portal kv. Use --at EVENT_ID on reads. Range excludes TO.\nportal checkpoint         Fully verify and save a local index\nportal audit              Verify all signed events without the index\nportal status | peers     Show verified history or room writers\nportal watch [--topic NAME]        Start replication and follow JSON lines\nportal watch --stdio               Persistent JSON Lines application API (piped stdin)\nportal watch start | status | stop | run   Manage the room worker\nportal serve KEY          Accept one room exchange with KEY\nportal sync KEY           Exchange missing signed events with KEY\nportal share KEY DIR      Offer one folder snapshot to KEY (direct)\nportal sync KEY DIR       Pull changed files from KEY into DIR (direct)\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
+            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal init               Start a room here using this identity as owner\nportal invite KEY         Authorize a room writer (owner only)\nportal join OWNER_KEY     Pin a room, then sync with its owner\nportal chat TEXT          Append a signed message offline\nportal log                Read merged messages\nportal core append NAME TEXT | core read NAME\nportal put KEY VALUE | del KEY | batch (put KEY VALUE | del KEY)...\nportal get KEY | ls [PREFIX] | range FROM TO | history [KEY]\nportal tail KEY [--new]            Follow a local key until Ctrl+C\nportal stream KEY READER_KEY       Send one live key to a room writer\nportal tail KEY --peer SOURCE_KEY  Follow that peer directly\nportal diff FROM_EVENT [TO_EVENT]   Compare snapshots\nKV commands also accept portal kv. Use --at EVENT_ID on reads. Range excludes TO.\nportal checkpoint         Fully verify and save a local index\nportal audit              Verify all signed events without the index\nportal status | peers     Show verified history or room writers\nportal watch [--topic NAME]        Start replication and follow JSON lines\nportal watch --stdio               Persistent JSON Lines application API (piped stdin)\nportal watch start | status | stop | run   Manage the room worker\nportal serve KEY          Accept one room exchange with KEY\nportal sync KEY           Exchange missing signed events with KEY\nportal share KEY DIR [--live]  Offer a folder, optionally streaming edits\nportal sync KEY DIR [--live]   Pull files into DIR. Use --live on both peers.\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
             return 0
         }
         if !request_ok(a) || (kv && !kv_command(a[0])) {
@@ -241,18 +242,19 @@ pub fn main() -> u8 {
         }
         if !watching && local_command(role) {return provide {Dht,Box} {local_cli(a,seed)}}
         let key=if watching {a[a.len()-1]} else if role=="id" {""} else {a[1]}
-        let via=if watching {""} else if role=="relay" {a[2]} else if a.len()==4 {a[3]} else {""}
-        let root=if a.len()==3 && (role=="sync" || role=="share") {a[2]} else {""}
+        let live=a.len()==4 && a[3]=="--live"
+        let via=if watching || live {""} else if role=="relay" {a[2]} else if a.len()==4 {a[3]} else {""}
+        let root=if (a.len()==3 || live) && (role=="sync" || role=="share") {a[2]} else {""}
         let source=std.bytes.Bytes.new()
-        if role=="share" {
-            provide {Box} {
+        if role=="share" && !live {
+            provide {Dht,Box} {
                 source=try {prepare(root)?} catch {
                     SyncError {message}=>{std.sys.Stdio.eprintln(message);return 40},
                     std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Filesystem error at $path ($kind)");return 41}
                 }
             }
         }
-        let req=Request {role:role.clone(),remote:key.clone(),via:via.clone(),root:root.clone(),source,watch:if watching {a[1].clone()} else {""}}
+        let req=Request {role:role.clone(),remote:key.clone(),via:via.clone(),root:root.clone(),live,source,watch:if watching {a[1].clone()} else {""}}
         while true {
             let result=provide {Dht,Box} {run(req,seed,true)}
             if result==30 || result==RETRY_NETWORK {
@@ -262,6 +264,11 @@ pub fn main() -> u8 {
                     Dht.sleep(if via!="" {2500} else {500})
                     result=run(req,seed,local)
                 }
+            }
+            if live && (result==14 || result==16 || result==30 || result==RETRY_NETWORK || result==FILE_DISCONNECTED) {
+                std.sys.Stdio.eprintln("File connection unavailable. Reconnecting.")
+                provide {Dht} {Dht.sleep(1200)}
+                continue
             }
             if result==5 {std.sys.Stdio.eprintln("Use the other machine's public key")}
             if role!="id" && result==0 {std.sys.Stdio.write_out("PASS $role\n") ?? return 8}

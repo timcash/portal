@@ -99,6 +99,12 @@ case "${1:-help}" in
         command -v node >/dev/null || fail "The network test requires Node.js 22+."
         if [ "${1:-}" != --list ]; then blood build --release -o "$output" >&2; fi
         exec node dev/metal/test.cjs "$@" ;;
+    file-test)
+        shift
+        command -v node >/dev/null || fail "The file test requires Node.js 22+."
+        blood build --release -o "$output" >&2
+        if [ "$#" -gt 0 ]; then exec node dev/metal/test.cjs --files "$@"; fi
+        exec node dev/files/test.cjs ;;
     storage-test)
         shift
         command -v node >/dev/null || fail "The storage test requires Node.js 22+."
@@ -121,6 +127,7 @@ case "${1:-help}" in
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
        ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only | --require-lan] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
+       ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
        ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
                             [--node NAME --remote-dir DIR [--windows]]

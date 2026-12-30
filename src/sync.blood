@@ -33,7 +33,7 @@ priv fn take_packet(link:Link,tag:u32,max:u64) -> Vec<u8> needs {Dht,std.sys.Clo
     let hdr:[u8;8]=[0;8]
     let _=Dht.read(mut hdr,ctx+DATA,8)
     let n=std.bytes.load_u32_be(hdr,4).to_u64()
-    if !matches(hdr,0,tag) || n>max || n>MAX_INDEX {fail SyncError {message:"Unexpected sync frame"}}
+    if !matches(hdr,0,tag) || n>max || n>OFFER_LIMIT {fail SyncError {message:"Unexpected sync frame"}}
     if !await_event(link.ev,ctx,RECEIVED,n+8,end) || get(ctx,RECEIVED)!=n+8 {
         fail SyncError {message:"Incomplete or excess data"}
     }
@@ -135,9 +135,10 @@ priv fn transfer(link:Link,req:Request) -> Stats
     stats
 }
 
-priv fn prepare(root:str) -> std.bytes.Bytes needs {std.sys.Fs,Box} fails {SyncError,std.sys.IoError} {
+priv fn prepare(root:str) -> std.bytes.Bytes needs {std.sys.Fs,Box,Dht} fails {SyncError,std.sys.IoError} {
     let tree=Tree {items:[]}
-    scan(root,"",mut tree)?
+    let next=new_catalog()
+    scan(root,"",mut tree,new_catalog(),mut next)?
     let index=encode_tree(tree)?
     let _=decode_tree(index)?
     index

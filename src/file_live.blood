@@ -1,0 +1,221 @@
+namespace portal
+
+priv const FILE_DISCONNECTED:u8=121
+priv const OFFER:u32=0x50534632
+priv const FOLLOW_FILES:u32=0x464f4c32
+priv const ACCEPTED:u32=0x4f4b4632
+priv const RESCAN:u32=0x52534332
+
+priv fn live_report(stats:Stats,delta:u64,started:u64) needs {std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    let ms=(std.sys.Clock.now()-started)/1000000
+    std.sys.Stdio.write_out("SYNC files=${stats.files} skipped=${stats.skipped} bytes=${stats.bytes} index_bytes=$delta elapsed_ms=$ms\n")?
+}
+
+priv fn source_round(link:Link,root:str,mut watchers:Monitors,mut cache:Catalog,mut last:std.bytes.Bytes,force:bool) -> bool
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    let started=std.sys.Clock.now()
+    let tree=Tree {items:[]}
+    let next=new_catalog()
+    scan(root,"",mut tree,cache,mut next)?
+    refresh_monitors(link,root,tree,mut watchers)?
+    let data=encode_offer(encode_tree(tree)?,next.parts)
+    let _=decode_offer(data)?
+    let candidate=if force {tree.items.len()} else {small_save(tree,cache)}
+    cache=move next
+    if !force && std.bytes.eq(last,data) {return false}
+    let patch=index_delta(last,data)
+    let offer=std.bytes.Bytes.new()
+    offer.push_u32_be(patch.len().to_u32())
+    offer.push_bytes(patch)
+    let inline_size:u64=0
+    if candidate<tree.items.len() {
+        let f=tree.items[candidate]
+        let path=local_path(root,f.name)?
+        let chunk=std.sys.Fs.read_regular_bounded_nofollow(path,INLINE_LIMIT)?
+        if fingerprint(chunk)?!=f.hash {return true}
+        offer.push_u32_be(candidate.to_u32())
+        offer.push_bytes(chunk)
+        inline_size=chunk.len()
+    }
+    packet(link,OFFER,offer)?
+    let wants=take_packet(link,WANT,MAX_ENTRIES+MAX_PARTS)?
+    if inline_size>0 && wants.is_empty() {
+        live_report(Stats {files:1,skipped:cache.files.len()-1,bytes:inline_size},patch.len(),started)?
+        last=move data
+        return false
+    }
+    let stats=check_wants(tree,wants)?
+    let success=try {
+        // Keep one outstanding turn even if all bytes are already local.
+        // Otherwise WANT and ACCEPTED can arrive in the same read.
+        if stats.bytes==0 {packet(link,FINISH,[])?}
+        else {push_windows(link,root,tree,cache,wants,stats.bytes)?}
+        true
+    } catch {
+        SyncError {message}=>{
+            if message!=RETRY_FILE {fail SyncError {message}}
+            false
+        },
+        std.sys.IoError {..}=>false
+    }
+    if !success {
+        // A short window is never published. The next offer is relative
+        // to this offer, which the peer has already validated.
+        packet(link,BLOCK,[])?
+        let _=take_packet(link,RESCAN,0)?
+        put(link.ctx,LISTENING,1)
+        cache=new_catalog()
+    } else {
+        let _=take_packet(link,ACCEPTED,0)?
+        live_report(Stats {files:stats.files,skipped:stats.skipped,bytes:stats.bytes+inline_size},patch.len(),started)?
+    }
+    last=move data
+    !success
+}
+
+priv fn live_sender(link:Link,root:str,timer:u64)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    let _=take_packet(link,FOLLOW_FILES,0)?
+    let watchers=Monitors {handles:Map.new<str,u64>()}
+    defer close_monitors(watchers)
+    folder(root,false)?
+    monitor(link,root,mut watchers)
+    let cache=new_catalog()
+    let last=std.bytes.Bytes.new()
+    let failures:u64=0
+    let next_refresh:u64=0
+    let ping:u64=0
+    while true {
+        if get(link.ctx,LISTENING)==2 {watchers.poll=true}
+        put(link.ctx,LISTENING,0)
+        let now=std.sys.Clock.now()
+        let force=now>=next_refresh || failures>0 || last.is_empty()
+        if now>=next_refresh {cache=new_catalog();next_refresh=now+60*SECOND_NS}
+        let again=try {source_round(link,root,mut watchers,mut cache,mut last,force)?} catch {
+            SyncError {message} if message=="File changed during scan" && failures<5=>true,
+            std.sys.IoError {..} if failures<5=>true,
+            _=>?
+        }
+        if again {
+            failures+=1
+            if failures>5 {fail SyncError {message:"Source not stable after repeated scans"}}
+            Dht.sleep(40)
+            continue
+        }
+        failures=0
+        if now>=ping {
+            packet(link,OFFER,[])?
+            let _=take_packet(link,ACK,0)?
+            ping=now+8*SECOND_NS
+        }
+        idle_until(link,timer,if watchers.poll {500} else {4000},true)?
+        if get(link.ctx,LISTENING)!=0 {Dht.sleep(12)}
+    }
+}
+
+priv fn receive_files(link:Link,root:str,tree:Tree,wants:[u8],stats:Stats,inline_bytes:[u8],mut previous:Map<str,str>,mut next:Catalog)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let window=Window {left:stats.bytes-inline_bytes.len(),data:inline_bytes.to_vec()}
+    let pos:u64=0
+    for f in tree.items {
+        let end=pos+1+part_count(f.size)
+        if wants[pos]!=0 {
+            install_file(link,root,f,wants[pos+1..end],mut window,previous)?
+            let path=local_path(root,f.name)?
+            let info=inspect_file(path,std.sys.Fs.stat(path)?)?
+            if info.hash!=f.hash {fail SyncError {message:"Destination changed during sync"}}
+            next.files.insert(f.name.clone(),info)
+            previous.insert(f.name.clone(),f.hash.clone())
+        }
+        pos=end
+    }
+    if window.left!=0 || window.pos!=window.data.len() {fail SyncError {message:"Unconsumed window data"}}
+    for f in tree.items {
+        let path=local_path(root,f.name)?
+        if f.size==DIRECTORY {folder(path,false)?;continue}
+        let info=next.files.get_view(f.name) ?? fail SyncError {message:"Missing receiver record"}
+        if info.stamp!=std.sys.Fs.stat(path)? {fail SyncError {message:"Destination changed during sync"}}
+    }
+}
+
+priv fn live_receiver(link:Link,root:str,key:str,timer:u64)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    folder(root,true)?
+    let previous=baseline(root,key)?
+    let last=std.bytes.Bytes.new()
+    let cache=new_catalog()
+    packet(link,FOLLOW_FILES,[])?
+    let refresh_at=std.sys.Clock.now()+60*SECOND_NS
+    while true {
+        idle_until(link,timer,25000,false)?
+        let offer=take_packet(link,OFFER,OFFER_LIMIT)?
+        if offer.is_empty() {packet(link,ACK,[])?;continue}
+        if offer.len()<12 {fail SyncError {message:"Missing offer length"}}
+        let split=4+std.bytes.load_u32_be(offer,0).to_u64()
+        if split>offer.len() {fail SyncError {message:"Truncated file index"}}
+        let patch=offer.view_of()[4..split]
+        let extra=offer.view_of()[split..offer.len()]
+        let started=std.sys.Clock.now()
+        if started>=refresh_at {cache=new_catalog();refresh_at=started+60*SECOND_NS}
+        let data=apply_delta(last,patch)?
+        let tree=decode_offer(data)?
+        let end=4+std.bytes.load_u32_be(data,0).to_u64()
+        let next=new_catalog()
+        let wants=live_plan(root,tree,data.view_of()[end..data.len()],previous,cache,mut next)?
+        let stats=check_wants(tree,wants)?
+        let candidate=inline_index(tree,extra)?
+        let fast=false
+        if candidate<tree.items.len() && stats.files==1 && stats.bytes==tree.items[candidate].size {
+            let flag:u64=0
+            for i in 0..candidate {flag+=1+part_count(tree.items[i].size)}
+            fast=wants[flag]==1
+        }
+        if !fast {
+            packet(link,WANT,wants)?
+            if stats.bytes==0 {let _=take_packet(link,FINISH,0)?}
+        }
+        let embedded=if fast {extra[4..extra.len()]} else {extra[0..0]}
+        let retry=try {
+            receive_files(link,root,tree,wants,stats,embedded,mut previous,mut next)?
+            false
+        } catch {
+            SyncError {message} if message==RETRY_FILE=>true,
+            _=>?
+        }
+        if retry {
+            last=move data
+            cache=new_catalog()
+            packet(link,RESCAN,[])?
+            continue
+        }
+        let state=std.bytes.Bytes.new()
+        state.push_str(key)
+        state.push_bytes(data.view_of()[4..end])
+        folder(root,false)?
+        publish(std.path.join(root,STATE),state)?
+        previous=Map.new<str,str>()
+        for f in tree.items {
+            if f.size!=DIRECTORY {previous.insert(f.name.clone(),f.hash.clone())}
+        }
+        cache=move next
+        last=move data
+        packet(link,if fast {WANT} else {ACCEPTED},[])?
+        live_report(stats,patch.len(),started)?
+    }
+}
+
+priv fn live_files(ev:u64,ctx:u64,req:Request) -> u8
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let link=Link {ev,ctx,deadline:std.u64.MAX}
+    try {
+        let timer=file_timer(ev)?
+        defer drop_handle(timer)
+        if req.role=="share" {live_sender(link,req.root,timer)?}
+        else {live_receiver(link,req.root,req.remote,timer)?}
+        0
+    } catch {
+        SyncError {message} if message=="File peer disconnected" || message=="Peer closed or timed out" || message=="Send failed"=>FILE_DISCONNECTED,
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("File stream error at $path ($kind)");41}
+    }
+}

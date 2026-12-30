@@ -46,7 +46,7 @@ test "folders: changed bytes of the same size fail verification" {
 }
 
 test "folders: walk nested files, preserve empty directories, skip private names" {
-    provide {std.sys.MemFs,Box} {
+    provide {std.sys.MemFs,Box,Dht} {
         std.sys.Fs.make_dir_all("src/docs/empty")?
         std.sys.Fs.make_dir_all("src/.git")?
         std.sys.Fs.write("src/.peer-seed",[1])?
@@ -73,7 +73,7 @@ test "folders: walk nested files, preserve empty directories, skip private names
 }
 
 test "folders: only replace the previous peer's unchanged version" {
-    provide {std.sys.MemFs,Box} {
+    provide {std.sys.MemFs,Box,Dht} {
         let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         folder("copy",true)?
         publish("copy/data",[1])?
@@ -95,7 +95,7 @@ test "folders: only replace the previous peer's unchanged version" {
 }
 
 test "folders: refuse symlinks in the destination and skip them on send" {
-    provide {std.sys.MemFs,Box} {
+    provide {std.sys.MemFs,Box,Dht} {
         std.sys.Fs.make_dir_all("outside")?
         std.sys.Fs.make_dir_all("root")?
         std.sys.Fs.write("outside/private",[1])?
@@ -111,7 +111,7 @@ test "folders: refuse symlinks in the destination and skip them on send" {
 }
 
 test "folders: a local edit to a skipped file prevents committing the index" {
-    provide {std.sys.MemFs,Box} {
+    provide {std.sys.MemFs,Box,Dht} {
         folder("dir",true)?
         publish("dir/a",[1])?
         let tree=decode_tree(prepare("dir")?)?

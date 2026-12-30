@@ -1,0 +1,166 @@
+namespace portal
+
+// One flag per path followed by one per block. The path flag also covers
+// empty files and truncations with no missing bytes. All offsets and byte
+// counts come from the already validated offer, never from the receiver.
+priv fn check_wants(tree:Tree,wants:[u8]) -> Stats fails {SyncError} {
+    let stats=Stats {}
+    let at:u64=0
+    for f in tree.items {
+        let n=part_count(f.size)
+        if at+1+n>wants.len() || wants[at]>1 || (f.size==DIRECTORY && wants[at]!=0) {
+            fail SyncError {message:"Invalid path request"}
+        }
+        if wants[at]==1 {stats.files+=1} else if f.size!=DIRECTORY {stats.skipped+=1}
+        for i in 0..n {
+            let flag=wants[at+1+i]
+            if flag>wants[at] {fail SyncError {message:"Invalid block request"}}
+            if flag==1 {stats.bytes+=std.num.min(PIECE_BYTES,f.size-i*PIECE_BYTES)}
+        }
+        at+=n+1
+    }
+    if at!=wants.len() {fail SyncError {message:"Excess block requests"}}
+    stats
+}
+
+priv fn live_plan(root:str,tree:Tree,parts:[u8],previous:Map<str,str>,cache:Catalog,mut next:Catalog) -> Vec<u8>
+    needs {std.sys.Fs,Dht,Box} fails {SyncError,std.sys.IoError} {
+    let flags=Vec.new<u8>()
+    let at:u64=0
+    for f in tree.items {
+        let path=local_path(root,f.name)?
+        if f.size==DIRECTORY {folder(path,true)?;flags.push(0);continue}
+        let n=part_count(f.size)
+        let pos=flags.len()
+        flags.push(1)
+        for _ in 0..n {flags.push(1)}
+        if std.sys.Fs.exists(path)? {
+            let stamp=std.sys.Fs.stat(path)?
+            let info=cached_info(path,f.name,stamp,cache)?
+            if info.hash==f.hash {
+                for j in pos..flags.len() {flags[j]=0}
+            } else {
+                if (previous.get(f.name) ?? "")!=info.hash {fail SyncError {message:"Local conflict at ${f.name}. Move it aside and retry."}}
+                if n>1 {
+                    for i in 0..std.num.min(n,info.parts.len()/32) {
+                        let k=i*32
+                        if std.bytes.eq(parts[at+k..at+k+32],info.parts.view_of()[k..k+32]) {
+                            flags[pos+1+i]=0
+                        }
+                    }
+                }
+            }
+            next.files.insert(f.name.clone(),info)
+        }
+        if n>1 {at+=32*n}
+    }
+    flags
+}
+
+priv const RETRY_FILE:str="Source changed while streaming"
+
+// One bounded window spans as many files as fit, avoiding one RTT per
+// small file. The next window starts only once the peer has drained this one.
+priv fn push_windows(link:Link,root:str,tree:Tree,cache:Catalog,flags:[u8],total:u64)
+    needs {std.sys.Fs,Dht,Box,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let data=std.bytes.Bytes.with_capacity(std.num.min(total,WINDOW_BYTES))
+    let sent:u64=0
+    let at:u64=0
+    for f in tree.items {
+        let n=part_count(f.size)
+        let first=at+1
+        at=first+n
+        if flags[first-1]==0 || n==0 {continue}
+        let path=local_path(root,f.name)?
+        let info=cache.files.get_view(f.name) ?? fail SyncError {message:"Missing source record"}
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)?!=info.stamp {fail SyncError {message:RETRY_FILE}}
+        for i in 0..n {
+            if flags[first+i]==0 {continue}
+            let pos=i*PIECE_BYTES
+            let size=std.num.min(PIECE_BYTES,f.size-pos)
+            let start=data.len()
+            if std.sys.Fs.read_at(fd,pos,size,mut data)?!=size {fail SyncError {message:RETRY_FILE}}
+            let actual=fingerprint(data.view_of()[start..start+size])?
+            let ok=if n==1 {actual==f.hash} else {actual==hex(info.parts.view_of()[32*i..32*i+32])}
+            if !ok {fail SyncError {message:RETRY_FILE}}
+            if data.len()>=WINDOW_BYTES {
+                packet(link,BLOCK,data.view_of()[0..WINDOW_BYTES])?
+                sent+=WINDOW_BYTES
+                let rest=data.view_of()[WINDOW_BYTES..data.len()].to_vec()
+                data.clear()
+                data.push_bytes(rest)
+                if sent<total {let _=take_packet(link,ACK,0)?}
+            }
+        }
+    }
+    if !data.is_empty() {packet(link,BLOCK,data)?}
+}
+
+priv struct Window { data:Vec<u8>=[],pos:u64=0,left:u64 }
+priv fn next_bytes(link:Link,mut window:Window,file:std.sys.AtomicFile,state:u64,n:u64)
+    needs {std.sys.Fs,Dht,Box,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let remaining=n
+    while remaining>0 {
+        if window.pos==window.data.len() {
+            if window.left==0 {fail SyncError {message:"Unexpected end of transfer"}}
+            if window.pos>0 {packet(link,ACK,[])?}
+            let want=std.num.min(window.left,WINDOW_BYTES)
+            window.data=take_packet(link,BLOCK,want)?
+            if window.data.is_empty() {fail SyncError {message:RETRY_FILE}}
+            if window.data.len()!=want {fail SyncError {message:"Truncated window"}}
+            window.pos=0
+            window.left-=want
+        }
+        let len=std.num.min(remaining,window.data.len()-window.pos)
+        let slice=window.data.view_of()[window.pos..window.pos+len]
+        update_hash(state,slice)?
+        file.write_all(slice)?
+        window.pos+=len
+        remaining-=len
+    }
+}
+
+priv fn install_file(link:Link,root:str,f:Item,flags:[u8],mut window:Window,previous:Map<str,str>)
+    needs {std.sys.Fs,Dht,Box,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let path=local_path(root,f.name)?
+    let state=begin_hash()?
+    defer Dht.free(state)
+    let tmp=std.sys.AtomicFile.create(path,384)?
+    let write=try {
+        let reuse=for flag in flags {if flag==0 {break true}} else {false}
+        if reuse {
+            let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let stat=std.sys.Fs.stat_fd(fd)?
+            if stat.kind!=.File || stat.nlink>1 {fail SyncError {message:"Unsafe local block source"}}
+            let part=std.bytes.Bytes.with_capacity(PIECE_BYTES)
+            for i in 0..flags.len() {
+                let pos=i*PIECE_BYTES
+                let n=std.num.min(PIECE_BYTES,f.size-pos)
+                if flags[i]==1 {
+                    next_bytes(link,mut window,tmp,state,n)?
+                } else {
+                    part.clear()
+                    if std.sys.Fs.read_at(fd,pos,n,mut part)?!=n {fail SyncError {message:"Local file changed"}}
+                    update_hash(state,part)?
+                    tmp.write_all(part)?
+                }
+            }
+        } else {
+            next_bytes(link,mut window,tmp,state,f.size)?
+        }
+        if end_hash(state)?!=f.hash {fail SyncError {message:"Invalid assembled file"}}
+        let _=local_path(root,f.name)?
+        if std.sys.Fs.exists(path)? {
+            let current=inspect_file(path,std.sys.Fs.stat(path)?)?
+            if current.hash!=f.hash && current.hash!=(previous.get(f.name) ?? "") {
+                fail SyncError {message:"Local conflict at ${f.name}. Move it aside and retry."}
+            }
+            current.hash!=f.hash
+        } else {true}
+    } catch {e=>{std.sys.AtomicFile.abort(move tmp);fail e}}
+    if write {std.sys.AtomicFile.commit(move tmp)?}
+    else {std.sys.AtomicFile.abort(move tmp)}
+}

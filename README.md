@@ -7,7 +7,7 @@ Connect two computers by exchanging public keys. Portal uses HyperDHT to find th
 | Choose a build | What you can do |
 |---|---|
 | [Released CLI · v0.3.0](https://github.com/timcash/portal/releases/tag/v0.3.0) | Check a direct connection, verify both endpoints and keep a listener running. |
-| [Source build · main](#build-from-source) | Also exchange signed messages, replicate a key-value store, stream updates, copy folders and test a relay. |
+| [Source build · main](#build-from-source) | Also exchange signed messages, replicate a key-value store, stream updates, sync live folders and test a relay. |
 
 ## Install v0.3.0
 
@@ -93,7 +93,7 @@ Two agents can coordinate a job without sharing a login. A **planner** publishes
 
 | Data | Portal commands | What gets shared |
 |---|---|---|
-| Files | `share`, `sync KEY DIR` | A one-way folder snapshot on demand. Each agent works on its own local copy. |
+| Files | `share`, `sync KEY DIR` | Stream changes with `--live` or copy once. Each agent has ordinary local files. |
 | Task state | `put`, `get`, `batch`, `tail` | Current values, atomic updates and version history replicated by the room worker. |
 | Conversation | `chat`, `log`, `watch` | Signed messages that can be written offline and delivered after reconnecting. |
 
@@ -148,7 +148,19 @@ Use a second private directory per agent for file transfers so the room workers 
 | Pull | Leave the command running. | `portal sync PLANNER_FILE_KEY ./input-42` |
 | Return results | Wait for the worker’s `LISTENING`, then run `portal sync WORKER_FILE_KEY ./result-42`. | Put the finished files in `./output-42` and run `portal share PLANNER_FILE_KEY ./output-42`. |
 
-Look for `PASS` on both ends of each transfer. Repeat the offer and pull to refresh a copy. Portal skips unchanged files, retains destination files deleted at the source and stops on conflicting edits. This is [snapshot sync](docs/guide.md#sync-a-folder). It provides no mounted filesystem, automatic folder watching or distributed file locks.
+Look for `PASS` on both ends for a one-time copy. For continuous updates, add **`--live` on both machines**. Use matching source builds and leave the two commands running.
+
+```sh
+# Planner, from its private file-transfer directory
+portal share WORKER_FILE_KEY ./outbox/42 --live
+
+# Worker, from its own file-transfer directory
+portal sync PLANNER_FILE_KEY ./input-42 --live
+```
+
+Save a file on the planner. The worker can open it directly from disk as soon as Portal verifies and replaces it. Each completed batch prints `SYNC`. Nearby peers prefer LAN automatically. Press Ctrl+C on both machines to stop.
+
+[Live folder sync](docs/guide.md#live-folder-sync) is one-way. Give each folder a single writer. Use separate folders for results. Source deletions leave the copy in place, and conflicting destination edits stop the receiver. There is no shared mount or distributed lock.
 
 Back in the worker’s **room** directory, report completion.
 

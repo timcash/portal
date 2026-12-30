@@ -1,0 +1,96 @@
+namespace portal
+
+test "live files: require explicit folder, peer and streaming mode on both roles" {
+    let k="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for role in ["share","sync"] {
+        assert request_ok([role.clone(),k.clone(),"dir","--live"])
+        assert !request_ok([role.clone(),k.clone(),"--live"])
+        assert !request_ok([role.clone(),k.clone(),"dir","--unknown"])
+        assert !request_ok([role.clone(),"bad","dir","--live"])
+    }
+    assert !request_ok(["dial",k.clone(),"dir","--live"])
+}
+
+test "live files: reject invalid retained spans and truncated or excessive block hashes" {
+    provide {Box} {
+        let a:[u8;5]=[1,2,3,4,5]
+        let b:[u8;7]=[1,2,3,7,8,4,5]
+        assert std.bytes.eq(apply_delta(a,index_delta(a,b))?,b)
+        assert std.bytes.eq(apply_delta(b,index_delta(b,a))?,a)
+        assert index_delta(a,a).len()==8
+        assert (try apply_delta([],a)).is_err()
+        assert (try apply_delta(a,[0,0,0,4,0,0,0,2])).is_err()
+        let tree=Tree {items:[Item {name:"data",size:65537,hash:fingerprint([])?}]}
+        let index=encode_tree(tree)?
+        let hashes:[u8;65]=[0;65]
+        assert (try decode_offer(encode_offer(index,hashes))).is_err()
+        assert (try decode_offer(encode_offer(index,hashes[0..63]))).is_err()
+        assert decode_offer(encode_offer(index,hashes[0..64]))?.total==65537
+        assert (try decode_offer([255,255,255,255,0,0,0,0])).is_err()
+    }
+}
+
+test "live files: window plan spans files, empty paths and shared blocks" {
+    let tree=Tree {items:[Item {name:"a",size:DIRECTORY,hash:""},Item {name:"b",size:0,hash:""},
+        Item {name:"c",size:PIECE_BYTES+9,hash:""},Item {name:"d",size:12,hash:""}]}
+    let stats=check_wants(tree,[0,1,1,0,1,1,1])?
+    assert stats.files==3 && stats.bytes==21
+    assert (try check_wants(tree,[0,1,1,0,1,1])).is_err()
+    assert (try check_wants(tree,[0,1,1,0,1,1,1,0])).is_err()
+    assert (try check_wants(tree,[1,1,1,0,1,1,1])).is_err()
+    assert (try check_wants(tree,[0,1,0,0,1,1,1])).is_err()
+    assert (try check_wants(tree,[0,1,1,2,1,1,1])).is_err()
+}
+
+test "live files: rebuild a sparse edit and never publish an incorrect digest" {
+    provide {std.sys.MemFs,Box,Dht,std.sys.Clock.Fixed} {
+        folder("dest",true)?
+        let path="dest/data"
+        let data=Vec.filled<u8>(2*PIECE_BYTES+3,7)
+        publish(path,data)?
+        let old=fingerprint(data)?
+        let previous=Map.new<str,str>()
+        previous.insert("data",old.clone())
+        data[PIECE_BYTES+5]=99
+        publish("new",data)?
+        let info=inspect_file("new",std.sys.Fs.stat("new")?)?
+        assert info.hash==fingerprint(data)?
+        let tree=Tree {items:[Item {name:"data",size:data.len(),hash:info.hash.clone()}]}
+        let next=new_catalog()
+        let wants=live_plan("dest",tree,info.parts,previous,new_catalog(),mut next)?
+        assert std.bytes.eq(wants,[1,0,1,0])
+        assert check_wants(tree,wants)?.bytes==PIECE_BYTES
+        let link=Link {ev:0,ctx:0,deadline:0}
+        let bad=Window {left:0,data:Vec.filled<u8>(PIECE_BYTES,8)}
+        let rejected=try {
+            install_file(link,"dest",tree.items[0],wants.view_of()[1..4],mut bad,previous)?
+            false
+        } catch {SyncError {..}=>true,_=>?}
+        assert rejected && fingerprint(std.sys.Fs.read(path)?)?==old
+        let good=Window {left:0,data:data.slice(PIECE_BYTES,2*PIECE_BYTES)}
+        install_file(link,"dest",tree.items[0],wants.view_of()[1..4],mut good,previous)?
+        assert std.bytes.eq(std.sys.Fs.read(path)?,data)
+        let again=new_catalog()
+        assert check_wants(tree,live_plan("dest",tree,info.parts,previous,new_catalog(),mut again)?)?.files==0
+    }
+}
+
+test "live files: inline only a single bounded save and validate the path ordinal" {
+    provide {std.sys.MemFs,Box,Dht} {
+        publish("note",[1,2])?
+        let cache=new_catalog()
+        let tree=Tree {items:[Item {name:"dir",size:DIRECTORY,hash:""},Item {name:"note",size:2,hash:fingerprint([1,2])?}]}
+        assert small_save(tree,cache)==1
+        assert inline_index(tree,[0,0,0,1,1,2])?==1
+        assert inline_index(tree,[])?==2
+        assert (try inline_index(tree,[0,0,0,1,1])).is_err()
+        assert (try inline_index(tree,[0,0,0,2,1,2])).is_err()
+        assert (try inline_index(tree,[0,0,0,0,1,2])).is_err()
+        cache.files.insert("note",inspect_file("note",std.sys.Fs.stat("note")?)?)
+        assert small_save(tree,cache)==2
+        tree.items.push(Item {name:"b",size:INLINE_LIMIT+1,hash:""})
+        assert small_save(tree,cache)==3
+        tree.items.push(Item {name:"c",size:1,hash:""})
+        assert small_save(tree,cache)==4
+    }
+}

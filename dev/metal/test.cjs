@@ -45,11 +45,13 @@ function options (args) {
       case '--legion-main': opts.main = true; break
       case '--storage-only': opts.storage = true; break
       case '--require-lan': opts.requireLan = true; break
+      case '--files': opts.files = true; break
       case '--list': opts.list = true; break
       case '--jobs': opts.jobs = Number(args.shift()); break
       default: throw Error('Unknown metal-test option')
     }
   }
+  check(!opts.files || (!opts.storage && !opts.owner && !opts.owners.size && opts.names.length), 'Choose explicit file test targets')
   check(!opts.requireLan || (!opts.storage && !opts.owner && !opts.owners.size && opts.names.length),
     'Choose explicit two-peer targets for --require-lan')
   check(!opts.storage || (!opts.owner && !opts.owners.size), 'Choose storage-only or a replicated room')
@@ -97,6 +99,7 @@ function peer (name, trial) {
   }
   return {
     channel: main ? 'main' : 'metal', command,
+    fileReceiver: pk => require('../files/test.cjs').remoteReceiver(pk, run),
     async stage () {
       const { hash, ticket, size } = await artifact(arch, main)
       await run(`mkdir "$d"; cd "$d"
@@ -239,6 +242,18 @@ async function trial (name) {
     await remote.stage()
     step = 'identity'
     const guest = await cmd('id')
+    if (opts.files) {
+      result.mode = 'files'
+      check(key(guest), 'public identity')
+      const files = require('../files/test.cjs')
+      const receiver = remote.fileReceiver(guest)
+      try {
+        await files.exercise(cwd, receiver, result, opts.requireLan)
+        await files.reverse(cwd, receiver, result, opts.requireLan)
+      } catch (e) { step = result.stage || 'file trial'; throw e }
+      result.passed = true
+      return
+    }
     const owner = await local('id')
     check(key(owner) && key(guest), 'public identities')
     let original
@@ -358,9 +373,9 @@ async function trial (name) {
       result.cleaned = false
       result.directory = id
     }
+    console.log(JSON.stringify(result))
+    if (!result.passed) process.exitCode = 1
   }
-  console.log(JSON.stringify(result))
-  if (!result.passed) process.exitCode = 1
 }
 async function main () {
   options(process.argv.slice(2))

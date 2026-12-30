@@ -27,6 +27,7 @@ cd portal
 | `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
 | `./portal-dev compare` | Compare application round trips and confirmed throughput with the upstream Holepunch stack |
 | `./portal-dev metal-test --list` | Show supported live Dialtone peers without starting a trial |
+| `./portal-dev file-test` | Exercise OS file events, block reuse and verified writes between two temporary folders |
 | `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |
@@ -45,6 +46,21 @@ Start in [main.blood](../src/main.blood) to change the message format or session
 4. For a cross-platform change, build matching host binaries and run the [remote trials](#checkpoint-tests-on-real-peers). Keep the JSON Lines output and check the exit status. Record timeouts and retries alongside the passing results.
 
 The SDK installed by `setup` predates the [HyperDHT callback lifetime fix](../NATIVE.md#hyperdht-callback-lifetime). Apply that patch and relink the native archive to reproduce the network test builds. The patch does not change the protocol.
+
+## Live filesystem tests
+
+```sh
+./portal-dev file-test
+./portal-dev file-test --node steamdeck-2 --require-lan
+./portal-dev file-test --node jetson-9 --node vm-us
+./portal-dev file-test --node legion-metal --legion-main
+```
+
+Run with Node.js 22+ and network access. The local command runs two real processes with disposable identities. Remote trials use the same staging and cleanup as the [real-peer tests](#checkpoint-tests-on-real-peers) below. Rebuild matching remote binaries first. Each remote trial also reverses the roles on a separate folder to test the remote filesystem watcher. `--require-lan` checks the local route for both connections.
+
+The [driver](../dev/files/test.cjs) checks a four-byte in-place edit in 4 MiB, a block-aligned append, nested atomic saves, a 64-file burst, retained deletions, hidden and empty files, destination conflicts and final content hashes. `save_ms` times seven individual saves from the local write through the receiver acknowledgment. `initial_ms` and `batch_ms` start at the sender scan. `return_save_ms` is a coarse check of a remote same-length edit, including up to one 50 ms polling interval.
+
+Follow the code from [filesystem notifications](../src/file_watch.blood) through [fingerprints and index deltas](../src/file_index.blood), [block requests and publication](../src/file_stream.blood) and [the live session](../src/file_live.blood). Add protocol regression cases in [file_tests.blood](../src/file_tests.blood).
 
 ## Checkpoint tests on real peers
 

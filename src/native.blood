@@ -33,7 +33,10 @@ priv extern service Dht {
     fn firewall(s:u64,callback:u64,ctx:u64) = "hyperdht_server_set_firewall"
     fn listening(s:u64,callback:u64,ctx:u64) = "hyperdht_server_on_listening"
     fn listen(s:u64,@ptr pair:[u8],callback:u64,ctx:u64) -> i32 = "hyperdht_server_listen"
-    fn connect(dht:u64,pin:u64,callback:u64,ctx:u64) -> i32 = "hyperdht_connect"
+    fn connect_ex(dht:u64,pin:u64,opts:DialOptions,callback:u64,ctx:u64) -> i32 = "hyperdht_connect_ex"
+    fn interfaces(@ptr mut list:[u64],@ptr mut count:[i32]) -> i32 = "uv_interface_addresses"
+    fn free_interfaces(list:u64,count:i32) = "uv_free_interface_addresses"
+    fn ip4(host:u64,port:i32,@ptr mut addr:[u8]) -> i32 = "uv_ip4_addr"
     fn stream(dht:u64,conn:u64,on_open:u64,on_data:u64,on_close:u64,ctx:u64) -> u64 = "hyperdht_stream_open"
     fn send(s:u64,@ptr bytes:[u8],len:u64) -> i32 = "hyperdht_stream_write"
     fn close(s:u64) = "hyperdht_stream_close"
@@ -75,7 +78,8 @@ priv const PIN:u64=64
 priv const HASH:u64=96
 priv const SECOND:u64=104
 priv const CAPACITY:u64=112
-priv const DATA:u64=120
+priv const ROUTE:u64=120
+priv const DATA:u64=128
 priv const LIMIT:u64=4*(ROUNDS+1)
 
 priv fn get(p:u64,field:u64) -> u64 needs {Dht} {
@@ -135,6 +139,7 @@ priv fn attach(conn:u64,ctx:u64) needs {Dht} {
     let _=Dht.copy(ctx+HASH,conn+96,8)
     let s=Dht.stream(get(ctx,NODE),conn,Dht.open_cb().raw(),Dht.data_cb().raw(),Dht.close_cb().raw(),ctx)
     if s==0 {put(ctx,ERROR,4); return}
+    put(ctx,ROUTE,connection_route(conn))
     put(ctx,STREAM,s)
 }
 @c_fn("peer_accept")

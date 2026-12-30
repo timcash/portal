@@ -1,0 +1,48 @@
+namespace portal
+
+test "lan: classify only a matching interface prefix, including non-octet masks" {
+    assert network_match(0xc0a80122,0xc0a801a2,0xffffff00)
+    assert !network_match(0xc0a80122,0xc0a80222,0xffffff00)
+    assert network_match(0x0a000321,0x0a000001,0xfffffc00)
+    assert !network_match(0x0a000421,0x0a000001,0xfffffc00)
+    assert !network_match(0x0a000421,0x0a000001,0)
+    assert !network_match(0x0a000421,0x0a000001,0xff00ff00)
+    assert !network_match(0,0,0xff000000)
+}
+
+test "lan: selected host in connection ABI is distinct from LAN and malformed addresses" {
+    provide {Dht} {
+        let conn=Dht.alloc(1,256)
+        assert conn!=0
+        defer Dht.free(conn)
+        assert route_label(connection_route(conn))=="unknown"
+        let _=Dht.write(conn+168,std.bytes.of_str("127.0.0.1"),9)
+        assert route_label(connection_route(conn))=="host"
+        assert route_label(ROUTE_DIRECT)=="direct"
+        assert route_label(ROUTE_LAN)=="lan"
+    }
+}
+
+test "lan: bypass a failed shortcut once and restore preference on reconnect" {
+    provide {Dht} {
+        let ctx=Dht.alloc(1,DATA)
+        assert ctx!=0
+        defer Dht.free(ctx)
+        let p=Neighbor {pk:"peer",ctx,dial:true,heads:Map.new<str,Tip>()}
+        assert p.prefer_lan
+        put(ctx,ERROR,102)
+        reset_peer(mut p,0)
+        assert p.prefer_lan
+        put(ctx,ERROR,106)
+        reset_peer(mut p,0)
+        assert !p.prefer_lan
+        put(ctx,ERROR,105)
+        reset_peer(mut p,0)
+        assert p.prefer_lan
+        put(ctx,ROUTE,ROUTE_LAN)
+        put(ctx,STREAM,1)
+        put(ctx,ERROR,106)
+        reset_peer(mut p,0)
+        assert p.prefer_lan && get(ctx,ROUTE)==0
+    }
+}

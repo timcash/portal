@@ -2,6 +2,7 @@ namespace portal
 
 priv const ROUNDS: u64 = 64
 priv const BUDGET: u64 = 90000000000
+priv const RETRY_NETWORK:u8=120
 priv const READY: u32 = 0x425400ff
 priv const IDLE: u64 = 10000000000
 priv fn valid_key(s: str) -> bool {
@@ -68,7 +69,7 @@ priv struct Request {
     role:str, remote:str, via:str, root:str, source:std.bytes.Bytes, watch:str
 }
 
-priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request) -> u8
+priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request,prefer_lan:bool) -> u8
     needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
     let role=req.role
     let start=std.sys.Clock.now()
@@ -76,7 +77,7 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request) -> u8
     let dial=role=="dial" || role=="sync" || role=="tail"
     if Dht.bind(d,0)!=0 {return 10}
     if dial {
-        if Dht.connect(d,ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {return 11}
+        if dial_peer(ctx,prefer_lan)!=0 {return 11}
     } else {
         let s=Dht.server(d)
         if s==0 {return 12}
@@ -92,7 +93,7 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request) -> u8
     let hash:[u8;8]=[0;8]
     let _=Dht.read(mut hash,ctx+HASH,8)
     let ms=(std.sys.Clock.now()-start)/1000000
-    if role!="tail" {std.sys.Stdio.write_out("OPEN $role session ${hex(hash)} since_start_ms $ms\n") ?? return 17}
+    if role!="tail" {std.sys.Stdio.write_out("OPEN $role session ${hex(hash)} since_start_ms $ms route=${route_label(get(ctx,ROUTE))}\n") ?? return 17}
     if Dht.attempts(d)!=0 {return 18}
     if req.watch!="" {return stream_session(ev,ctx,req,hex(pair[0..32]))}
     if req.root!="" {return sync_session(ev,d,ctx,req)}
@@ -127,7 +128,7 @@ priv fn session(ev:u64,d:u64,ctx:u64,pair:[u8],req:Request) -> u8
     0
 }
 
-priv fn run(req:Request,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Clock,std.sys.Fs} {
+priv fn run(req:Request,seed:[u8],prefer_lan:bool) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Clock,std.sys.Fs} {
     let role=req.role
     let remote=req.remote
     let via=req.via
@@ -173,10 +174,10 @@ priv fn run(req:Request,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Cl
         if get(other,STREAM)!=0 && get(other,CLOSED)==0 {Dht.close(get(other,STREAM))}
     } else if via!="" {
         let _=Dht.write(ctx+PIN,route,32)
-        result=via_session(ev,d,ctx,pair,pin,route,role)
+        result=via_session(ev,d,ctx,pair,pin,route,role,prefer_lan)
     } else {
         let _=Dht.write(ctx+PIN,pin,32)
-        result=session(ev,d,ctx,pair,req)
+        result=session(ev,d,ctx,pair,req,prefer_lan)
     }
     if result!=0 {
         let error=get(ctx,ERROR)
@@ -185,7 +186,10 @@ priv fn run(req:Request,seed:[u8]) -> u8 needs {Dht,Box,std.sys.Stdio,std.sys.Cl
     }
     // Both --via endpoints dial the relay, including the listener.
     let outbound=if via!="" && role!="relay" {"dial"} else {role}
-    if result==16 && retryable(outbound,get(ctx,ERROR),get(ctx,STREAM)) {return 30}
+    if result==16 && retryable(outbound,get(ctx,ERROR),get(ctx,STREAM)) {
+        if get(ctx,ERROR)==102 {return 30}
+        return RETRY_NETWORK
+    }
     result
 }
 
@@ -250,12 +254,13 @@ pub fn main() -> u8 {
         }
         let req=Request {role:role.clone(),remote:key.clone(),via:via.clone(),root:root.clone(),source,watch:if watching {a[1].clone()} else {""}}
         while true {
-            let result=provide {Dht,Box} {run(req,seed)}
-            if result==30 {
-                std.sys.Stdio.eprintln("retrying discovery with a fresh UDP mapping")
+            let result=provide {Dht,Box} {run(req,seed,true)}
+            if result==30 || result==RETRY_NETWORK {
+                let local=result==30
+                std.sys.Stdio.eprintln(if local {"retrying peer lookup"} else {"retrying path without the LAN shortcut"})
                 provide {Dht,Box} {
                     Dht.sleep(if via!="" {2500} else {500})
-                    result=run(req,seed)
+                    result=run(req,seed,local)
                 }
             }
             if result==5 {std.sys.Stdio.eprintln("Use the other machine's public key")}

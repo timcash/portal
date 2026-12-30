@@ -106,11 +106,11 @@ priv fn take_box(ev:u64,ctx:u64,i:u64,w:u32,pk:[u8],sk:[u8],end:u64) -> bool nee
     let _=Dht.read(mut buf,ctx+DATA+pos,FRAME)
     unpack(buf,pk,sk,w)
 }
-priv fn via_session(ev:u64,d:u64,ctx:u64,pair:[u8],peer:[u8],relay:[u8],role:str) -> u8 needs {Dht,Box,std.sys.Clock,std.sys.Stdio} {
+priv fn via_session(ev:u64,d:u64,ctx:u64,pair:[u8],peer:[u8],relay:[u8],role:str,prefer_lan:bool) -> u8 needs {Dht,Box,std.sys.Clock,std.sys.Stdio} {
     let dial=role=="dial"
     let end=std.sys.Clock.now()+BUDGET
     if Dht.bind(d,0)!=0 {return 10}
-    if Dht.connect(d,ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {return 11}
+    if dial_peer(ctx,prefer_lan)!=0 {return 11}
     if !await_event(ev,ctx,OPEN,1,end) {return 16}
     if !dial {std.sys.Stdio.write_out("LISTENING\n") ?? return 15}
     let pk:[u8;32]=[0;32]

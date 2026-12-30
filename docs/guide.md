@@ -46,7 +46,7 @@ Now run `portal chat "Hello from A"` on the owner machine. B prints one JSON obj
 | `portal watch` | Starts the worker if needed and streams new local and remote chat messages. |
 | `portal watch --topic notes` | Follows just `notes`. Send one with `portal core append notes "First note"`. |
 | `portal watch start` | Starts one detached worker per room directory. Safe to repeat. |
-| `portal watch status` | Reports listener state, connected peers, known peers and event count. |
+| `portal watch status` | Reports listener state, connected peers, known peers, event count and [LAN route counts](../README.md#lan-preference). |
 | `portal watch stop` | Stops this directory’s worker. Attached message streams exit. |
 | `portal watch --stdio` | [Keep one process open](#persistent-application-api) for reads, writes and live notifications. |
 | `portal watch run` | Runs the worker in the foreground with connection diagnostics, useful under a supervisor. |
@@ -76,7 +76,7 @@ Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`.
 | Output kind | Meaning |
 |---|---|
 | `reply` | Request ID, `ok` and string `result`. A successful write returns the signed event ID after the local commit record is atomically replaced. A successful read returns the current value. Errors include a reason. Unparseable or oversized requests use ID 0. |
-| `status` | Counts of `connected` peers, known `peers` and `events`, plus a `writer` authorization flag. A joiner should wait for `writer: true` before writing. |
+| `status` | Counts of `connected` peers, known `peers`, `events` and connected routes (`lan`, `host`, `direct`), plus a `writer` authorization flag. Unclassified connections count only toward `connected`. A joiner should wait for `writer: true` before writing. |
 | `event` | New local or remote chat and topic records with `writer`, `seq`, `topic`, `text` and event `id`. |
 | `kv` | Winning changes with `writer`, event `id`, `key`, `value` and `deleted`. Only the final operation on each key in a batch is visible. |
 
@@ -299,7 +299,7 @@ This first version supports direct connections only. It runs on demand, with no 
 
 ## Relay a connection check
 
-This experimental feature is in the source build. The v0.3.0 installers still provide the direct-only CLI. Use a relay-capable build on all three machines. With no `--via`, peers keep the existing direct-only behavior.
+For agent rooms, see [using an always-on writer](../README.md#host-your-own-relay). This experimental relay feature is in the source build. The v0.3.0 installers still provide the direct-only CLI. Use a relay-capable build on all three machines. With no `--via`, peers keep the existing direct-only behavior.
 
 Run each command from its own private directory with a stable identity. Set `umask 077` on Unix before creating the identity. Get each machine’s public key with `portal id`, then exchange only those public keys through a trusted channel. The shell variables below stand for the full public keys of the listener, dialer and relay.
 

@@ -60,7 +60,7 @@ priv struct Call {id:u64,args:Vec<str>}
 @derive(std.Json)
 priv struct Reply {kind:str="reply",id:u64,ok:bool,result:str}
 @derive(std.Json)
-priv struct State {kind:str="status",connected:u64,peers:u64,events:u64,writer:bool}
+priv struct State {kind:str="status",connected:u64,lan:u64,host:u64,direct:u64,peers:u64,events:u64,writer:bool}
 @derive(std.Json)
 priv struct Message {kind:str="event",writer:str,topic:str,text:str,seq:u64,id:str}
 @derive(std.Json)

@@ -44,11 +44,14 @@ function options (args) {
         break
       case '--legion-main': opts.main = true; break
       case '--storage-only': opts.storage = true; break
+      case '--require-lan': opts.requireLan = true; break
       case '--list': opts.list = true; break
       case '--jobs': opts.jobs = Number(args.shift()); break
       default: throw Error('Unknown metal-test option')
     }
   }
+  check(!opts.requireLan || (!opts.storage && !opts.owner && !opts.owners.size && opts.names.length),
+    'Choose explicit two-peer targets for --require-lan')
   check(!opts.storage || (!opts.owner && !opts.owners.size), 'Choose storage-only or a replicated room')
   check(Number.isInteger(opts.jobs) && opts.jobs >= 1 && opts.jobs <= 5, 'Choose 1–5 jobs')
 }
@@ -204,7 +207,19 @@ async function trial (name) {
     await until(async () => {
       const line = await cmd('watch', 'status')
       check(line !== 'stopped' && proc.exitCode == null, 'worker stopped')
-      if (await checkDelivery(line)) return true
+      if (await checkDelivery(line)) {
+        if (!third) {
+          const localLine = await local('watch', 'status')
+          const classify = state => /\blan=1\b/.test(state) ? 'lan'
+            : /\bhost=1\b/.test(state) ? 'host'
+              : /\bdirect=1\b/.test(state) ? 'direct' : 'unknown'
+          const observed = { local: classify(localLine), remote: classify(line) }
+          result.routes ??= []
+          result.routes.push(observed)
+          if (opts.requireLan) check(observed.local === 'lan' && observed.remote === 'lan', 'LAN route required')
+        }
+        return true
+      }
       // A direct NAT mapping can remain unusable across repeated attempts.
       // Retry with a fresh socket only while disconnected, keeping the room.
       if (line.includes('connected=0 ') && Date.now() - lastStart > 16000) {
@@ -324,7 +339,7 @@ async function trial (name) {
     result.passed = true
   } catch (e) {
     result.stage = step
-    if (['worker stopped', 'worker stop timeout', 'history mismatch', 'local worker closed', 'seed reply'].includes(e.message)) result.error = e.message
+    if (['LAN route required', 'worker stopped', 'worker stop timeout', 'history mismatch', 'local worker closed', 'seed reply'].includes(e.message)) result.error = e.message
     else if (/^Dialtone (approval required|direct path unavailable|exit [0-9]+)$/.test(e.message)) result.error = e.message
     else if (e.message === 'deadline') result.error = 'timeout'
   } finally {

@@ -63,3 +63,9 @@ The following commands require the [configured test hosts and matching platform 
 ./portal-dev metal-test --legion-main --storage-only > storage.jsonl
 ./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=jetson-9 > network.jsonl
 ```
+
+## LAN route checks
+
+In a separate test of the LAN-aware build, the Mac and Steam Deck both reported `lan` on the initial sync and again after restarting the worker. The US cloud host, Jetson 9 and two Windows hosts reported `direct` at both ends. Each pair independently verified the same 2,058 events within its room. The US host also failed a deliberate `--require-lan` check, as expected for a remote connection.
+
+The route check compares the peer address selected by HyperDHT with the device’s IPv4 interfaces and subnet masks when the stream opens. It does not measure the physical path of every packet or test internet-free discovery. See [the test setup](development.md#checkpoint-tests-on-real-peers) to repeat it.

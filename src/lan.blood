@@ -1,0 +1,60 @@
+namespace portal
+
+// hyperdht_connect_opts_t in the pinned 0.7.0 C ABI. Enable same-NAT
+// address matching on the first dial. A failed LAN probe is terminal in
+// 0.7.0, so the following attempt must be able to skip the shortcut.
+@derive(Copy)
+@repr(C) priv struct DialOptions {
+    keypair:u64=0,relay:u64=0,keep_alive:u64=0,
+    fast_open:i32=1,local_connection:i32=1,reusable:i32=0
+}
+
+priv fn dial_peer(ctx:u64,prefer_lan:bool) -> i32 needs {Dht} {
+    let options=DialOptions {local_connection:if prefer_lan {1} else {0}}
+    Dht.connect_ex(get(ctx,NODE),ctx+PIN,options,Dht.dial_cb().raw(),ctx)
+}
+
+// Determine locality from the selected peer endpoint, never from the
+// existence of a private address in the advertisement. Diagnostic only.
+priv const ROUTE_DIRECT:u64=1
+priv const ROUTE_LAN:u64=2
+priv const ROUTE_HOST:u64=3
+
+priv fn route_label(route:u64) -> str {
+    if route==ROUTE_LAN {"lan"} else if route==ROUTE_HOST {"host"}
+    else if route==ROUTE_DIRECT {"direct"} else {"unknown"}
+}
+
+priv fn network_match(ip:u32,addr:u32,mask:u32) -> bool {
+    if mask==0 || addr==0 || ip==0 {return false}
+    let inverted=(mask^0xffffffff).to_u64()
+    (inverted & (inverted+1))==0 && (ip & mask)==(addr & mask)
+}
+
+priv fn network_route(ip:u32) -> u64 needs {Dht} {
+    if ip==0 {return 0}
+    if ip>>24==127 {return ROUTE_HOST}
+    let list:[u64;1]=[0]
+    let count:[i32;1]=[0]
+    if Dht.interfaces(mut list,mut count)!=0 || list[0]==0 {return 0}
+    defer Dht.free_interfaces(list[0],count[0])
+    let route=ROUTE_DIRECT
+    // uv_interface_address_t on 64-bit Darwin, Linux and Windows:
+    // 20-byte header, sockaddr unions at +20 and +48, aligned stride 80.
+    let row:[u8;80]=[0;80]
+    for i in 0..count[0].to_u64() {
+        let _=Dht.read(mut row,list[0]+80*i,80)
+        if !(row[20]==2 && row[21]==0 || row[20]==16 && row[21]==2) {continue}
+        let addr=std.bytes.load_u32_be(row,24)
+        if addr==ip {return ROUTE_HOST}
+        if row[16]==0 && network_match(ip,addr,std.bytes.load_u32_be(row,52)) {route=ROUTE_LAN}
+    }
+    route
+}
+
+priv fn connection_route(conn:u64) -> u64 needs {Dht} {
+    // hyperdht_connection_t.peer_host follows the keys, hash and UDX IDs.
+    let addr:[u8;16]=[0;16]
+    if Dht.ip4(conn+168,0,mut addr)!=0 {return 0}
+    network_route(std.bytes.load_u32_be(addr,4))
+}

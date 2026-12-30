@@ -53,12 +53,15 @@ Run from Rosie with an existing Dialtone session. The [network test driver](../d
 ```sh
 ./portal-dev metal-test --list
 ./portal-dev metal-test --node vm-us --node jetson-9
+./portal-dev metal-test --node steamdeck-2 --require-lan
 ./portal-dev metal-test --storage-only --legion-main
 ./portal-dev metal-test --node cell001-debug-1 --owner vm-us
 ./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=jetson-9 > network.jsonl
 ```
 
 The driver checks the probe in `~/.dialtone-metal` and selects online names from the explicit platform list in the driver. No new peer is automatically trusted. Repeat `--node` for strict selection. A requested offline target fails the command. On Rosie, `--legion-main` explicitly selects the existing authorized `legion` alias on the main channel for the same Windows workstation. Other peers stay on metal. The driver never joins a channel, requests privileges or restarts Dialtone.
+
+A two-peer trial records the initial and return paths in `routes`. Each observation comes from both workers while the connection is open. Use `--require-lan` with explicit `--node` targets on the local subnet. It fails unless **both endpoints** report LAN addresses in **both rounds**. It requires updated binaries on both machines. This check excludes storage-only and three-writer tests, where a direct path between the two particular hosts cannot be inferred.
 
 To isolate disk and signature checks from connectivity problems, `--storage-only` runs a four-event fixture locally on each selected remote host. It checks a deletion, offline append, audit, cache corruption, rebuild and signed grant rejection. It skips the large automatic checkpoint, discovery and replication tests. These results are labeled separately.
 

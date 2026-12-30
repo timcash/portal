@@ -15,15 +15,29 @@ priv fn local_args(a:[str]) -> bool {
     a.len()==1
 }
 
-priv fn room_lock() -> std.os.Fd needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
+priv fn room_lock() -> std.os.Fd needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
     folder(".portal",false)?
     let fd=std.sys.Fs.open(".portal/lock",.ReadWriteCreateNoFollow)?
     errdefer std.sys.close_quiet(move fd)
-    std.sys.Fs.lock(fd,.ExclusiveNonBlocking) ?? fail SyncError {message:"Workspace busy. Retry after the other operation."}
+    if !exclusive_lock(fd)? {fail SyncError {message:"Workspace busy. Retry after the other operation."}}
     move fd
 }
 
-priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box} fails {std.sys.IoError,SyncError} {
+priv fn exclusive_lock(fd:std.os.Fd) -> bool needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    // Allow short journal commits to finish, but never block indefinitely
+    // behind a manual sync that is waiting on a network response.
+    for attempt in 0..21 {
+        let held=try {std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?;true} catch {
+            std.sys.IoError {kind:.WouldBlock,..}=>false,_=>?
+        }
+        if held {return true}
+        if attempt==20 {break}
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sys.Clock} fails {std.sys.IoError,SyncError} {
     let role=a[0]
     let me=hex(pair[0..32])
     let create=role=="init" || role=="join"
@@ -68,7 +82,7 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box} fails
     }
 }
 
-priv fn local_cli(a:[str],seed:[u8]) -> u8 needs {Dht,Box,std.sys.Fs,std.sys.Stdio} {
+priv fn local_cli(a:[str],seed:[u8]) -> u8 needs {Dht,Box,std.sys.Fs,std.sys.Stdio,std.sys.Clock} {
     let opts=Options {bootstrap:0}
     for i in 0..32 {opts.seed[i]=seed[i]}
     let ev=Dht.event_loop()

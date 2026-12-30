@@ -2,27 +2,31 @@ namespace portal
 
 // Read the atomically published journal without taking the writers' lock.
 // Its physical order only grows. Its causal order can change on replication.
+priv struct Journal { stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room }
 priv struct Tail {
-    key:str, stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room,
+    key:str, journal:Journal,
     cursor:u64=0, winner:u64=std.u64.MAX
 }
 
 priv fn open_tail(key:str) -> Tail needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
     check_key(key)?
+    Tail {key:key.clone(),journal:open_journal()?}
+}
+priv fn open_journal() -> Journal needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
     let stamp=std.sys.Fs.stat(ROOM_FILE)?
     let bytes=room_bytes()?
     let room=parse_room(bytes)?
-    Tail {key:key.clone(),stamp,bytes,room}
+    Journal {stamp,bytes,room}
 }
 
 priv fn tail_changes(mut t:Tail,initial:bool) -> Vec<Change> fails {SyncError} {
     let updates=Vec.new<Change>()
-    for i in ordered_since(t.room,t.cursor) {
-        let e=t.room.events[i]
+    for i in ordered_since(t.journal.room,t.cursor) {
+        let e=t.journal.room.events[i]
         if e.topic!=KV_TOPIC {continue}
         // An offline branch may sort before a value already displayed.
         if t.winner!=std.u64.MAX {
-            let prev=t.room.events[t.winner]
+            let prev=t.journal.room.events[t.winner]
             if e.height<prev.height || (e.height==prev.height && std.text.cmp(e.id,prev.id)!=.Greater) {continue}
         }
         let ops=decode_changes(e.text)?
@@ -39,21 +43,25 @@ priv fn tail_changes(mut t:Tail,initial:bool) -> Vec<Change> fails {SyncError} {
             break
         }
     }
-    t.cursor=t.room.events.len()
+    t.cursor=t.journal.room.events.len()
     updates
 }
 
-priv fn poll_tail(mut t:Tail) -> Vec<Change> needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+priv fn refresh(mut t:Journal) -> bool needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
     let stamp=std.sys.Fs.stat(ROOM_FILE)?
-    if stamp==t.stamp {return []}
+    if stamp==t.stamp {return false}
     let bytes=room_bytes()?
     let n=t.bytes.len()
     if bytes.len()<n || !std.bytes.eq(t.bytes,bytes.view_of()[0..n]) {
-        fail SyncError {message:"Room history was replaced or truncated. Restart the tail."}
+        fail SyncError {message:"Room history was replaced or truncated. Restart the reader."}
     }
     ingest(mut t.room,bytes.view_of()[n..bytes.len()])?
     t.bytes=bytes
     t.stamp=stamp
+    true
+}
+priv fn poll_tail(mut t:Tail) -> Vec<Change> needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    if !refresh(mut t.journal)? {return []}
     tail_changes(mut t,false)?
 }
 
@@ -109,7 +117,7 @@ priv fn send_tail(link:Link,req:Request,me:str)
     let wanted=take_packet(link,FOLLOW,256)?
     if !std.bytes.eq(wanted,req.watch) {fail SyncError {message:"Requested key differs from the shared key"}}
     let t=open_tail(req.watch)?
-    if !reader_allowed(t.room,me,req.remote) {fail SyncError {message:"Both peers must be room writers"}}
+    if !reader_allowed(t.journal.room,me,req.remote) {fail SyncError {message:"Both peers must be room writers"}}
     for op in tail_changes(mut t,true)? {stream_update(link,op)?}
     let last=std.sys.Clock.now()
     while true {

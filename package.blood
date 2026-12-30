@@ -2,7 +2,7 @@ Package {
     name: "portal"
     src: "src"
     entry: "portal.main"
-    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
     ffi: Ffi {
         macos: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","c++"], frameworks: ["CoreFoundation","CoreServices","IOKit","Security"] }
         linux: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","peer_cpp","m","pthread","dl","rt"] }

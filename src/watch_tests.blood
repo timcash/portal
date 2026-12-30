@@ -1,0 +1,115 @@
+namespace portal
+
+test "watch: CLI, topic filtering and one dialer per peer pair" {
+    assert request_ok(["watch"])
+    for cmd in ["run","status","start","stop"] {assert request_ok(["watch",cmd.clone()])}
+    assert request_ok(["watch","--topic","notes"])
+    assert !request_ok(["watch","--topic","+"])
+    assert !request_ok(["watch","--topic"])
+    assert !request_ok(["watch","start","notes"])
+    assert !request_ok(["watch","other"])
+    assert !initiates("a","a","b") && initiates("a","b","a")
+    assert initiates("a","b","c") && !initiates("a","c","b")
+    assert initiates("z","b","z") && !initiates("z","z","b")
+}
+
+test "watch: serving accepts only signed grants and never a second session for an occupied pin" {
+    provide {Dht,Box} {
+        let owner:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        let c:[u8;96]=[0;96]
+        test_writer(1,mut owner)?
+        test_writer(2,mut b)?
+        test_writer(3,mut c)?
+        let room=empty_room(hex(owner[0..32]))
+        let peers=Vec.new<Neighbor>()
+        let root=Dht.alloc(3,DATA+WATCH_CAP)
+        assert root!=0
+        defer Dht.free(root)
+        put(root,STREAM,1)
+        let _=Dht.write(root+DATA,c,32)
+        record(mut room,owner,"+",hex(b[0..32]))?
+        enroll(root,room,room.owner,mut peers)?
+        assert slot(root+DATA,root)==0
+        record(mut room,owner,"+",hex(c[0..32]))?
+        enroll(root,room,room.owner,mut peers)?
+        assert peers.len()==2
+        let target=slot(root+DATA,root)
+        assert target!=0
+        put(target,STREAM,1)
+        assert slot(root+DATA,root)==0
+        let _=Dht.write(root+DATA,b,32)
+        assert slot(root+DATA,root)!=0
+    }
+}
+
+test "watch: signed catch-up preserves concurrent writes, filters duplicate deliveries and streams JSON once" {
+    provide {Dht,Box,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let owner=hex(a[0..32])
+        let me=hex(b[0..32])
+        let room=empty_room(owner)
+        folder(".portal",true)?
+        save_room(room)?
+        let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
+        let src=empty_room(owner)
+        record(mut src,a,"+",me)?
+        record(mut src,a,"messages","prior")?
+        let first=watch_payload(src,p.heads,false)?
+        inbound(mut p,room,me,PATCH,first)?
+        let disk=load_room()?
+        assert disk.writers.contains(me)
+        record(mut disk,b,"messages","local")?
+        save_room(disk)?
+        let start=disk.events.len()
+        record(mut src,a,"notes","skip")?
+        record(mut src,a,"messages","say \"hi\"")?
+        let all=watch_payload(src,Map.new<str,Tip>(),false)?
+        inbound(mut p,room,me,PATCH,all)?
+        inbound(mut p,room,me,PATCH,all)?
+        let result=load_room()?
+        assert result.events.len()==start+2
+        assert length(result,me)==1
+        let expected=std.json.encode(Notice {
+            id:tip_id(src,owner),writer:owner.clone(),seq:4,topic:"messages",text:"say \"hi\""
+        })
+        assert notices(result,start,"messages")=="${expected}\n"
+        assert notices(result,result.events.len(),"notes")==""
+        assert notices(result,start,"notes")!=""
+        assert fresh_records(result,missing(src,Map.new<str,Tip>())?)?.is_empty()
+    }
+}
+
+test "watch: invalid patches, missing grants and forks never replace committed history" {
+    provide {Dht,Box,std.sys.MemFs,std.sys.Clock.Fixed} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let owner=hex(a[0..32])
+        let me=hex(b[0..32])
+        let room=empty_room(owner)
+        record(mut room,a,"messages","local")?
+        folder(".portal",true)?
+        save_room(room)?
+        let p=Neighbor {pk:owner.clone(),ctx:0,dial:true,heads:Map.new<str,Tip>()}
+        let fork=empty_room(owner)
+        record(mut fork,a,"messages","other")?
+        record(mut fork,a,"+",me)?
+        let bad=watch_payload(fork,p.heads,false)?
+        assert try {inbound(mut p,room,me,PATCH,bad)?;false} catch {SyncError {..}=>true,_=>?}
+        let src=empty_room(owner)
+        catch_up(mut src,room)?
+        record(mut src,a,"messages","no grant")?
+        let data=watch_payload(src,p.heads,false)?
+        assert try {inbound(mut p,room,me,PATCH,data)?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,room,me,PULSE,[])?;false} catch {SyncError {..}=>true,_=>?}
+        assert try {inbound(mut p,room,me,PATCH,[255,255,255,255])?;false} catch {SyncError {..}=>true,_=>?}
+        assert (try fresh_records(room,[0,0,0,1,1])).is_err()
+        assert (try fresh_records(room,[0])).is_err()
+        assert view_hash(load_room()?)?==view_hash(room)?
+    }
+}

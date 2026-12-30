@@ -1,0 +1,145 @@
+namespace portal
+
+// One exclusive lease per workspace. The worker never inherits the caller's
+// console or pipes. Each consumer reads verified journal additions independently.
+priv const LEASE:str=".portal/watch.lock"
+priv const STOP:str=".portal/watch.stop"
+priv const REPORT:str=".portal/watch.status"
+
+priv fn watch_args(a:[str]) -> bool {
+    if a.len()==1 {return true}
+    if a.len()==3 {return a[1]=="--topic" && valid_topic(a[2])}
+    a.len()==2 && (a[1]=="start" || a[1]=="status" || a[1]=="stop" || a[1]=="run")
+}
+
+priv fn lease_active() -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(LEASE,.ReadWriteCreateNoFollow)?
+    defer std.sys.close_quiet(move fd)
+    try {std.sys.Fs.lock(fd,.SharedNonBlocking)?;false} catch {
+        std.sys.IoError {kind:.WouldBlock,..}=>true,_=>?
+    }
+}
+
+// Serialize CLI start/stop requests separately from the long-lived worker
+// lease. Otherwise two cold starts can spawn two children, one of which
+// could acquire the lease just after the first worker was stopped.
+priv fn control_lock() -> std.os.Fd needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(".portal/watch.control",.ReadWriteCreateNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.Exclusive)?
+    move fd
+}
+
+priv fn launch_worker() needs {std.sys.Fs,std.sys.Process,std.sys.Clock,Dht} fails {std.sys.IoError,SyncError} {
+    let control=control_lock()?
+    defer std.sys.close_quiet(move control)
+    if lease_active()? {return}
+    let path:[u8;4096]=[0;4096]
+    let len:[u64;1]=[4096]
+    if Dht.executable(mut path,mut len)!=0 || len[0]==0 || len[0]>=4095 {
+        fail SyncError {message:"Cannot locate portal. Use portal watch run."}
+    }
+    let exe=std.text.from_utf8_slice(path[0..len[0]]) ?? fail SyncError {message:"Non-UTF-8 executable path"}
+    let cmd=std.sys.command(exe)
+    cmd.args=["watch","run"]
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true,detached:true
+    })?
+    let detached=std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(_)=>{},
+        .Err(std.sys.IoDetachError {child:failed,error})=>{std.sys.IoChild.abort(move failed);fail error}
+    }
+    for _ in 0..100 {
+        std.time.sleep(std.time.millis(50))
+        if lease_active()? && std.sys.Fs.exists(REPORT)? {return}
+    }
+    fail SyncError {message:"Worker did not start. Check portal watch run for details."}
+}
+
+priv fn stop_worker() needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
+    let control=control_lock()?
+    defer std.sys.close_quiet(move control)
+    if !lease_active()? {return}
+    publish(STOP,"stop")?
+    for _ in 0..160 {
+        std.time.sleep(std.time.millis(50))
+        if !lease_active()? {return}
+    }
+    fail SyncError {message:"Stop requested. Check portal watch status."}
+}
+
+@derive(std.Json)
+priv struct Notice { id:str,writer:str,seq:u64,topic:str,text:str }
+
+priv fn notices(room:Room,start:u64,topic:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for i in ordered_since(room,start) {
+        let e=room.events[i]
+        if e.topic==topic {
+            out.push_str(std.json.encode(Notice {
+                id:e.id.clone(),writer:e.writer.clone(),seq:e.seq,topic:e.topic.clone(),text:e.text.clone()
+            }))
+            out.push_byte(10)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn follow_room(topic:str) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let journal=open_journal()?
+    launch_worker()?
+    std.sys.Stdio.eprintln("Following $topic. Ctrl+C detaches. Use portal watch stop to stop replication.")
+    while lease_active()? {
+        let start=journal.room.events.len()
+        if refresh(mut journal)? {
+            let rows=notices(journal.room,start,topic)
+            if !rows.is_empty() {std.sys.Stdio.write_out(rows)?}
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+priv fn watch_command(a:[str]) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    folder(".portal",false)?
+    if a.len()!=2 {
+        follow_room(if a.len()==3 {a[2]} else {"messages"})?
+        return
+    }
+    if a[1]=="stop" {
+        stop_worker()?
+        std.sys.Stdio.write_out("stopped\n")?
+        return
+    }
+    if a[1]=="run" {
+        let fd=std.sys.Fs.open(LEASE,.ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        if !exclusive_lock(fd)? {fail SyncError {message:"A watcher already owns this workspace"}}
+        if std.sys.Fs.exists(REPORT)? {std.sys.Fs.remove(REPORT)?}
+        if std.sys.Fs.exists(STOP)? {std.sys.Fs.remove(STOP)?}
+        let seed=std.sys.Fs.read_regular_bounded_nofollow(".peer-seed",32)?
+        if seed.len()!=32 {fail SyncError {message:"Invalid identity"}}
+        let journal=open_journal()?
+        run_mesh(seed,mut journal)?
+        return
+    }
+    if a[1]=="start" {
+        let _=load_room()?
+        launch_worker()?
+    }
+    if !lease_active()? {std.sys.Stdio.write_out("stopped\n")?;return}
+    let state=std.sys.Fs.read_regular_bounded_nofollow(REPORT,2048) ?? {
+        std.sys.Stdio.write_out("starting\n")?
+        return
+    }
+    std.sys.Stdio.write_out(state)?
+}
+
+priv fn watch_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    try {watch_command(a)?;0} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Watch error at $path ($kind)");41}
+    }
+}

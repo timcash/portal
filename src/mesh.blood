@@ -1,0 +1,251 @@
+namespace portal
+
+// One HyperDHT identity, independent nonblocking sessions. Each unordered
+// pair has a single dialer. Joiners can always dial their pinned owner before
+// they have learned the rest of the membership.
+priv const INTRO:u32=0x50574a31
+priv const PATCH:u32=0x50574431
+priv const PULSE:u32=0x50575031
+priv const WATCH_CAP:u64=MAX_INDEX+MAX_WRITERS*68+64
+priv const SECOND_NS:u64=1000000000
+priv struct Neighbor {
+    pk:str,ctx:u64,dial:bool,heads:Map<str,Tip>,
+    pending:bool=false,closing:bool=false,online:bool=false,turn:bool=false,
+    sent:u64=std.u64.MAX,retry:u64=0,wait:u64=SECOND_NS,
+    deadline:u64=0,last:u64=0
+}
+
+priv fn initiates(owner:str,me:str,peer:str) -> bool {
+    me!=owner && (peer==owner || std.text.cmp(me,peer)==.Less)
+}
+
+priv fn enroll(root:u64,room:Room,me:str,mut peers:Vec<Neighbor>) needs {Dht} fails {SyncError} {
+    for pk in room.writers.keys_view() {
+        if pk==me || (!room.writers.contains(me) && pk!=room.owner) {continue}
+        let known=for p in peers {if p.pk==pk {break true}} else {false}
+        if known {continue}
+        if peers.len()>=MAX_WRITERS-1 {fail SyncError {message:"Too many peers"}}
+        let ctx=root+(peers.len()+1)*(DATA+WATCH_CAP)
+        let key=std.bytes.Bytes.new()
+        put_key(mut key,pk)?
+        let _=Dht.write(ctx+PIN,key,32)
+        put(ctx,CAPACITY,WATCH_CAP)
+        put(ctx,NODE,get(root,NODE))
+        let dial=initiates(room.owner,me,pk)
+        if !dial {
+            put(ctx,SECOND,get(root,SECOND))
+            put(root,SECOND,ctx)
+        }
+        peers.push(Neighbor {pk:pk.clone(),ctx,dial,turn:dial,heads:Map.new<str,Tip>()})
+    }
+}
+
+// A different connection may have delivered part of this suffix in flight.
+// Discard exact signed duplicates only. merge_delta checks sequence, grants,
+// parent links, signature and the announced tip of every remaining writer.
+priv fn fresh_records(room:Room,data:[u8]) -> std.bytes.Bytes needs {Box} fails {SyncError} {
+    let out=std.bytes.Bytes.new()
+    let at:u64=0
+    let count:u64=0
+    while at<data.len() {
+        if data.len()-at<4 || count>=MAX_EVENTS {fail SyncError {message:"Invalid patch"}}
+        let n=std.bytes.load_u32_be(data,at).to_u64()
+        if n<140 || n>MAX_RECORD || n>data.len()-at-4 {fail SyncError {message:"Invalid patch length"}}
+        let end=at+4+n
+        if !room.by_id.contains(fingerprint(data[at+4..end])?) {out.push_bytes(data[at..end])}
+        count+=1
+        at=end
+    }
+    out
+}
+
+priv fn accept_patch(owner:str,me:str,peer:str,heads:Map<str,Tip>,data:[u8])
+    needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    // Take the lock only for read/merge/atomic replace, never during network I/O.
+    let lock=room_lock()?
+    defer std.sys.close_quiet(move lock)
+    let room=load_room()?
+    if room.owner!=owner || !room.writers.contains(peer) {fail SyncError {message:"Room or membership changed"}}
+    let fresh=fresh_records(room,data)?
+    merge_delta(mut room,heads,fresh)?
+    if !room.writers.contains(me) {fail SyncError {message:"Waiting for the owner's signed grant"}}
+    if !fresh.is_empty() {save_room(room)?}
+}
+
+priv fn watch_payload(room:Room,heads:Map<str,Tip>,intro:bool) -> std.bytes.Bytes fails {SyncError} {
+    let b=std.bytes.Bytes.new()
+    let tips=summary(room)?
+    b.push_u32_be(tips.len().to_u32())
+    b.push_bytes(tips)
+    if !intro {b.push_bytes(missing(room,heads)?)}
+    b
+}
+
+priv fn inbound(mut p:Neighbor,room:Room,me:str,tag:u32,b:[u8])
+    needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    if tag==PULSE && p.online && b.is_empty() {return}
+    let hello=!p.dial && !p.online
+    if tag!=(if hello {INTRO} else {PATCH}) || b.len()<4 {fail SyncError {message:"Unexpected watch packet"}}
+    let at=4+std.bytes.load_u32_be(b,0).to_u64()
+    if at>b.len() || b.len()-at>MAX_INDEX || (hello && at!=b.len()) {fail SyncError {message:"Bad watch packet length"}}
+    let heads=parse_heads(room.owner,b[4..at])?
+    if !hello {accept_patch(room.owner,me,p.pk,heads,b[at..b.len()])?}
+    p.heads=heads
+    p.online=true
+    p.wait=SECOND_NS
+}
+
+priv fn consume(mut p:Neighbor,room:Room,me:str,now:u64) needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let n=get(p.ctx,RECEIVED)
+    if n==0 {return}
+    if p.turn || n<8 || n>WATCH_CAP {fail SyncError {message:"Unexpected watch data"}}
+    // SecretStream on_message delivers complete writes. A peer can have
+    // just one outstanding frame until the other end takes its turn.
+    let bytes=Vec.filled<u8>(n,0)
+    let _=Dht.read(mut bytes,p.ctx+DATA,n)
+    if std.bytes.load_u32_be(bytes,4).to_u64()!=n-8 {fail SyncError {message:"Bad watch frame"}}
+    let tag=std.bytes.load_u32_be(bytes,0)
+    inbound(mut p,room,me,tag,bytes.view_of()[8..n])?
+    put(p.ctx,RECEIVED,0)
+    p.turn=true
+    p.deadline=now+20*SECOND_NS
+}
+
+priv fn drive(mut p:Neighbor,room:Room,me:str,now:u64)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let ctx=p.ctx
+    if get(ctx,STREAM)==0 {
+        if p.dial && !p.pending && now>=p.retry {
+            p.pending=true
+            if Dht.connect(get(ctx,NODE),ctx+PIN,Dht.dial_cb().raw(),ctx)!=0 {put(ctx,ERROR,1)}
+        }
+        return
+    }
+    if p.deadline==0 {p.deadline=now+20*SECOND_NS}
+    if now>=p.deadline {fail SyncError {message:"Peer timed out"}}
+    if get(ctx,OPEN)==0 {return}
+    if get(ctx,RECEIVED)!=0 {consume(mut p,room,me,now)?;return}
+    if !p.turn {return}
+    let link=Link {ev:0,ctx,deadline:0}
+    let intro=p.dial && !p.online
+    if intro || p.sent!=room.events.len() {
+        let b=watch_payload(room,p.heads,intro)?
+        packet(link,if intro {INTRO} else {PATCH},b)?
+        // The intro carries no records. Always send a first delta afterwards.
+        if !intro {p.sent=room.events.len()}
+    } else {
+        if now<p.last+SECOND_NS {return}
+        packet(link,PULSE,[])?
+    }
+    p.last=now
+    p.turn=false
+}
+
+priv fn reset_peer(mut p:Neighbor,now:u64) needs {Dht} {
+    let ctx=p.ctx
+    // Only after the final close callback or failed connect callback.
+    put(ctx,STREAM,0)
+    put(ctx,ERROR,0)
+    put(ctx,CLOSED,0)
+    put(ctx,OPEN,0)
+    put(ctx,RECEIVED,0)
+    p.pending=false
+    p.online=false
+    p.closing=false
+    p.turn=p.dial
+    p.sent=std.u64.MAX
+    p.deadline=0
+    p.retry=now+p.wait
+    p.wait=std.num.min(p.wait*2,15*SECOND_NS)
+    p.heads=Map.new<str,Tip>()
+}
+
+priv fn tick(mut p:Neighbor,room:Room,me:str,now:u64)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    let ctx=p.ctx
+    if get(ctx,CLOSED)!=0 || (get(ctx,ERROR)!=0 && get(ctx,STREAM)==0) {
+        reset_peer(mut p,now)
+        return
+    }
+    if p.closing {return}
+    let bad=try {
+        drive(mut p,room,me,now)?
+        get(ctx,ERROR)!=0
+    } catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln("Peer ${p.pk[0..12]}: $message");true},
+        _=>?
+    }
+    if bad && get(ctx,STREAM)!=0 && get(ctx,CLOSED)==0 {
+        p.online=false
+        p.closing=true
+        Dht.close(get(ctx,STREAM))
+    }
+}
+
+priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal)
+    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    let me=hex(pair[0..32])
+    let peers=Vec.new<Neighbor>()
+    put(root,NODE,d)
+    put(root,STREAM,1)
+    enroll(root,journal.room,me,mut peers)?
+    if Dht.bind(d,0)!=0 {fail SyncError {message:"Cannot bind watch socket"}}
+    let server=Dht.server(d)
+    if server==0 {fail SyncError {message:"Cannot start watch server"}}
+    Dht.firewall(server,Dht.filter_cb().raw(),root)
+    Dht.listening(server,Dht.ready_cb().raw(),root)
+    if Dht.listen(server,pair,Dht.accept_cb().raw(),root)!=0 {fail SyncError {message:"Cannot advertise watch server"}}
+    let last=""
+    let poll:u64=0
+    while true {
+        let _=Dht.run(ev,2)
+        if Dht.relayed(d)!=0 {fail SyncError {message:"Watch requires direct connections"}}
+        let now=std.sys.Clock.now()
+        if now>=poll {
+            if std.sys.Fs.exists(STOP)? {break}
+            let _=refresh(mut journal)?
+            enroll(root,journal.room,me,mut peers)?
+            poll=now+100000000
+        }
+        let online:u64=0
+        for i in 0..peers.len() {
+            if get(peers[i].ctx,RECEIVED)!=0 {poll=0}
+            tick(mut peers[i],journal.room,me,now)?
+            if peers[i].online {online+=1}
+        }
+        let status="running listening=${get(root,LISTENING)} connected=$online peers=${peers.len()} events=${journal.room.events.len()}\n"
+        if status!=last {
+            publish(REPORT,status)?
+            std.sys.Stdio.write_out(status)?
+            last=status
+        }
+        Dht.sleep(25)
+    }
+}
+
+priv fn run_mesh(seed:[u8],mut journal:Journal) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let opts=Options {}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Cannot initialize HyperDHT"}}
+    let root=Dht.alloc(MAX_WRITERS,DATA+WATCH_CAP)
+    defer {
+        if root!=0 {
+            for i in 1..MAX_WRITERS {
+                let ctx=root+i*(DATA+WATCH_CAP)
+                if get(ctx,STREAM)!=0 && get(ctx,CLOSED)==0 {Dht.close(get(ctx,STREAM))}
+            }
+        }
+        Dht.force(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+        Dht.free(root)
+    }
+    if root==0 {fail SyncError {message:"Cannot allocate watch buffers"}}
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    mesh_loop(ev,d,root,pair,mut journal)?
+}

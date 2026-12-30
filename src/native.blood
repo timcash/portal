@@ -8,6 +8,7 @@ namespace portal
 }
 
 priv extern service Dht {
+    fn executable(@ptr mut path:[u8],@ptr mut len:[u64]) -> i32 = "uv_exepath"
     fn event_loop() -> u64 = "uv_default_loop"
     fn run(event_loop:u64,mode:i32) -> i32 = "uv_run"
     fn sleep(ms:u32) = "uv_sleep"
@@ -27,6 +28,7 @@ priv extern service Dht {
     fn relayed(dht:u64) -> i32 = "hyperdht_relay_stats_successes"
     fn consistent(dht:u64) -> i32 = "hyperdht_punch_stats_consistent"
     fn random_punch(dht:u64) -> i32 = "hyperdht_punch_stats_random"
+    fn force(dht:u64,cb:u64,ctx:u64) = "hyperdht_destroy_force"
     fn destroy(dht:u64,cb:u64,ctx:u64) = "hyperdht_destroy"
     fn release(dht:u64) = "hyperdht_free"
     fn alloc(n:u64,size:u64) -> u64 = "calloc"
@@ -76,9 +78,13 @@ priv fn admitted(pk:u64,ctx:u64) -> bool needs {Dht} {
 }
 
 priv fn slot(pk:u64,ctx:u64) -> u64 needs {Dht} {
-    if admitted(pk,ctx) {return ctx}
-    let second=get(ctx,SECOND)
-    if second!=0 && admitted(pk,second) {return second}
+    // Pinned incoming peers form a short list. Watch's sentinel is permanently occupied.
+    let p=ctx
+    for _ in 0..MAX_WRITERS {
+        if p==0 {break}
+        if admitted(pk,p) {return p}
+        p=get(p,SECOND)
+    }
     0
 }
 

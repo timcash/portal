@@ -2,7 +2,7 @@
 
 **Hosts** run one precompiled `portal` binary. It can check a direct connection once or keep listening in the foreground for a specific peer. **Developers** use [`./portal-dev`](#develop) in a source checkout to set up libraries, run tests and build that binary.
 
-Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [multiwriter chat](#share-a-chat-room), a [replicated key–value store](#replicated-keyvalue-store) and [one-way folder sync](#sync-a-folder). No account or developer toolchain is required on a host.
+Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [multiwriter chat](#share-a-chat-room), [background replication](#watch-a-room), a [replicated key–value store](#replicated-keyvalue-store) and [one-way folder sync](#sync-a-folder). No account or developer toolchain is required on a host.
 
 ## Install
 
@@ -59,7 +59,49 @@ The v0.3.0 installers provide connectivity checks only. For chat, KV, folder syn
 
 Use a source build on every peer. Run the commands in a **private working directory per device**, using the same directory each time. One directory holds one identity and one room. On Unix, create it with `mkdir -m 700 my-room` and enter it with `cd my-room`. On Windows, choose a folder inside your private user profile. Put the executable on your PATH or use its full path.
 
-### First exchange
+### Watch a room
+
+Run `portal id` on both machines and exchange the public keys through a trusted channel. Substitute those 64-character keys for `OWNER_KEY` and `B_KEY`. Keep `.peer-seed` private. Skip creation, invitation and join steps for an existing room.
+
+On the owner machine, create the room and start the background worker.
+
+```sh
+portal init
+portal invite B_KEY
+portal watch start
+```
+
+On B, pin the owner and open a live message stream.
+
+```sh
+portal join OWNER_KEY
+portal watch
+```
+
+Now run `portal chat "Hello from A"` on the owner machine. B prints one JSON object per line. Applications can pipe stdout to a JSON Lines reader. Diagnostics go to stderr. A row looks like this with the hashes shortened for display.
+
+```json
+{"id":"b8d2…","writer":"912f…","seq":2,"topic":"messages","text":"Hello from A"}
+```
+
+| Command | What happens |
+| --- | --- |
+| `portal watch` | Starts the worker if needed and streams new local and remote chat messages. |
+| `portal watch --topic notes` | Follows just `notes`. Send one with `portal core append notes "First note"`. |
+| `portal watch start` | Starts one detached worker per room directory. Safe to repeat. |
+| `portal watch status` | Reports listener state, connected peers, known peers and event count. |
+| `portal watch stop` | Stops this directory’s worker. Attached message streams exit. |
+| `portal watch run` | Runs the worker in the foreground with connection diagnostics, useful under a supervisor. |
+
+Ctrl+C in a subscriber detaches that reader. The worker keeps syncing chat, topics, grants and KV changes in the background. Multiple readers can follow independently. Use `portal tail robots/1475/status` for a live view of a single replicated key. The worker does not sync folders or start automatically after a reboot.
+
+**Delivery.** Each subscription starts at the end of the verified local journal. It includes offline messages that arrive during catch-up. Messages already on disk are available through `portal log` or `portal core read notes`. Within a newly received batch, parents come first. Late arrivals may change the final ordering. Use the full event `id` to deduplicate when combining history and a live subscription. Topic selection filters output only. Every writer receives the whole room.
+
+**Discovery.** Run a worker on each device. The owner can invite additional writers while running. A joiner first connects to its pinned owner to receive its signed grant. Once writers know each other’s grants, they can connect directly through HyperDHT even while the owner is offline. The [worker](src/mesh.blood) exchanges writer summaries and missing signed records, sends idle keepalives and retries unavailable peers. It requires a direct path. A running worker can still have zero connected peers. Check `portal status` for `writer=true` and compare `VIEW` hashes after catch-up.
+
+### Manual first exchange
+
+For a one-time exchange, use the following commands with the workers stopped. Use one network listener per identity.
 
 Run `portal id` on each machine and exchange the public keys through a trusted channel. Replace `OWNER_KEY` and `B_KEY` below with those 64-character public keys. Never send the seed. Each writer must have its own identity.
 
@@ -109,7 +151,7 @@ Topics are created on first use. Use 1–32 lowercase ASCII letters, digits, das
 - [Replication](src/replicate.blood) uses a pinned direct HyperDHT stream. Both peers advertise sequence numbers and tip hashes, exchange only missing records, validate signatures and dependencies, and compare the merged history hash. A peer can forward signed messages from an offline third party. A fork in a single writer's history stops the exchange.
 - The chat order sorts by causal height and then event ID. Parents are always earlier than their children. Concurrent messages can move when another peer catches up. There is no global clock or finality checkpoint.
 - [Workspace commands](src/chat.blood) verify the log when reading it. The logical writer logs are append-only. Portal rewrites their combined bounded file `.portal/cores` using atomic replacement and a local file lock. The identity in `.peer-seed` and local history are unencrypted on disk. Use a private directory, avoid copying the identity to another writer and keep backups. The protocol cannot detect every local rollback without another copy.
-- Limits are 16 writers including the owner, 4,096 events including grants, 4,096 UTF-8 bytes per message and 2 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing, continuous sync or relay support for room data.
+- Limits are 16 writers including the owner, 4,096 events including grants, 4,096 UTF-8 bytes per message and 2 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing or relay support for room data.
 
 **Command distinction** — `portal sync KEY` exchanges signed room events in both directions. `portal sync KEY DIR` pulls a folder snapshot in one direction. Each needs its matching server command.
 
@@ -173,7 +215,7 @@ del     robots/1475/status
 ```
 
 - By default you get the current value first if present. Use `portal tail robots/1475/status --new` for future commits only. Missing and deleted keys wait for a put. An empty value has an empty third field.
-- Tailing follows one exact key until Ctrl+C. It checks the local journal every 100 ms without taking the writer lock. It also processes incoming changes when a separate `portal sync` publishes them. It doesn't initiate a sync.
+- Tailing follows one exact key until Ctrl+C. It checks the local journal every 100 ms without taking the writer lock. It also processes incoming changes when `portal watch` or a separate `portal sync` publishes them. It doesn't initiate a sync.
 - Each new winning commit emits one row, even if it sets the same value again. An older record arriving later cannot roll back the displayed value. Use `portal history KEY` for every operation, including superseded writes. If the room file is truncated or its history changes under the reader, the tail stops.
 
 #### Stream directly from another computer
@@ -208,7 +250,7 @@ The first command reads `idle`. The diff shows the job and status changes. The `
 
 ### Exchange offline edits
 
-Follow the [room setup](#share-a-chat-room). Run `portal serve B_KEY` on A and `portal sync OWNER_KEY` on B. That exchange replicates chat and KV events together. All authorized writers can read and change every key. Prefixes organize keys and confer no permissions. Values and history are stored unencrypted on disk. A delete cannot erase data already shared.
+Follow the [room setup](#share-a-chat-room). Run `portal watch start` on both devices for continuous replication, or use `portal serve B_KEY` on A and `portal sync OWNER_KEY` on B for a single exchange. Both modes replicate chat and KV events together. All authorized writers can read and change every key. Prefixes organize keys and confer no permissions. Values and history are stored unencrypted on disk. A delete cannot erase data already shared.
 
 Each peer applies the same signed events in causal order. Separate keys merge independently. If two writers change one key offline, the later operation in the room's deterministic order wins, including a delete. The order uses causal height then event hash, independent of local wall clocks. Inspect both operations using `history` and submit another write after syncing to resolve a conflict.
 

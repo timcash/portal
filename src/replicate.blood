@@ -1,0 +1,111 @@
+namespace portal
+
+// Summaries commit to each nonempty writer's last sequence and event hash.
+// Both parties send their missing suffixes in dependency order. Pinned peers
+// may forward signed records, including those of an offline third writer.
+priv const HEADS:u32=0x48445331
+priv const DELTA:u32=0x444c5431
+priv const VIEW:u32=0x56494531
+priv struct Tip { seq:u64, id:str }
+
+priv fn summary(room:Room) -> std.bytes.Bytes fails {SyncError} {
+    let buf=std.bytes.Bytes.new()
+    put_key(mut buf,room.owner)?
+    for pk in room.tips.keys_view() {
+        put_key(mut buf,pk)?
+        buf.push_u32_be(length(room,pk).to_u32())
+        put_key(mut buf,tip_id(room,pk))?
+    }
+    buf
+}
+priv fn parse_heads(owner:str,b:[u8]) -> Map<str,Tip> fails {SyncError} {
+    if b.len()<32 || (b.len()-32)%68!=0 || b.len()>32+68*MAX_WRITERS || hex(b[0..32])!=owner {
+        fail SyncError {message:"Different room or invalid summary"}
+    }
+    let heads=Map.new<str,Tip>()
+    let at:u64=32
+    let total:u64=0
+    while at<b.len() {
+        let pk=hex(b[at..at+32])
+        let seq=std.bytes.load_u32_be(b,at+32).to_u64()
+        total+=seq
+        if seq==0 || total>MAX_EVENTS || heads.contains(pk) {fail SyncError {message:"Invalid writer summary"}}
+        heads.insert(pk,Tip {seq,id:hex(b[at+36..at+68])})
+        at+=68
+    }
+    heads
+}
+priv fn missing(room:Room,heads:Map<str,Tip>) -> std.bytes.Bytes fails {SyncError} {
+    let out=std.bytes.Bytes.new()
+    for event in room.events {
+        if heads.get_view(event.writer) is .Some(tip) {
+            if event.seq==tip.seq && event.id!=tip.id {fail SyncError {message:"Conflicting writer histories"}}
+            if event.seq<=tip.seq {continue}
+        }
+        add_record(mut out,event)
+    }
+    out
+}
+priv fn merge_delta(mut room:Room,heads:Map<str,Tip>,data:[u8]) needs {Box} fails {SyncError} {
+    let before=room.events.len()
+    let expected=before
+    for key in heads.keys_view() {
+        let tip=heads.get(key) ?? fail SyncError {message:"Missing writer"}
+        let n=length(room,key)
+        if n<tip.seq {expected+=tip.seq-n}
+        else {
+            let i=room.by_id.get(tip.id) ?? fail SyncError {message:"Writer fork detected"}
+            if room.events[i].writer!=key || room.events[i].seq!=tip.seq {fail SyncError {message:"Invalid writer tip"}}
+        }
+    }
+    if expected>MAX_EVENTS || room.size+data.len()>MAX_INDEX {fail SyncError {message:"Merged room exceeds capacity"}}
+    ingest(mut room,data)?
+    if room.events.len()!=expected {fail SyncError {message:"Unexpected delta length"}}
+    for i in before..room.events.len() {
+        let e=room.events[i]
+        let tip=heads.get(e.writer) ?? fail SyncError {message:"Unannounced writer"}
+        if e.seq>tip.seq || (e.seq==tip.seq && e.id!=tip.id) {fail SyncError {message:"Delta does not match announced tip"}}
+    }
+}
+
+priv fn swap_frame(link:Link,dial:bool,tag:u32,buf:[u8],limit:u64) -> Vec<u8>
+    needs {Dht,std.sys.Clock} fails {SyncError} {
+    if dial {packet(link,tag,buf)?}
+    let theirs=take_packet(link,tag,limit)?
+    if !dial {packet(link,tag,buf)?}
+    theirs
+}
+
+priv fn replicate(link:Link,dial:bool,peer:str,me:str)
+    needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    let lock=room_lock()?
+    defer std.sys.close_quiet(move lock)
+    let room=load_room()?
+    if !room.writers.contains(peer) || (!room.writers.contains(me) && peer!=room.owner) {
+        fail SyncError {message:"Peer must be an authorized writer. Join through the owner first."}
+    }
+    let before=room.events.len()
+    let remote=swap_frame(link,dial,HEADS,summary(room)?,32+68*MAX_WRITERS)?
+    let heads=parse_heads(room.owner,remote)?
+    let outgoing=missing(room,heads)?
+    let incoming=swap_frame(link,dial,DELTA,outgoing,MAX_INDEX)?
+    merge_delta(mut room,heads,incoming)?
+    if !room.writers.contains(me) {fail SyncError {message:"Owner has not granted this writer"}}
+    let view=view_hash(room)?
+    let other=swap_frame(link,dial,VIEW,view,64)?
+    if (std.text.from_utf8_slice(other) ?? "")!=view {fail SyncError {message:"History mismatch"}}
+    if before!=room.events.len() {save_room(room)?}
+    let _=swap_frame(link,dial,SAVED,[],0)?
+    if dial && get(link.ctx,CLOSED)==0 {Dht.close(get(link.ctx,STREAM))}
+    if !await_event(link.ev,link.ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {fail SyncError {message:"Close timeout"}}
+    std.sys.Stdio.write_out("CORE sent_bytes=${outgoing.len()} received_bytes=${incoming.len()} added=${room.events.len()-before} events=${room.events.len()}\nVIEW $view\n")?
+}
+
+priv fn core_session(ev:u64,ctx:u64,req:Request,me:str) -> u8
+    needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let link=Link {ev,ctx,deadline:std.sys.Clock.now()+BUDGET}
+    try {replicate(link,req.role=="sync",req.remote,me)?;0} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Workspace error at $path ($kind)");41}
+    }
+}

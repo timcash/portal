@@ -1,0 +1,142 @@
+namespace portal
+
+priv fn test_writer(n:u8,mut out:[u8]) needs {Dht} fails {SyncError} {
+    let opts=Options {bootstrap:0}
+    opts.seed[0]=n
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Test identity unavailable"}}
+    Dht.keys(d,mut out)
+    Dht.destroy(d,0,0)
+    let _=Dht.run(ev,0)
+    Dht.release(d)
+}
+
+priv fn record(mut room:Room,pair:[u8],topic:str,text:str) needs {Box} fails {SyncError} {
+    let e=signed_event(room,pair,topic,text)?
+    apply_event(mut room,e)?
+}
+
+priv fn catch_up(mut dst:Room,src:Room) needs {Box} fails {SyncError} {
+    let have=parse_heads(src.owner,summary(dst)?)?
+    let heads=parse_heads(dst.owner,summary(src)?)?
+    let delta=missing(src,have)?
+    merge_delta(mut dst,heads,delta)?
+}
+
+test "cores: offline writers converge through a third peer and skip identical records" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        let c:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        test_writer(3,mut c)?
+        let owner=hex(a[0..32])
+        let x=empty_room(owner)
+        let y=empty_room(owner)
+        let z=empty_room(owner)
+        record(mut x,a,"+",hex(b[0..32]))?
+        record(mut x,a,"+",hex(c[0..32]))?
+        catch_up(mut y,x)?
+        catch_up(mut z,x)?
+        record(mut x,a,"messages","alpha")?
+        record(mut y,b,"messages","beta")?
+        record(mut z,c,"messages","gamma")?
+        catch_up(mut y,z)?
+        record(mut y,b,"messages","reply")?
+        catch_up(mut x,y)?
+        catch_up(mut z,x)?
+        catch_up(mut y,z)?
+        assert x.events.len()==6
+        assert x.events[2].id!=y.events[2].id
+        assert view_hash(x)?==view_hash(y)?
+        assert view_hash(z)?==view_hash(y)?
+        assert x.events[order(x)[5]].text=="reply"
+        assert missing(z,parse_heads(owner,summary(y)?)?)?.len()==0
+        catch_up(mut z,x)?
+        assert z.events.len()==6
+    }
+}
+
+test "cores: prevent ungranted writes, delegated grants and cross-room replay" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        let c:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        test_writer(3,mut c)?
+        let room=empty_room(hex(a[0..32]))
+        let other=empty_room(hex(b[0..32]))
+        assert (try signed_event(room,b,"messages","x")).is_err()
+        record(mut room,a,"+",hex(b[0..32]))?
+        assert (try signed_event(room,b,"+",hex(c[0..32]))).is_err()
+        let msg=signed_event(room,b,"messages","hello")?
+        assert (try apply_event(mut other,msg)).is_err()
+        assert (try parse_heads(other.owner,summary(room)?)).is_err()
+        let no_grant=empty_room(room.owner)
+        assert (try apply_event(mut no_grant,msg)).is_err()
+        assert no_grant.events.is_empty()
+    }
+}
+
+test "cores: reject tampering, truncation, duplicates, gaps and missing dependencies" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let room=empty_room(hex(a[0..32]))
+        let dst=empty_room(room.owner)
+        let e=signed_event(room,a,"+",hex(b[0..32]))?
+        for i in 0..e.len() {assert (try apply_event(mut dst,e.view_of()[0..i])).is_err()}
+        let tampered=std.bytes.Bytes.into_vec(move e)
+        tampered[80]^=1
+        assert (try apply_event(mut dst,tampered)).is_err()
+        record(mut room,a,"+",hex(b[0..32]))?
+        catch_up(mut dst,room)?
+        assert (try apply_event(mut dst,room.events[0].raw)).is_err()
+        record(mut room,b,"messages","new parent")?
+        record(mut room,a,"messages","reply")?
+        record(mut room,a,"messages","follow-up")?
+        assert (try apply_event(mut dst,room.events[2].raw)).is_err()
+        assert (try apply_event(mut dst,room.events[3].raw)).is_err()
+        assert dst.events.len()==1
+        let heads=parse_heads(room.owner,summary(room)?)?
+        assert (try merge_delta(mut dst,heads,[])).is_err()
+        assert (try ingest(mut dst,[0,0,1])).is_err()
+        assert (try ingest(mut dst,[0,0,0,5,1])).is_err()
+    }
+}
+
+test "cores: refuse competing branches of the same writer even with different lengths" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        let left=empty_room(hex(a[0..32]))
+        let right=empty_room(left.owner)
+        record(mut left,a,"messages","left")?
+        record(mut right,a,"messages","right")?
+        assert (try catch_up(mut left,right)).is_err()
+        record(mut right,a,"messages","more")?
+        assert (try catch_up(mut left,right)).is_err()
+        assert (try catch_up(mut right,left)).is_err()
+    }
+}
+
+test "cores: command parsing separates room exchanges, folders and topic writes" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert request_ok(["sync",key.clone()])
+    assert request_ok(["sync",key.clone(),"./copy"])
+    assert request_ok(["serve",key.clone()])
+    assert request_ok(["core","append","work","hello"])
+    assert !request_ok(["core","append","+","hello"])
+    assert !request_ok(["chat"])
+    assert !request_ok(["join","invalid"])
+    assert !request_ok(["serve",key.clone(),"--via",key.clone()])
+    let room=empty_room(key)
+    assert (try check_entry(room,key,"messages","\n")).is_err()
+    assert (try check_entry(room,key,"messages","")).is_err()
+    assert (try check_entry(room,key,"messages","hello 🌎")).is_ok()
+}

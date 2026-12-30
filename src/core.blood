@@ -1,0 +1,180 @@
+namespace portal
+
+// Each writer owns one sequence. Its first record cites its grant, later
+// records cite its previous tip. Additional parents capture observations
+// of other writers. All identifiers hash the complete signed record.
+priv const MAX_WRITERS:u64=16
+priv const MAX_EVENTS:u64=4096
+priv const MAX_RECORD:u64=5000
+priv const ROOM_FILE:str=".portal/cores"
+priv struct Event {
+    id:str, writer:str, seq:u64, height:u64, topic:str, text:str, raw:Vec<u8>
+}
+priv struct Room {
+    owner:str, writers:Map<str,str>, tips:Map<str,u64>, by_id:Map<str,u64>,
+    events:Vec<Event>, size:u64=32
+}
+
+priv fn empty_room(owner:str) -> Room {
+    let writers=Map.new<str,str>()
+    writers.insert(owner.clone(),"")
+    Room {owner:owner.clone(),writers,tips:Map.new<str,u64>(),by_id:Map.new<str,u64>(),events:[]}
+}
+
+priv fn tip_id(room:Room,pk:str) -> str {
+    let i=room.tips.get(pk) ?? return ""
+    room.events[i].id.clone()
+}
+priv fn length(room:Room,pk:str) -> u64 {
+    let i=room.tips.get(pk) ?? return 0
+    room.events[i].seq
+}
+priv fn put_key(mut buf:std.bytes.Bytes,key:str) fails {SyncError} {
+    if !valid_key(key) {fail SyncError {message:"Invalid core key"}}
+    let _=buf.push_hex_decoded(key) ?? fail SyncError {message:"Invalid core key"}
+}
+priv fn valid_topic(name:str) -> bool {
+    if name.len()==0 || name.len()>32 {return false}
+    for b in std.bytes.of_str(name) {
+        if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95) {return false}
+    }
+    true
+}
+priv fn check_entry(room:Room,pk:str,topic:str,text:str) fails {SyncError} {
+    if !room.writers.contains(pk) {fail SyncError {message:"Writer not authorized. Sync with the owner to get the grant."}}
+    if topic=="+" {
+        if pk!=room.owner || !valid_key(text) || room.writers.contains(text) || room.writers.len()>=MAX_WRITERS {
+            fail SyncError {message:"Invalid writer grant. Only the owner can add a new key (16 writers max)."}
+        }
+        return
+    }
+    if !valid_topic(topic) || text.trim().is_empty() || text.len()>4096 {
+        fail SyncError {message:"Use a 1-32 character lowercase topic and a message of 1-4096 bytes"}
+    }
+    for c in text.chars() {
+        if c<32 || (c>=127 && c<=159) || (c>=0x2028 && c<=0x202e) || (c>=0x2066 && c<=0x2069) {
+            fail SyncError {message:"Control characters are not allowed in messages"}
+        }
+    }
+}
+
+// PCR1 | owner | writer | sequence:u32 | parent count:u8 | topic bytes:u8
+//      | sorted 32-byte parent IDs | topic | UTF-8 body | Ed25519 signature
+priv fn signed_event(room:Room,pair:[u8],topic:str,text:str) -> std.bytes.Bytes needs {Box} fails {SyncError} {
+    if pair.len()!=96 {fail SyncError {message:"Invalid identity"}}
+    let pk=hex(pair[0..32])
+    check_entry(room,pk,topic,text)?
+    let parents=Vec.new<str>()
+    for writer in room.tips.keys_view() {parents.push(tip_id(room,writer))}
+    if pk!=room.owner && length(room,pk)==0 {
+        let grant=room.writers.get(pk) ?? fail SyncError {message:"Missing grant"}
+        if !parents.contains(grant) {parents.push(grant)}
+    }
+    parents.sort()
+    let b=std.bytes.Bytes.new()
+    b.push_str("PCR1")
+    put_key(mut b,room.owner)?
+    b.push_bytes(pair[0..32])
+    b.push_u32_be((length(room,pk)+1).to_u32())
+    b.push_byte(parents.len().to_u8())
+    b.push_byte(topic.len().to_u8())
+    for id in parents {put_key(mut b,id)?}
+    b.push_str(topic)
+    b.push_str(text)
+    let sig:[u8;64]=[0;64]
+    if Box.sign(mut sig,0,b,b.len(),pair[32..96])!=0 {fail SyncError {message:"Signing failed"}}
+    b.push_bytes(sig)
+    b
+}
+
+priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
+    if raw.len()<140 || raw.len()>MAX_RECORD || !matches(raw,0,0x50435231) ||
+        hex(raw[4..36])!=room.owner {fail SyncError {message:"Invalid event header or room"}}
+    let end=raw.len()-64
+    let pk=hex(raw[36..68])
+    let seq=std.bytes.load_u32_be(raw,68).to_u64()
+    let count=raw[72].to_u64()
+    let start=74+32*count
+    let body=start+raw[73].to_u64()
+    if count>MAX_WRITERS+1 || body>=end ||
+        Box.verify(raw[end..raw.len()],raw[0..end],end,raw[36..68])!=0 {
+        fail SyncError {message:"Invalid record size or signature"}
+    }
+    let topic=std.text.from_utf8_slice(raw[start..body]) ?? fail SyncError {message:"Invalid topic"}
+    let text=std.text.from_utf8_slice(raw[body..end]) ?? fail SyncError {message:"Invalid text"}
+    check_entry(room,pk,topic,text)?
+    if seq!=length(room,pk)+1 {fail SyncError {message:"Duplicate, fork or gap in writer history"}}
+    if room.events.len()>=MAX_EVENTS || room.size+raw.len()+4>MAX_INDEX {
+        fail SyncError {message:"Room exceeds 4096 events or 2 MiB"}
+    }
+    let required=if seq>1 {tip_id(room,pk)} else {room.writers.get(pk) ?? ""}
+    let connected=required==""
+    let height:u64=1
+    let last=""
+    for j in 0..count {
+        let at=74+32*j
+        let id=hex(raw[at..at+32])
+        if std.text.cmp(last,id)!=.Less {fail SyncError {message:"Non-canonical parent list"}}
+        let i=room.by_id.get(id) ?? fail SyncError {message:"Missing causal parent"}
+        height=std.num.max(height,room.events[i].height+1)
+        if id==required {connected=true}
+        last=id
+    }
+    if !connected {fail SyncError {message:"Missing writer predecessor or grant"}}
+    let id=fingerprint(raw)?
+    if topic=="+" {room.writers.insert(text.clone(),id.clone())}
+    room.by_id.insert(id.clone(),room.events.len())
+    room.tips.insert(pk.clone(),room.events.len())
+    room.size+=raw.len()+4
+    room.events.push(Event {id,writer:pk,seq,height,topic,text,raw:raw.to_vec()})
+}
+
+// A parent always has a smaller height. Concurrent events at the same
+// height use the signed record hash as a stable, clock-independent tie break.
+priv fn order(room:Room) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    for i in 0..room.events.len() {ids.push(i)}
+    ids.sort_by { (a:u64,b:u64) -> Ordering =>
+        let x=room.events[a]
+        let y=room.events[b]
+        if x.height==y.height {std.text.cmp(x.id,y.id)} else {x.height.cmp(y.height)}
+    }
+    ids
+}
+
+priv fn add_record(mut buf:std.bytes.Bytes,event:Event) {
+    buf.push_u32_be(event.raw.len().to_u32())
+    buf.push_bytes(event.raw)
+}
+priv fn ingest(mut room:Room,data:[u8]) needs {Box} fails {SyncError} {
+    let at:u64=0
+    while at<data.len() {
+        if data.len()-at<4 {fail SyncError {message:"Truncated record header"}}
+        let n=std.bytes.load_u32_be(data,at).to_u64()
+        at+=4
+        if n>data.len()-at {fail SyncError {message:"Truncated event"}}
+        apply_event(mut room,data[at..at+n])?
+        at+=n
+    }
+}
+
+priv fn load_room() -> Room needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    folder(".portal",false)?
+    let data=std.sys.Fs.read_regular_bounded_nofollow(ROOM_FILE,MAX_INDEX)?
+    if data.len()<32 {fail SyncError {message:"Truncated workspace"}}
+    let room=empty_room(hex(data.view_of()[0..32]))
+    ingest(mut room,data.view_of()[32..data.len()])?
+    room
+}
+priv fn save_room(room:Room) needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
+    let b=std.bytes.Bytes.with_capacity(room.size)
+    put_key(mut b,room.owner)?
+    for event in room.events {add_record(mut b,event)}
+    publish(ROOM_FILE,b)?
+}
+priv fn view_hash(room:Room) -> str needs {Box} fails {SyncError} {
+    let b=std.bytes.Bytes.new()
+    put_key(mut b,room.owner)?
+    for i in order(room) {put_key(mut b,room.events[i].id)?}
+    fingerprint(b)?
+}

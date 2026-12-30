@@ -2,7 +2,7 @@
 
 **Hosts** run one precompiled `portal` binary. It can check a direct connection once or keep listening in the foreground for a specific peer. **Developers** use [`./portal-dev`](#develop) in a source checkout to set up libraries, run tests and build that binary.
 
-Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [one-way folder sync](#sync-a-folder) between two peers. No account or developer toolchain is required on a host.
+Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [multiwriter chat](#share-a-chat-room) and [one-way folder sync](#sync-a-folder). No account or developer toolchain is required on a host.
 
 ## Install
 
@@ -53,7 +53,65 @@ In direct mode the command fails if the transport reports a data-relay attempt. 
 
 On A, run `portal daemon PUBLIC_KEY_OF_B` instead of `portal listen PUBLIC_KEY_OF_B`. Wait for `LISTENING` before each dial from B. The daemon accepts one session at a time, then advertises again using the same identity. Stop it with Ctrl+C. It runs in the foreground and is never installed as a startup service. Use a fixed private working directory if you run it under a supervisor.
 
-The v0.3.0 installers provide connectivity checks only. For folder sync and relay checks, use the [source build](#develop) on both peers.
+The v0.3.0 installers provide connectivity checks only. For chat, folder sync and relay checks, use the [source build](#develop) on both peers.
+
+## Share a chat room
+
+Use a source build on every peer. Run the commands in a **private working directory per device**, using the same directory each time. One directory holds one identity and one room. On Unix, create it with `mkdir -m 700 my-room` and enter it with `cd my-room`. On Windows, choose a folder inside your private user profile. Put the executable on your PATH or use its full path.
+
+### First exchange
+
+Run `portal id` on each machine and exchange the public keys through a trusted channel. Replace `OWNER_KEY` and `B_KEY` below with those 64-character public keys. Never send the seed. Each writer must have its own identity.
+
+On A, create the room, authorize B and wait for a connection.
+
+```sh
+portal init
+portal invite B_KEY
+portal chat "Welcome to the room"
+portal serve B_KEY
+```
+
+On B, after A prints `LISTENING`, pin A's key and fetch the signed grant and history.
+
+```sh
+portal join OWNER_KEY
+portal sync OWNER_KEY
+portal log
+```
+
+Each exchange is bidirectional and exits. Run `init` and `join` only once. To add C, A runs `portal invite C_KEY`, then A and C repeat the first exchange. Sync B with A again so B knows C is authorized. The owner grants write access to the whole room. There is no revocation in this prototype.
+
+### Write offline, then reconnect
+
+On B, while disconnected, run `portal chat "Written on B"`. On A, run `portal chat "Written on A"`. Reconnect and run `portal serve B_KEY` on A and `portal sync OWNER_KEY` on B. Compare the output of these commands on both machines.
+
+```sh
+portal log
+portal peers
+portal status
+```
+
+Both logs should list both messages in the same order. The `VIEW` hashes should match. Repeat the exchange without writing. Expect `sent_bytes=0 received_bytes=0` for the event payloads. Peers still exchange summaries and acknowledgements. Once writers know each other's grants they can exchange directly, even when A is offline.
+
+### Named topics
+
+```sh
+portal core append notes "Try a three-peer test"
+portal core read notes
+```
+
+Topics are created on first use. Use 1–32 lowercase ASCII letters, digits, dashes or underscores. `portal chat` and `portal log` use the `messages` topic. Each writer has a single signed sequence across topics and grants, so the numbers in a topic can have gaps. All writers receive **all topics and prior history**. `portal peers` lists authorized writers, including offline ones.
+
+### Storage and replication
+
+- [Core records](src/core.blood) carry a room ID, author, sequence, parent IDs, topic and UTF-8 text. Portal signs them with Ed25519 and identifies the signed bytes with BLAKE2b-256 using the existing libsodium library. Only the owner can authorize a new writer. The writer's first event references that grant. Later events reference its preceding event. Local appends also cite the other writer tips visible at the time.
+- [Replication](src/replicate.blood) uses a pinned direct HyperDHT stream. Both peers advertise sequence numbers and tip hashes, exchange only missing records, validate signatures and dependencies, and compare the merged history hash. A peer can forward signed messages from an offline third party. A fork in a single writer's history stops the exchange.
+- The chat order sorts by causal height and then event ID. Parents are always earlier than their children. Concurrent messages can move when another peer catches up. There is no global clock or finality checkpoint.
+- [Workspace commands](src/chat.blood) verify the log when reading it. The logical writer logs are append-only. Portal rewrites their combined bounded file `.portal/cores` using atomic replacement and a local file lock. The identity in `.peer-seed` and local history are unencrypted on disk. Use a private directory, avoid copying the identity to another writer and keep backups. The protocol cannot detect every local rollback without another copy.
+- Limits are 16 writers including the owner, 4,096 events including grants, 4,096 UTF-8 bytes per message and 2 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing, continuous sync or relay support for room data.
+
+**Command distinction** — `portal sync KEY` exchanges signed room events in both directions. `portal sync KEY DIR` pulls a folder snapshot in one direction. Each needs its matching server command.
 
 ## Sync a folder
 

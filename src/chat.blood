@@ -1,0 +1,83 @@
+namespace portal
+
+priv fn local_command(role:str) -> bool {
+    role=="init" || role=="join" || role=="invite" || role=="chat" ||
+    role=="log" || role=="status" || role=="peers" || role=="core"
+}
+priv fn local_args(a:[str]) -> bool {
+    let role=a[0]
+    if role=="join" || role=="invite" {return a.len()==2 && valid_key(a[1])}
+    if role=="chat" {return a.len()==2}
+    if role=="core" {
+        return ((a.len()==4 && a[1]=="append") || (a.len()==3 && a[1]=="read")) && valid_topic(a[2])
+    }
+    a.len()==1
+}
+
+priv fn room_lock() -> std.os.Fd needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
+    folder(".portal",false)?
+    let fd=std.sys.Fs.open(".portal/lock",.ReadWriteCreateNoFollow)?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking) ?? fail SyncError {message:"Workspace busy. Retry after the other operation."}
+    move fd
+}
+
+priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box} fails {std.sys.IoError,SyncError} {
+    let role=a[0]
+    let me=hex(pair[0..32])
+    let create=role=="init" || role=="join"
+    if create {folder(".portal",true)?}
+    let lock=room_lock()?
+    defer std.sys.close_quiet(move lock)
+    if create {
+        if std.sys.Fs.exists(ROOM_FILE)? {fail SyncError {message:"Already initialized. Use another working directory."}}
+        let owner=if role=="init" {me} else {a[1]}
+        if role=="join" && owner==me {fail SyncError {message:"Use a different identity to join this owner"}}
+        save_room(empty_room(owner))?
+        std.sys.Stdio.write_out("ROOM $owner\n")?
+        if role=="join" {std.sys.Stdio.write_out("Sync with the owner to receive your grant.\n")?}
+        return
+    }
+    let room=load_room()?
+    if role=="status" {
+        std.sys.Stdio.write_out("ROOM ${room.owner}\nSELF $me writer=${room.writers.contains(me)}\nWRITERS ${room.writers.len()} EVENTS ${room.events.len()} BYTES ${room.size}\nVIEW ${view_hash(room)?}\n")?
+    } else if role=="peers" {
+        for key in room.writers.keys_view() {
+            let label=if key==room.owner {"owner"} else {"writer"}
+            std.sys.Stdio.write_out("$key $label entries=${length(room,key)}\n")?
+        }
+    } else if role=="log" || (role=="core" && a[1]=="read") {
+        let topic=if role=="log" {"messages"} else {a[2]}
+        for i in order(room) {
+            let e=room.events[i]
+            if e.topic==topic {std.sys.Stdio.write_out("${e.writer[0..12]}#${e.seq} ${e.text}\n")?}
+        }
+    } else {
+        let topic=if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
+        let text=if role=="core" {a[3]} else {a[1]}
+        let event=signed_event(room,pair,topic,text)?
+        apply_event(mut room,event)?
+        save_room(room)?
+        std.sys.Stdio.write_out("APPENDED $topic #${length(room,me)} ${tip_id(room,me)}\n")?
+    }
+}
+
+priv fn local_cli(a:[str],seed:[u8]) -> u8 needs {Dht,Box,std.sys.Fs,std.sys.Stdio} {
+    let opts=Options {bootstrap:0}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {return 2}
+    defer {
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+    }
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    try {local_room(a,pair)?;0} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Workspace error at $path ($kind). Run portal init or portal join OWNER in a private directory.");41}
+    }
+}

@@ -2,7 +2,7 @@
 
 **Hosts** run one precompiled `portal` binary. It can check a direct connection once or keep listening in the foreground for a specific peer. **Developers** use [`./portal-dev`](#develop) in a source checkout to set up libraries, run tests and build that binary.
 
-Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [multiwriter chat](#share-a-chat-room) and [one-way folder sync](#sync-a-folder). No account or developer toolchain is required on a host.
+Peers find each other over the public HyperDHT network and check each other's public keys. Connection checks exchange 64 numbered requests and replies. The source build also supports [multiwriter chat](#share-a-chat-room), a [replicated key–value store](#replicated-keyvalue-store) and [one-way folder sync](#sync-a-folder). No account or developer toolchain is required on a host.
 
 ## Install
 
@@ -53,7 +53,7 @@ In direct mode the command fails if the transport reports a data-relay attempt. 
 
 On A, run `portal daemon PUBLIC_KEY_OF_B` instead of `portal listen PUBLIC_KEY_OF_B`. Wait for `LISTENING` before each dial from B. The daemon accepts one session at a time, then advertises again using the same identity. Stop it with Ctrl+C. It runs in the foreground and is never installed as a startup service. Use a fixed private working directory if you run it under a supervisor.
 
-The v0.3.0 installers provide connectivity checks only. For chat, folder sync and relay checks, use the [source build](#develop) on both peers.
+The v0.3.0 installers provide connectivity checks only. For chat, KV, folder sync and relay checks, use the [source build](#develop) on both peers.
 
 ## Share a chat room
 
@@ -112,6 +112,62 @@ Topics are created on first use. Use 1–32 lowercase ASCII letters, digits, das
 - Limits are 16 writers including the owner, 4,096 events including grants, 4,096 UTF-8 bytes per message and 2 MiB per room. Messages are single-line. This is a Portal-specific prototype inspired by Hypercore and Autobase. It has no Hypercore wire compatibility, Automerge document editing, continuous sync or relay support for room data.
 
 **Command distinction** — `portal sync KEY` exchanges signed room events in both directions. `portal sync KEY DIR` pulls a folder snapshot in one direction. Each needs its matching server command.
+
+## Replicated key–value store
+
+Use a build that supports `portal put` on **every writer before the first KV write**. Older room builds reject the new signed event type. The v0.3.0 installers do not include rooms or KV.
+
+Run `portal init` once in a new private directory, or use your existing room. Commands work offline. Start with a key, then update two related keys in one transaction.
+
+```sh
+portal put robots/1475/status idle
+portal get robots/1475/status
+portal batch put robots/1475/status working put robots/1475/job "weld 42"
+portal ls robots/1475/
+portal history robots/1475/status
+```
+
+The listing is sorted by key. A tab separates each key from its value.
+
+```text
+robots/1475/job     weld 42
+robots/1475/status  working
+```
+
+| Command | Behavior |
+|---|---|
+| `portal put KEY VALUE` | Set or replace a text value. An empty value is valid. |
+| `portal get KEY` | Print just the value and a newline. A missing key returns a nonzero exit code. |
+| `portal del KEY` | Remove the key from current reads. Previous values remain in history. |
+| `portal ls [PREFIX]` | List all live keys or only those beginning with the exact prefix. |
+| `portal range FROM TO` | List keys in the half-open interval `[FROM, TO)`. |
+| `portal batch put KEY VALUE del KEY ...` | Apply up to 64 ordered writes and deletes as one signed event. A malformed operation rejects the whole batch. |
+| `portal history [KEY]` | Show event ID, writer and sequence, operation, key and optional value in replay order. |
+| `portal diff FROM_ID [TO_ID]` | Compare two event snapshots, defaulting the second to the current merged state. Minus rows show old values and plus rows show new values. |
+
+You can also prefix these commands with `kv`, as in `portal kv get robots/1475/status`.
+
+### Read earlier values
+
+Copy a full 64-character event ID from the first column of `portal history` or the last field of a write receipt. Use the first put's ID in place of `EVENT_ID` below. A room's `VIEW` checksum identifies the whole merged history and is **not** an event ID.
+
+```sh
+portal get robots/1475/status --at EVENT_ID
+portal ls robots/ --at EVENT_ID
+portal diff EVENT_ID
+```
+
+The first command reads `idle`. The diff shows the job and status changes. The `--at` option also works with `range` and `history`. A snapshot includes the selected event and everything it depends on. New concurrent arrivals cannot change that snapshot.
+
+### Exchange offline edits
+
+Follow the [room setup](#share-a-chat-room). Run `portal serve B_KEY` on A and `portal sync OWNER_KEY` on B. That exchange replicates chat and KV events together. All authorized writers can read and change every key. Prefixes organize keys and confer no permissions. Values and history are stored unencrypted on disk. A delete cannot erase data already shared.
+
+Each peer applies the same signed events in causal order. Separate keys merge independently. If two writers change one key offline, the later operation in the room's deterministic order wins, including a delete. The order uses causal height then event hash, independent of local wall clocks. Inspect both operations using `history` and submit another write after syncing to resolve a conflict.
+
+The [Blood implementation](src/kv.blood) borrows the ordered key, range, batch and versioned read ideas from [Hyperbee](https://github.com/holepunchto/hyperbee). Portal verifies its existing signed history and rebuilds an in-memory `std.BTreeMap` for each indexed read. There is no separate database to configure. Startup and replay cost grow with history. The on-disk and network formats are specific to Portal.
+
+Use nonblank UTF-8 keys of up to 256 bytes. Keys and values are single-line text without control characters. A transaction must fit in 4,096 bytes after JSON encoding, including the operation names, quotes and escapes. The existing room limits apply across topics and keys.
 
 ## Sync a folder
 

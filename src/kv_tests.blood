@@ -1,0 +1,95 @@
+namespace portal
+
+test "kv: validate transactions and keep the wire topic private" {
+    assert request_ok(["put","a",""])
+    assert request_ok(["get","a"])
+    assert request_ok(["batch","del","old"])
+    assert !request_ok(["get","a","--at","bogus"])
+    assert !request_ok(["core","append",KV_TOPIC,"bad"])
+    assert !request_ok(["del"])
+    assert (try encode_changes(["put","a","b","del"])).is_err()
+    assert (try encode_changes(["put","","b"])).is_err()
+    assert (try encode_changes(["put","bad\tkey","b"])).is_err()
+    assert (try encode_changes(["put","a","bad\nvalue"])).is_err()
+    assert (try decode_changes("[]")).is_err()
+    assert (try decode_changes("[42]")).is_err()
+    assert (try decode_changes("[\"drop\",\"k\"]")).is_err()
+    let many=Vec.new<str>()
+    for _ in 0..64 {many.push("del");many.push("k")}
+    assert changes(many)?.len()==64
+    many.push("del")
+    many.push("k")
+    assert (try changes(many)).is_err()
+}
+
+test "kv: batches are atomic, deletions remain in history and empty differs from missing" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        let room=empty_room(hex(a[0..32]))
+        record(mut room,a,"kv","a regular topic")?
+        record(mut room,a,KV_TOPIC,encode_changes(["put","x","old","put","y",""])?)?
+        let first=tip_id(room,room.owner)
+        assert kv_read(room,["get","y"])?=="\n"
+        assert kv_read(room,["ls"])?=="x\told\ny\t\n"
+        assert (try record(mut room,a,KV_TOPIC,"[\"put\",\"x\",\"bad\",\"del\"]")).is_err()
+        assert room.events.len()==2
+        record(mut room,a,KV_TOPIC,encode_changes(["put","x","one","del","y","put","x","two"])?)?
+        assert room.events.len()==3
+        assert kv_read(room,["get","x"])?=="two\n"
+        assert (try kv_read(room,["get","y"])).is_err()
+        assert kv_read(room,["get","x","--at",first.clone()])?=="old\n"
+        assert kv_read(room,["history","x"])?.lines().len()==3
+        assert kv_read(room,["diff",first.clone()])?=="-\tx\told\n+\tx\ttwo\n-\ty\t\n"
+        assert kv_read(room,["diff",first.clone(),first.clone()])?==""
+        assert (try kv_index(room,room.owner)).is_err()
+    }
+}
+
+test "kv: Unicode prefix and half-open ranges on a split B-tree" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        let room=empty_room(hex(a[0..32]))
+        for i in 0..50 {
+            record(mut room,a,KV_TOPIC,encode_changes(["put","a/$i","$i"])?)?
+        }
+        record(mut room,a,KV_TOPIC,encode_changes(["put","β/2","two","put","β/1","one","put","γ","next"])?)?
+        assert kv_read(room,["ls","β"])?=="β/1\tone\nβ/2\ttwo\n"
+        assert kv_read(room,["range","a/2","a/22"])?=="a/2\t2\na/20\t20\na/21\t21\n"
+        assert kv_read(room,["ls","a/"])?.lines().len()==50
+        assert kv_read(room,["range","γ","a"])?.is_empty()
+        assert kv_read(room,["ls","unknown"])?.is_empty()
+    }
+}
+
+test "kv: offline puts and deletes converge, snapshots exclude concurrent arrivals" {
+    provide {Dht,Box} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let x=empty_room(hex(a[0..32]))
+        let y=empty_room(x.owner)
+        record(mut x,a,"+",hex(b[0..32]))?
+        record(mut x,a,KV_TOPIC,encode_changes(["put","common","original"])?)?
+        catch_up(mut y,x)?
+        record(mut x,a,KV_TOPIC,encode_changes(["del","common","put","left","yes"])?)?
+        record(mut y,b,KV_TOPIC,encode_changes(["put","common","right","put","right","yes"])?)?
+        let l=tip_id(x,x.owner)
+        let r=tip_id(y,hex(b[0..32]))
+        let left=kv_read(x,["ls"])?
+        let right=kv_read(y,["ls"])?
+        catch_up(mut x,y)?
+        catch_up(mut y,x)?
+        assert kv_read(x,["ls"])?==kv_read(y,["ls"])?
+        assert kv_read(x,["history"])?==kv_read(y,["history"])?
+        assert kv_read(x,["ls","--at",r])?==right
+        assert kv_read(y,["ls","--at",l])?==left
+        assert kv_read(x,["get","left"])?=="yes\n"
+        assert kv_read(y,["get","right"])?=="yes\n"
+        record(mut y,b,KV_TOPIC,encode_changes(["put","common","resolved"])?)?
+        catch_up(mut x,y)?
+        assert kv_read(x,["get","common"])?=="resolved\n"
+    }
+}

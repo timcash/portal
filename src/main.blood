@@ -210,12 +210,14 @@ priv fn request_ok(a:[str]) -> bool {
 
 pub fn main() -> u8 {
     provide {std.sys.Host} {
-        let a=std.os.args()
+        let args=std.os.args()
+        let kv=args.len()>0 && args[0]=="kv"
+        let a=args.view_of()[if kv {1} else {0}..args.len()]
         if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
-            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal init               Start a room here using this identity as owner\nportal invite KEY         Authorize a room writer (owner only)\nportal join OWNER_KEY     Pin a room, then sync with its owner\nportal chat TEXT          Append a signed message offline\nportal log                Read merged messages\nportal core append NAME TEXT | core read NAME\nportal status | peers     Show verified history or room writers\nportal serve KEY          Accept one room exchange with KEY\nportal sync KEY           Exchange missing signed events with KEY\nportal share KEY DIR      Offer one folder snapshot to KEY (direct)\nportal sync KEY DIR       Pull changed files from KEY into DIR (direct)\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
+            std.sys.Stdio.write_out("portal id                 Print this directory's public key\nportal init               Start a room here using this identity as owner\nportal invite KEY         Authorize a room writer (owner only)\nportal join OWNER_KEY     Pin a room, then sync with its owner\nportal chat TEXT          Append a signed message offline\nportal log                Read merged messages\nportal core append NAME TEXT | core read NAME\nportal put KEY VALUE | del KEY | batch (put KEY VALUE | del KEY)...\nportal get KEY | ls [PREFIX] | range FROM TO | history [KEY]\nportal diff FROM_EVENT [TO_EVENT]   Compare snapshots\nKV commands also accept portal kv. Use --at EVENT_ID on reads. Range excludes TO.\nportal status | peers     Show verified history or room writers\nportal serve KEY          Accept one room exchange with KEY\nportal sync KEY           Exchange missing signed events with KEY\nportal share KEY DIR      Offer one folder snapshot to KEY (direct)\nportal sync KEY DIR       Pull changed files from KEY into DIR (direct)\nportal listen KEY         Accept one check from KEY\nportal dial KEY           Run 64 round trips with KEY\nportal daemon KEY         Accept repeated checks from KEY until Ctrl+C\nportal relay A B          Forward checks only between these public keys\nAppend --via RELAY_KEY to listen, dial or daemon on both endpoints.\n") ?? return 8
             return 0
         }
-        if !request_ok(a) {
+        if !request_ok(a) || (kv && !kv_command(a[0])) {
             std.sys.Stdio.eprintln("Invalid arguments. See portal --help")
             return 1
         }

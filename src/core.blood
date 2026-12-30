@@ -48,12 +48,19 @@ priv fn check_entry(room:Room,pk:str,topic:str,text:str) fails {SyncError} {
         }
         return
     }
+    if topic==KV_TOPIC {
+        let _=decode_changes(text)?
+        return
+    }
     if !valid_topic(topic) || text.trim().is_empty() || text.len()>4096 {
         fail SyncError {message:"Use a 1-32 character lowercase topic and a message of 1-4096 bytes"}
     }
+    check_text(text)?
+}
+priv fn check_text(text:str) fails {SyncError} {
     for c in text.chars() {
         if c<32 || (c>=127 && c<=159) || (c>=0x2028 && c<=0x202e) || (c>=0x2066 && c<=0x2069) {
-            fail SyncError {message:"Control characters are not allowed in messages"}
+            fail SyncError {message:"Control characters are not allowed"}
         }
     }
 }
@@ -87,6 +94,11 @@ priv fn signed_event(room:Room,pair:[u8],topic:str,text:str) -> std.bytes.Bytes 
     b
 }
 
+priv fn parent_id(raw:[u8],j:u64) -> str {
+    let at=74+32*j
+    hex(raw[at..at+32])
+}
+
 priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
     if raw.len()<140 || raw.len()>MAX_RECORD || !matches(raw,0,0x50435231) ||
         hex(raw[4..36])!=room.owner {fail SyncError {message:"Invalid event header or room"}}
@@ -112,8 +124,7 @@ priv fn apply_event(mut room:Room,raw:[u8]) needs {Box} fails {SyncError} {
     let height:u64=1
     let last=""
     for j in 0..count {
-        let at=74+32*j
-        let id=hex(raw[at..at+32])
+        let id=parent_id(raw,j)
         if std.text.cmp(last,id)!=.Less {fail SyncError {message:"Non-canonical parent list"}}
         let i=room.by_id.get(id) ?? fail SyncError {message:"Missing causal parent"}
         height=std.num.max(height,room.events[i].height+1)

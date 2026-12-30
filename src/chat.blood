@@ -1,11 +1,12 @@
 namespace portal
 
 priv fn local_command(role:str) -> bool {
-    role=="init" || role=="join" || role=="invite" || role=="chat" ||
+    kv_command(role) || role=="init" || role=="join" || role=="invite" || role=="chat" ||
     role=="log" || role=="status" || role=="peers" || role=="core"
 }
 priv fn local_args(a:[str]) -> bool {
     let role=a[0]
+    if kv_command(role) {return kv_args(a)}
     if role=="join" || role=="invite" {return a.len()==2 && valid_key(a[1])}
     if role=="chat" {return a.len()==2}
     if role=="core" {
@@ -39,7 +40,9 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box} fails
         return
     }
     let room=load_room()?
-    if role=="status" {
+    if kv_command(role) && !kv_write(role) {
+        std.sys.Stdio.write_out(kv_read(room,a)?)?
+    } else if role=="status" {
         std.sys.Stdio.write_out("ROOM ${room.owner}\nSELF $me writer=${room.writers.contains(me)}\nWRITERS ${room.writers.len()} EVENTS ${room.events.len()} BYTES ${room.size}\nVIEW ${view_hash(room)?}\n")?
     } else if role=="peers" {
         for key in room.writers.keys_view() {
@@ -53,8 +56,11 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box} fails
             if e.topic==topic {std.sys.Stdio.write_out("${e.writer[0..12]}#${e.seq} ${e.text}\n")?}
         }
     } else {
-        let topic=if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
-        let text=if role=="core" {a[3]} else {a[1]}
+        let topic=if kv_write(role) {KV_TOPIC} else if role=="invite" {"+"} else if role=="core" {a[2]} else {"messages"}
+        let text=if kv_write(role) {
+            let from=if role=="batch" {1} else {0}
+            encode_changes(a[from..a.len()])?
+        } else if role=="core" {a[3].clone()} else {a[1].clone()}
         let event=signed_event(room,pair,topic,text)?
         apply_event(mut room,event)?
         save_room(room)?

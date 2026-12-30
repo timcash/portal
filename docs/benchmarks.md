@@ -1,0 +1,65 @@
+# Portal checkpoint benchmarks
+
+[Overview](../README.md) · [Run the tests](development.md#checkpoint-tests-on-real-peers) · [Storage format](guide.md#storage-and-replication)
+
+The [tested revision](https://github.com/timcash/portal/commit/451ad3b423fdad5dbca8f9b1e9fc83fb40af3885) passed the final replication and recovery run on **11 of 11 remote hosts**. The separate storage-only run also passed on all 11. These measurements describe the source build with the [native cleanup patch](../NATIVE.md#hyperdht-callback-lifetime). The v0.3.0 release predates rooms and checkpoints.
+
+## Local restart cost
+
+On an Apple silicon Mac, the storage test opened the same 8,192-event room in a fresh process six times per command, alternating the order. Every command returned the same history hash.
+
+| Command | Median | Individual times in ms |
+|---|---:|---|
+| `portal status` | 16.8 ms | 16.89, 16.74, 16.72, 16.77, 16.85, 16.84 |
+| `portal audit` | 283.2 ms | 284.78, 316.32, 283.76, 282.39, 282.34, 282.67 |
+
+The 327,832-byte checkpoint reduced median startup time by a factor of 16.9. Both paths read the committed journal and keep the history in memory. Indexed startup authenticates the checkpoint, hashes the covered bytes and verifies any newer signed records. An audit independently verifies every record. This comparison measures local opening cost only.
+
+## Remote replication and recovery
+
+Each row represents a fresh room in one run. Dialtone deployed SHA-256 checked binaries and ran the commands. Portal transferred the signed history over HyperDHT. The coordinator was a Mac. Ten targets used the metal management channel. Legion used its authorized main alias.
+
+| Target | Catch-up (s) | Full audit (ms) | Indexed (ms) | Worker retries |
+|---|---:|---:|---:|---:|
+| `build-1` | 7.75 | 157 | 31 | 0 |
+| `cell001-debug-1` | 68.70 | 244 | 29 | 3 |
+| `jetson-13` | 6.88 | 336 | 30 | 0 |
+| `jetson-9` | 8.65 | 337 | 29 | 0 |
+| `legion-metal` | 8.58 | 161 | 25 | 0 |
+| `quest-3s` | 4.51 | 233 | 25 | 0 |
+| `revpi210503` | 7.51 | 491 | 19 | 0 |
+| `steamdeck-2` | 8.16 | 255 | 28 | 0 |
+| `vm-asia` | 7.52 | 269 | 27 | 0 |
+| `vm-eu` | 7.48 | 223 | 33 | 0 |
+| `vm-us` | 8.16 | 217 | 27 | 0 |
+
+Catch-up includes worker startup, management calls, polling, retries and stopping the worker. Audit and indexed times are single command launches on the remote host with the same 2,058 events. Use repeated measurements before drawing conclusions about small differences between devices.
+
+**Connection caveat.** Earlier attempts to reach `cell001-debug-1` timed out with the Mac, US and EU hosts as owners. In the final run, `jetson-9` owned that room. The test needed three worker retries and one delayed stop. Matching audits prove all three writers converged. They cannot tell us which pair carried each message.
+
+### What a pass means
+
+1. The target received 2,057 events over the network, including a deleted key and more than 2 MiB of history. Portal automatically built a local index.
+2. The target wrote one more event offline. Reopening the room restored 2,057 events and verified one new record.
+3. The test damaged the disposable checkpoint. Portal verified all 2,058 records and returned the same history hash.
+4. The target rebuilt the checkpoint, restarted its worker and sent its offline write back. Every participant independently audited the same history.
+5. With the target worker stopped, the test altered a signed grant. Both indexed startup and a full audit rejected the changed record. Each trial removed its temporary files.
+
+## Reproduce
+
+Run the local checks in a [development checkout](development.md#build-from-source).
+
+```sh
+./portal-dev verify
+./portal-dev api-test
+./portal-dev storage-test --limits --live
+./portal-dev system-test --live --messages 128
+```
+
+The following commands require the [configured test hosts and matching platform builds](development.md#checkpoint-tests-on-real-peers). Check the discovered targets before comparing counts. The default set includes only supported peers that are online.
+
+```sh
+./portal-dev metal-test --list
+./portal-dev metal-test --legion-main --storage-only > storage.jsonl
+./portal-dev metal-test --legion-main --jobs 3 --owner-for cell001-debug-1=jetson-9 > network.jsonl
+```

@@ -1,0 +1,86 @@
+namespace portal
+
+test "tail: command shapes and strict wire decoding" {
+    let k="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert request_ok(["tail","x"])
+    assert request_ok(["tail","x","--new"])
+    assert request_ok(["tail","x","--peer",k.clone()])
+    assert request_ok(["stream","x",k.clone()])
+    assert !request_ok(["tail"])
+    assert !request_ok(["tail","x","--peer","bad"])
+    assert !request_ok(["tail","x","--at",k.clone()])
+    assert !request_ok(["stream","x"])
+    assert read_update("x",[0])?.deleted
+    assert !read_update("x",[1])?.deleted
+    assert read_update("x",[1,65])?.value=="A"
+    assert (try read_update("x",[])).is_err()
+    assert (try read_update("x",[0,65])).is_err()
+    assert (try read_update("x",[2])).is_err()
+    assert (try read_update("x",[1,10])).is_err()
+    assert (try read_update("x",[1,255])).is_err()
+}
+
+test "tail: absent startup, exact match, one update per batch, full burst and no replay" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let a:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        let room=empty_room(hex(a[0..32]))
+        folder(".portal",true)?
+        save_room(room)?
+        let t=open_tail("k")?
+        assert tail_changes(mut t,true)?.is_empty()
+        record(mut room,a,"messages","ignored")?
+        record(mut room,a,KV_TOPIC,encode_changes(["put","key","wrong"])?)?
+        save_room(room)?
+        assert poll_tail(mut t)?.is_empty()
+        record(mut room,a,KV_TOPIC,encode_changes(["put","k","skip","put","k","shown","del","key"])?)?
+        record(mut room,a,KV_TOPIC,encode_changes(["del","k"])?)?
+        record(mut room,a,KV_TOPIC,encode_changes(["put","k",""])?)?
+        save_room(room)?
+        let rows=poll_tail(mut t)?
+        assert rows.len()==3
+        assert rows[0].value=="shown" && rows[0].key=="k"
+        assert rows[1].deleted
+        assert !rows[2].deleted && rows[2].value==""
+        assert poll_tail(mut t)?.is_empty()
+        let later=open_tail("k")?
+        let initial=tail_changes(mut later,true)?
+        assert initial.len()==1 && initial[0].value==""
+        save_room(empty_room(room.owner))?
+        let refused=try {let _=poll_tail(mut t)?;false} catch {SyncError {..}=>true,_=>?}
+        assert refused
+    }
+}
+
+test "tail: late arrival cannot roll back a newer winner, incoming sync can advance it" {
+    provide {Dht,Box,std.sys.MemFs} {
+        let a:[u8;96]=[0;96]
+        let b:[u8;96]=[0;96]
+        test_writer(1,mut a)?
+        test_writer(2,mut b)?
+        let x=empty_room(hex(a[0..32]))
+        let y=empty_room(x.owner)
+        assert !reader_allowed(x,x.owner,hex(b[0..32]))
+        record(mut x,a,"+",hex(b[0..32]))?
+        assert reader_allowed(x,x.owner,hex(b[0..32]))
+        catch_up(mut y,x)?
+        record(mut y,b,KV_TOPIC,encode_changes(["put","k","early"])?)?
+        record(mut x,a,KV_TOPIC,encode_changes(["put","k","intermediate"])?)?
+        record(mut x,a,KV_TOPIC,encode_changes(["put","k","latest"])?)?
+        folder(".portal",true)?
+        save_room(x)?
+        let t=open_tail("k")?
+        assert tail_changes(mut t,true)?[0].value=="latest"
+        catch_up(mut x,y)?
+        save_room(x)?
+        assert poll_tail(mut t)?.is_empty()
+        catch_up(mut y,x)?
+        record(mut y,b,KV_TOPIC,encode_changes(["del","k"])?)?
+        catch_up(mut x,y)?
+        save_room(x)?
+        let rows=poll_tail(mut t)?
+        assert rows.len()==1 && rows[0].deleted
+        let fresh=open_tail("k")?
+        assert tail_changes(mut fresh,true)?.is_empty()
+    }
+}

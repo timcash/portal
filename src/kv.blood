@@ -7,7 +7,7 @@ priv struct Change { key:str, value:str, deleted:bool }
 
 priv fn kv_write(cmd:str) -> bool {cmd=="put" || cmd=="del" || cmd=="batch"}
 priv fn kv_command(cmd:str) -> bool {
-    kv_write(cmd) || cmd=="get" || cmd=="ls" || cmd=="range" || cmd=="history" || cmd=="diff"
+    kv_write(cmd) || cmd=="tail" || cmd=="stream" || cmd=="get" || cmd=="ls" || cmd=="range" || cmd=="history" || cmd=="diff"
 }
 priv fn at_offset(a:[str]) -> u64 {
     let n=a.len()
@@ -16,6 +16,11 @@ priv fn at_offset(a:[str]) -> u64 {
 priv fn kv_args(a:[str]) -> bool {
     if a.len()==0 {return false}
     let cmd=a[0]
+    if cmd=="tail" {
+        return a.len()==2 || (a.len()==3 && a[2]=="--new") ||
+            (a.len()==4 && a[2]=="--peer" && valid_key(a[3]))
+    }
+    if cmd=="stream" {return a.len()==3 && valid_key(a[2])}
     if cmd=="diff" {
         return (a.len()==2 || a.len()==3) && valid_key(a[1]) && (a.len()==2 || valid_key(a[2]))
     }

@@ -142,10 +142,57 @@ robots/1475/status  working
 | `portal ls [PREFIX]` | List all live keys or only those beginning with the exact prefix. |
 | `portal range FROM TO` | List keys in the half-open interval `[FROM, TO)`. |
 | `portal batch put KEY VALUE del KEY ...` | Apply up to 64 ordered writes and deletes as one signed event. A malformed operation rejects the whole batch. |
+| `portal tail KEY [--new]` | [Follow a key](#tail-a-key) in the local room. |
 | `portal history [KEY]` | Show event ID, writer and sequence, operation, key and optional value in replay order. |
 | `portal diff FROM_ID [TO_ID]` | Compare two event snapshots, defaulting the second to the current merged state. Minus rows show old values and plus rows show new values. |
 
 You can also prefix these commands with `kv`, as in `portal kv get robots/1475/status`.
+
+### Tail a key
+
+In an initialized room, run this in one terminal and leave it open.
+
+```sh
+portal tail robots/1475/status
+```
+
+In a second terminal in the same working directory, try these writes.
+
+```sh
+portal put robots/1475/status idle
+portal batch put robots/1475/status starting put robots/1475/status working
+portal del robots/1475/status
+```
+
+The first terminal prints tab-separated rows. A batch emits only the final operation on the watched key.
+
+```text
+put     robots/1475/status    idle
+put     robots/1475/status    working
+del     robots/1475/status
+```
+
+- By default you get the current value first if present. Use `portal tail robots/1475/status --new` for future commits only. Missing and deleted keys wait for a put. An empty value has an empty third field.
+- Tailing follows one exact key until Ctrl+C. It checks the local journal every 100 ms without taking the writer lock. It also processes incoming changes when a separate `portal sync` publishes them. It doesn't initiate a sync.
+- Each new winning commit emits one row, even if it sets the same value again. An older record arriving later cannot roll back the displayed value. Use `portal history KEY` for every operation, including superseded writes. If the room file is truncated or its history changes under the reader, the tail stops.
+
+#### Stream directly from another computer
+
+Use a streaming-capable build at both ends. Choose an existing authorized room writer as the reader. On the source, replace `READER_KEY` with its public key.
+
+```sh
+portal stream robots/1475/status READER_KEY
+```
+
+When the source prints `LISTENING`, run this on the reader from the directory holding that identity. Substitute the source's public key.
+
+```sh
+portal tail robots/1475/status --peer SOURCE_KEY
+```
+
+The source checks both identities against room membership and requires the exact same key name. The pinned direct connection carries the current value if present, followed by live updates and keepalives. The reader displays the source's projection without saving the room or independently verifying its event history. Room membership still grants full-room access through ordinary sync. Don't invite a writer solely for limited read access.
+
+The listener accepts one session. Stop with Ctrl+C. After a disconnect, restart both commands to resume from the current value. Missed updates are not replayed by the direct stream. Use ordinary room sync to retrieve history.
 
 ### Read earlier values
 

@@ -1,0 +1,162 @@
+namespace portal
+
+// Read the atomically published journal without taking the writers' lock.
+// Its physical order only grows. Its causal order can change on replication.
+priv struct Tail {
+    key:str, stamp:std.sys.Stat, bytes:std.bytes.Bytes, room:Room,
+    cursor:u64=0, winner:u64=std.u64.MAX
+}
+
+priv fn open_tail(key:str) -> Tail needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    check_key(key)?
+    let stamp=std.sys.Fs.stat(ROOM_FILE)?
+    let bytes=room_bytes()?
+    let room=parse_room(bytes)?
+    Tail {key:key.clone(),stamp,bytes,room}
+}
+
+priv fn tail_changes(mut t:Tail,initial:bool) -> Vec<Change> fails {SyncError} {
+    let updates=Vec.new<Change>()
+    for i in ordered_since(t.room,t.cursor) {
+        let e=t.room.events[i]
+        if e.topic!=KV_TOPIC {continue}
+        // An offline branch may sort before a value already displayed.
+        if t.winner!=std.u64.MAX {
+            let prev=t.room.events[t.winner]
+            if e.height<prev.height || (e.height==prev.height && std.text.cmp(e.id,prev.id)!=.Greater) {continue}
+        }
+        let ops=decode_changes(e.text)?
+        let n=ops.len()
+        while n>0 {
+            n-=1
+            let op=ops[n]
+            if op.key!=t.key {continue}
+            t.winner=i
+            if initial {updates.clear()}
+            if !initial || !op.deleted {
+                updates.push(Change {key:t.key.clone(),value:op.value.clone(),deleted:op.deleted})
+            }
+            break
+        }
+    }
+    t.cursor=t.room.events.len()
+    updates
+}
+
+priv fn poll_tail(mut t:Tail) -> Vec<Change> needs {std.sys.Fs,Box} fails {std.sys.IoError,SyncError} {
+    let stamp=std.sys.Fs.stat(ROOM_FILE)?
+    if stamp==t.stamp {return []}
+    let bytes=room_bytes()?
+    let n=t.bytes.len()
+    if bytes.len()<n || !std.bytes.eq(t.bytes,bytes.view_of()[0..n]) {
+        fail SyncError {message:"Room history was replaced or truncated. Restart the tail."}
+    }
+    ingest(mut t.room,bytes.view_of()[n..bytes.len()])?
+    t.bytes=bytes
+    t.stamp=stamp
+    tail_changes(mut t,false)?
+}
+
+priv fn print_change(op:Change) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    if op.deleted {std.sys.Stdio.write_out("del\t${op.key}\n")?}
+    else {std.sys.Stdio.write_out("put\t${op.key}\t${op.value}\n")?}
+}
+
+priv fn tail_cli(key:str,new_only:bool) -> u8 needs {Box,std.sys.Fs,std.sys.Stdio,std.sys.Clock} {
+    try {
+        let t=open_tail(key)?
+        let initial=tail_changes(mut t,true)?
+        if !new_only {for op in initial {print_change(op)?}}
+        while true {
+            std.time.sleep(std.time.millis(100))
+            for op in poll_tail(mut t)? {print_change(op)?}
+        }
+        0
+    } catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Tail error at $path ($kind)");41}
+    }
+}
+
+// A stream is a read-only projection from a pinned peer. No ledger records,
+// unrelated batch entries or writer credentials are sent to the subscriber.
+priv const TAIL_LIMIT:u64=4097
+priv const FOLLOW:u32=0x464f4c31
+priv const UPDATE:u32=0x55504431
+
+priv fn reader_allowed(room:Room,source:str,reader:str) -> bool {
+    source!=reader && room.writers.contains(source) && room.writers.contains(reader)
+}
+
+priv fn stream_update(link:Link,op:Change) needs {Dht,std.sys.Clock} fails {SyncError} {
+    let b=std.bytes.Bytes.new()
+    b.push_byte(if op.deleted {0} else {1})
+    b.push_str(op.value)
+    packet(link,UPDATE,b)?
+    let _=take_packet(link,ACK,0)?
+}
+priv fn read_update(key:str,bytes:[u8]) -> Change fails {SyncError} {
+    if bytes.len()==0 || bytes.len()>TAIL_LIMIT || bytes[0]>1 || (bytes[0]==0 && bytes.len()!=1) {
+        fail SyncError {message:"Invalid key update"}
+    }
+    let value=std.text.from_utf8_slice(bytes[1..bytes.len()]) ?? fail SyncError {message:"Invalid key value"}
+    check_text(value)?
+    Change {key:key.clone(),value,deleted:bytes[0]==0}
+}
+
+priv fn send_tail(link:Link,req:Request,me:str)
+    needs {Box,Dht,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
+    let wanted=take_packet(link,FOLLOW,256)?
+    if !std.bytes.eq(wanted,req.watch) {fail SyncError {message:"Requested key differs from the shared key"}}
+    let t=open_tail(req.watch)?
+    if !reader_allowed(t.room,me,req.remote) {fail SyncError {message:"Both peers must be room writers"}}
+    for op in tail_changes(mut t,true)? {stream_update(link,op)?}
+    let last=std.sys.Clock.now()
+    while true {
+        Dht.sleep(100)
+        let _=Dht.run(link.ev,2)
+        if get(link.ctx,CLOSED)!=0 || get(link.ctx,ERROR)!=0 || get(link.ctx,RECEIVED)!=0 {
+            fail SyncError {message:"Stream interrupted"}
+        }
+        let updates=poll_tail(mut t)?
+        for op in updates {stream_update(link,op)?}
+        if !updates.is_empty() {last=std.sys.Clock.now()}
+        if std.sys.Clock.now()>=last+8000000000 {
+            // An empty frame is a keepalive. Empty values carry a put byte.
+            packet(link,UPDATE,[])?
+            let _=take_packet(link,ACK,0)?
+            last=std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn receive_tail(link:Link,key:str)
+    needs {Dht,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,SyncError} {
+    packet(link,FOLLOW,key)?
+    while true {
+        // Keep idle readers off the fast network polling path.
+        let timeout=std.sys.Clock.now()+30000000000
+        while get(link.ctx,RECEIVED)==0 {
+            let _=Dht.run(link.ev,2)
+            if get(link.ctx,ERROR)!=0 || get(link.ctx,CLOSED)!=0 || std.sys.Clock.now()>=timeout {
+                fail SyncError {message:"Stream closed or timed out"}
+            }
+            if get(link.ctx,RECEIVED)==0 {Dht.sleep(20)}
+        }
+        let payload=take_packet(link,UPDATE,TAIL_LIMIT)?
+        if !payload.is_empty() {print_change(read_update(key,payload)?)?}
+        packet(link,ACK,[])?
+    }
+}
+priv fn stream_session(ev:u64,ctx:u64,req:Request,me:str) -> u8
+    needs {Dht,Box,std.sys.Clock,std.sys.Fs,std.sys.Stdio} {
+    let link=Link {ev,ctx,deadline:std.u64.MAX}
+    try {
+        if req.role=="stream" {send_tail(link,req,me)?}
+        else {receive_tail(link,req.watch)?}
+        0
+    } catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Tail error at $path ($kind)");41}
+    }
+}

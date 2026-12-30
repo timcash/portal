@@ -1,0 +1,19 @@
+[package]
+name = "portal_quic"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt", "time", "net", "macros", "sync"] }
+
+[profile.release]
+opt-level = 2
+codegen-units = 8
+panic = "abort"

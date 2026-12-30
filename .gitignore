@@ -15,3 +15,6 @@ vendor/
 /dev/holepunch/node_modules/
 /dev/holepunch/trial-*/
 /dev/metal/bin/
+/dev/media/target/
+/portal-media
+/portal-media.exe

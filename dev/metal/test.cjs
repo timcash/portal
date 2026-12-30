@@ -45,12 +45,15 @@ function options (args) {
       case '--legion-main': opts.main = true; break
       case '--storage-only': opts.storage = true; break
       case '--require-lan': opts.requireLan = true; break
+      case '--media': opts.media = true; break
       case '--files': opts.files = true; break
       case '--list': opts.list = true; break
       case '--jobs': opts.jobs = Number(args.shift()); break
       default: throw Error('Unknown metal-test option')
     }
   }
+  check(!opts.media || (!opts.files && !opts.storage && !opts.owner && !opts.owners.size &&
+    opts.names.length && opts.names.every(n => targets[n] !== 'windows')), 'Choose Linux media targets')
   check(!opts.files || (!opts.storage && !opts.owner && !opts.owners.size && opts.names.length), 'Choose explicit file test targets')
   check(!opts.requireLan || (!opts.storage && !opts.owner && !opts.owners.size && opts.names.length),
     'Choose explicit two-peer targets for --require-lan')
@@ -73,7 +76,7 @@ async function dt (args, main = false) {
 }
 const blobs = new Map()
 async function artifact (arch, main) {
-  const file = join(opts.bin, arch === 'windows' ? 'portal.exe' : 'portal-' + arch)
+  const file = join(opts.bin, opts.media ? 'portal-media-' + arch : arch === 'windows' ? 'portal.exe' : 'portal-' + arch)
   const buf = readFileSync(file)
   const hash = createHash('sha256').update(buf).digest('hex')
   const key = hash + main
@@ -99,6 +102,17 @@ function peer (name, trial) {
   }
   return {
     channel: main ? 'main' : 'metal', command,
+    mediaReceive: (pk, checked) => {
+      check(key(pk) && !win, 'media peer')
+      return run(`cd "$d"; rc=0; timeout 75 ./portal recv ${pk} ${checked ? '--checked' : ''} > received.ts 2>recv.log || rc=$?
+if test "$rc" -ne 0; then
+  if grep -q '^LOOKUP callback=102$' recv.log; then exit 102; fi
+  if grep -q '^LOOKUP callback=10[56]$' recv.log; then exit 105; fi
+  exit "$rc"
+fi
+grep -E '^(RECEIVED|PLAYED) ' recv.log
+sha256sum received.ts | awk '{print $1}'`)
+    },
     fileReceiver: pk => require('../files/test.cjs').remoteReceiver(pk, run),
     async stage () {
       const { hash, ticket, size } = await artifact(arch, main)
@@ -242,6 +256,16 @@ async function trial (name) {
     await remote.stage()
     step = 'identity'
     const guest = await cmd('id')
+    if (opts.media) {
+      result.mode = 'media'
+      step = 'media transfer'
+      check(key(guest), 'public identity')
+      try { await require('../media/test.cjs').trial(cwd, guest, result, remote.mediaReceive) }
+      catch (e) { step = result.stage || 'media trial'; throw e }
+      if (opts.requireLan) check(result.route === 'lan', 'LAN route required')
+      result.passed = true
+      return
+    }
     if (opts.files) {
       result.mode = 'files'
       check(key(guest), 'public identity')

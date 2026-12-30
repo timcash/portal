@@ -99,6 +99,14 @@ case "${1:-help}" in
         command -v node >/dev/null || fail "The network test requires Node.js 22+."
         if [ "${1:-}" != --list ]; then blood build --release -o "$output" >&2; fi
         exec node dev/metal/test.cjs "$@" ;;
+    media-build) exec sh dev/media/build.sh ;;
+    media-test)
+        shift
+        command -v ffmpeg >/dev/null || fail "The media test requires FFmpeg with libx264 and libopus."
+        command -v node >/dev/null || fail "The media test requires Node.js 22+."
+        sh dev/media/build.sh test >&2
+        if [ "$#" -gt 0 ]; then exec node dev/metal/test.cjs --media "$@"; fi
+        exec node dev/media/test.cjs ;;
     file-test)
         shift
         command -v node >/dev/null || fail "The file test requires Node.js 22+."
@@ -127,6 +135,7 @@ case "${1:-help}" in
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
        ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only | --require-lan] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
+       ./portal-dev media-build | media-test [--node NAME --bin-dir DIR [--require-lan]]
        ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
        ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]

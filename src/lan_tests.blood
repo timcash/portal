@@ -15,9 +15,9 @@ test "lan: selected host in connection ABI is distinct from LAN and malformed ad
         let conn=Dht.alloc(1,256)
         assert conn!=0
         defer Dht.free(conn)
-        assert route_label(connection_route(conn))=="unknown"
+        assert route_label(network_route(connection_ip(conn)))=="unknown"
         let _=Dht.write(conn+168,std.bytes.of_str("127.0.0.1"),9)
-        assert route_label(connection_route(conn))=="host"
+        assert route_label(network_route(connection_ip(conn)))=="host"
         assert route_label(ROUTE_DIRECT)=="direct"
         assert route_label(ROUTE_LAN)=="lan"
     }

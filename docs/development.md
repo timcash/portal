@@ -27,6 +27,8 @@ cd portal
 | `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
 | `./portal-dev compare` | Compare application round trips and confirmed throughput with the upstream Holepunch stack |
 | `./portal-dev metal-test --list` | Show supported live Dialtone peers without starting a trial |
+| `./portal-dev media-build` | Build the optional [QUIC media executable](media.md) |
+| `./portal-dev media-test` | Stream live H.264 and Opus, compare bytes and verify decoding |
 | `./portal-dev file-test` | Exercise OS file events, block reuse and verified writes between two temporary folders |
 | `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |

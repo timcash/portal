@@ -8,6 +8,7 @@ Connect two computers by exchanging public keys. Portal uses HyperDHT to find th
 |---|---|
 | [Released CLI · v0.3.0](https://github.com/timcash/portal/releases/tag/v0.3.0) | Check a direct connection, verify both endpoints and keep a listener running. |
 | [Source build · main](#build-from-source) | Also exchange signed messages, replicate a key-value store, stream updates, sync live folders and test a relay. |
+| [QUIC media preview](docs/media.md) | Build a separate `portal-media` executable to stream encoded audio and video between peers. |
 
 ## Install v0.3.0
 

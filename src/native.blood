@@ -69,7 +69,7 @@ priv extern service Dht {
 }
 
 // Single-threaded context retained until uv_run has drained every callback.
-// Bytes 0..64 hold eight aligned words, then a pin, fingerprint and bounded transcript.
+// The fixed header stores the pin, route and peer address before the bounded transcript.
 priv const NODE:u64=0
 priv const STREAM:u64=8
 priv const LISTENING:u64=16
@@ -83,7 +83,8 @@ priv const HASH:u64=96
 priv const SECOND:u64=104
 priv const CAPACITY:u64=112
 priv const ROUTE:u64=120
-priv const DATA:u64=128
+priv const PEER_IP:u64=128
+priv const DATA:u64=136
 priv const LIMIT:u64=4*(ROUNDS+1)
 
 priv fn get(p:u64,field:u64) -> u64 needs {Dht} {
@@ -143,7 +144,9 @@ priv fn attach(conn:u64,ctx:u64) needs {Dht} {
     let _=Dht.copy(ctx+HASH,conn+96,8)
     let s=Dht.stream(get(ctx,NODE),conn,Dht.open_cb().raw(),Dht.data_cb().raw(),Dht.close_cb().raw(),ctx)
     if s==0 {put(ctx,ERROR,4); return}
-    put(ctx,ROUTE,connection_route(conn))
+    let ip=connection_ip(conn)
+    put(ctx,PEER_IP,ip.to_u64())
+    put(ctx,ROUTE,network_route(ip))
     put(ctx,STREAM,s)
 }
 @c_fn("peer_accept")

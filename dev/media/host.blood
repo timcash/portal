@@ -1,0 +1,146 @@
+namespace portal
+
+// The media build shares Portal's identity, LAN selection and pinned stream.
+// Only the authenticated control channel supplies certificates and port numbers.
+priv extern service Media {
+    fn open(@ptr mut cert:[u8],cap:u64,@ptr mut meta:[u64]) -> u64 = "peer_av_open"
+    fn cancel(handle:u64) = "peer_av_drop"
+    fn run(handle:u64,sender:i32,checked:i32,ip:u32,port:u16,@ptr cert:[u8],len:u64) -> i32 = "peer_av_run"
+}
+priv const AV_CERT:u32=0x50415631
+priv const AV_ACK:u32=0x50415632
+priv const CERT_LIMIT:u64=2048
+priv struct MediaPeer {ip:u32,port:u16,cert:Vec<u8>}
+
+priv fn parse_media(ip:u32,data:[u8]) -> MediaPeer fails {SyncError} {
+    if ip==0 || data.len()<3 || data.len()>CERT_LIMIT+2 {
+        fail SyncError {message:"Invalid media endpoint"}
+    }
+    let port=std.bytes.load_u16_be(data,0)
+    if port<1024 {fail SyncError {message:"Invalid media port"}}
+    MediaPeer {ip,port,cert:data[2..data.len()].to_vec()}
+}
+
+priv fn try_lan_again(prefer_lan:bool,callback:u64) -> bool {
+    // A DHT lookup miss (102) has not tested the LAN shortcut.
+    !(prefer_lan && (callback==105 || callback==106))
+}
+
+priv fn negotiate_media(seed:[u8],pk:str,sender:bool,offer:[u8],mut prefer_lan:bool) -> MediaPeer
+    needs {Dht,std.sys.Clock,std.sys.Stdio} fails {SyncError} {
+    let opts=Options {}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Peer setup failed"}}
+    let ctx=Dht.alloc(1,DATA+CERT_LIMIT+10)
+    defer {
+        if ctx!=0 && get(ctx,STREAM)!=0 && get(ctx,CLOSED)==0 {Dht.close(get(ctx,STREAM))}
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+        Dht.free(ctx)
+    }
+    if ctx==0 || Dht.bind(d,0)!=0 {fail SyncError {message:"Cannot bind rendezvous"}}
+    put(ctx,NODE,d)
+    put(ctx,CAPACITY,CERT_LIMIT+10)
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    if hex(pair[0..32])==pk {fail SyncError {message:"Use the other peer's key"}}
+    let pin=std.bytes.Bytes.new()
+    let _=pin.push_hex_decoded(pk) ?? fail SyncError {message:"Invalid key"}
+    let _=Dht.write(ctx+PIN,pin,32)
+    let end=std.sys.Clock.now()+BUDGET
+    if sender {
+        let s=Dht.server(d)
+        if s==0 {fail SyncError {message:"Listener failed"}}
+        Dht.firewall(s,Dht.filter_cb().raw(),ctx)
+        Dht.listening(s,Dht.ready_cb().raw(),ctx)
+        if Dht.listen(s,pair,Dht.accept_cb().raw(),ctx)!=0 || !await_event(ev,ctx,LISTENING,1,end) {
+            fail SyncError {message:"Peer discovery failed"}
+        }
+        std.sys.Stdio.eprintln("LISTENING")
+    } else if dial_peer(ctx,prefer_lan)!=0 {fail SyncError {message:"Dial failed"}}
+    if !await_event(ev,ctx,OPEN,1,end) {
+        if !sender && retryable("dial",get(ctx,ERROR),get(ctx,STREAM)) {
+            let code=get(ctx,ERROR)
+            prefer_lan=try_lan_again(prefer_lan,code)
+            std.sys.Stdio.eprintln("LOOKUP callback=$code")
+            fail SyncError {message:"Retry media lookup"}
+        }
+        fail SyncError {message:"Peer unavailable"}
+    }
+    if Dht.attempts(d)!=0 {fail SyncError {message:"Direct peer required"}}
+    let link=Link {ev,ctx,deadline:end}
+    if sender {packet(link,AV_CERT,offer)?}
+    let remote=parse_media(get(ctx,PEER_IP).to_u32(),take_packet(link,AV_CERT,CERT_LIMIT+2)?)?
+    if sender {
+        packet(link,AV_ACK,[])?
+        if !await_event(ev,ctx,CLOSED,1,std.sys.Clock.now()+IDLE) {
+            fail SyncError {message:"Peer did not finish rendezvous"}
+        }
+    } else {
+        packet(link,AV_CERT,offer)?
+        let _=take_packet(link,AV_ACK,0)?
+    }
+    std.sys.Stdio.eprintln("SIGNAL route=${route_label(get(ctx,ROUTE))}")
+    remote
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host,Dht,Media} {
+        let a=std.os.args()
+        if a.len()==1 && a[0]=="id" {
+            let seed=identity()
+            if seed.len()!=32 {return 7}
+            return provide {Box} {run(Request {role:"id",remote:"",via:"",root:"",source:std.bytes.Bytes.new(),watch:""},seed,true)}
+        }
+        let checked=a.len()==3 && a[2]=="--checked"
+        if (!checked && a.len()!=2) || (a[0]!="send" && a[0]!="recv") || !valid_key(a[1]) {
+            std.sys.Stdio.eprintln("portal-media id\nportal-media send RECEIVER_KEY [--checked] < input.ts\nportal-media recv SENDER_KEY [--checked] > output.ts")
+            return 1
+        }
+        let seed=identity()
+        if seed.len()!=32 {return 7}
+        let sender=a[0]=="send"
+        let cert:[u8;2048]=[0;2048]
+        let meta:[u64;2]=[0;2]
+        let handle=Media.open(mut cert,CERT_LIMIT,mut meta)
+        if handle==0 {return 8}
+        let offer=std.bytes.Bytes.new()
+        offer.push_u16_be(meta[1].to_u16())
+        offer.push_bytes(cert[0..meta[0]])
+
+        let prefer_lan=true
+        let remote=for attempt in 0..4 {
+            let outcome=try negotiate_media(seed,a[1],sender,offer,mut prefer_lan)
+            if outcome is .Ok(peer) {break MediaPeer {ip:peer.ip,port:peer.port,cert:peer.cert.clone()}}
+            if outcome is .Err(SyncError {message}) {
+                if message!="Retry media lookup" || attempt>=3 {
+                    Media.cancel(handle)
+                    std.sys.Stdio.eprintln(message)
+                    return 9
+                }
+            }
+            Dht.sleep(900)
+        } else {Media.cancel(handle);return 10}
+        if Media.run(handle,if sender {1} else {0},if checked {1} else {0},remote.ip,remote.port,remote.cert,remote.cert.len())!=0 {return 11}
+        0
+    }
+}
+
+test "media: reject missing certificates, addresses and privileged ports" {
+    assert (try parse_media(0,[4,0,1])).is_err()
+    assert (try parse_media(1,[4,0])).is_err()
+    assert (try parse_media(1,[3,255,1])).is_err()
+    assert parse_media(1,[4,0,1])?.port==1024
+}
+
+
+test "media: keep LAN after an empty lookup and bypass only one bad path" {
+    assert try_lan_again(true,102)
+    assert !try_lan_again(true,105)
+    assert !try_lan_again(true,106)
+    assert try_lan_again(false,105)
+}

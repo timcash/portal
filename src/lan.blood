@@ -52,9 +52,9 @@ priv fn network_route(ip:u32) -> u64 needs {Dht} {
     route
 }
 
-priv fn connection_route(conn:u64) -> u64 needs {Dht} {
+priv fn connection_ip(conn:u64) -> u32 needs {Dht} {
     // hyperdht_connection_t.peer_host follows the keys, hash and UDX IDs.
     let addr:[u8;16]=[0;16]
     if Dht.ip4(conn+168,0,mut addr)!=0 {return 0}
-    network_route(std.bytes.load_u32_be(addr,4))
+    std.bytes.load_u32_be(addr,4)
 }

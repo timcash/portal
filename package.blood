@@ -9,4 +9,5 @@ Package {
         windows: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht_static", "udx", "libsodium", "libuv", "bcrypt", "crypt32", "vcruntime", "msvcprt", "ws2_32", "iphlpapi", "userenv", "advapi32", "psapi", "shell32", "ole32", "dbghelp", "user32"] }
         symbols: ["hyperdht_*","uv_*","peer_*","calloc","free","memcpy","memcmp","crypto_box_keypair","crypto_box_easy","crypto_box_open_easy","crypto_sign_detached","crypto_sign_verify_detached","crypto_generichash","crypto_generichash_statebytes","crypto_generichash_init","crypto_generichash_update","crypto_generichash_final","sodium_memzero","sodium_memcmp","randombytes_buf"]
     }
+    toolchain: "0.0.28"
 }

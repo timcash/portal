@@ -81,7 +81,7 @@ priv fn project(mut api:Api,room:Room,emit:bool) -> std.bytes.Bytes fails {SyncE
     if !emit && api.cursor==0 && room.cached.cursor>0 {
         api.cursor=room.cached.cursor
         for k in room.cached.latest.keys_view() {
-            if room.cached.latest.get_view(k) is .Some(i) {api.latest.insert(k.clone(),i.to_owned())}
+            if room.cached.latest.get_view(k) is .Some(i) {api.latest.insert(k.clone(),i)}
             if room.cached.values.get_view(k) is .Some(v) {api.values.insert(k.clone(),v.to_owned())}
         }
     }

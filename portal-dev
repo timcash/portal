@@ -87,6 +87,10 @@ compare() (
         cp package-lock.json node_modules/.comparison-lock
     fi
     if [ "${1:-}" = --setup ]; then exit 0; fi
+    if [ "${1:-}" = --local-kv ]; then
+        [ "$#" = 1 ] || fail "Use compare --local-kv alone."
+        exec node kv-local.cjs
+    fi
     exec node compare.cjs "$@"
 )
 
@@ -121,7 +125,8 @@ case "${1:-help}" in
     api-test)
         command -v node >/dev/null || fail "The pipe integration test requires Node.js 22+."
         blood build --release -o "$output"
-        exec node --test dev/holepunch/api.test.cjs ;;
+        exec node --test dev/holepunch/api.test.cjs dev/holepunch/report.test.cjs ;;
+    compare-report) shift; exec node dev/holepunch/report.cjs "$@" ;;
     compare) shift; compare "$@" ;;
     check) blood check && blood lint && (cd dev && blood check && blood lint) ;;
     build) blood build --release -o "$output" ;;
@@ -138,8 +143,10 @@ case "${1:-help}" in
        ./portal-dev media-build | media-test [--node NAME --bin-dir DIR [--require-lan]]
        ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
-       ./portal-dev compare [--messages 1..512] [--probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
+       ./portal-dev compare [--messages 1..512] [--probes 1..50] [--kv-probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
                             [--node NAME --remote-dir DIR [--windows]]
+       ./portal-dev compare --local-kv
+       ./portal-dev compare-report FILE.jsonl [FILE.jsonl ...]
        ./portal-dev system-test [--messages 4..512] [--json] [--live [--max-p95-ms N]]
 
 compare uses real peer connections and installs pinned developer packages on first use.

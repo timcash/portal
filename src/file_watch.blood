@@ -23,7 +23,7 @@ priv fn drop_handle(handle:u64) needs {Dht} {
 }
 priv fn close_monitors(monitors:Monitors) needs {Dht} {
     for path in monitors.handles.keys_view() {
-        if monitors.handles.get_view(path) is .Some(h) {drop_handle(h.to_owned())}
+        if monitors.handles.get_view(path) is .Some(h) {drop_handle(h)}
     }
 }
 priv fn monitor(link:Link,path:str,mut watchers:Monitors) needs {Dht} {

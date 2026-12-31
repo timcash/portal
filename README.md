@@ -76,7 +76,7 @@ For repeated checks, use `portal daemon B_PUBLIC_KEY` on A. It handles one sessi
 
 ## Build from source
 
-For rooms, key-value replication and folder transfers, build `main` on each device or copy a matching host executable to it. The [developer guide](docs/development.md#build-from-source) covers Blood 0.0.23, native toolchains and the [native patch used in network tests](NATIVE.md#hyperdht-callback-lifetime).
+For rooms, key-value replication and folder transfers, build `main` on each device or copy a matching host executable to it. The [developer guide](docs/development.md#build-from-source) covers Blood 0.0.28, native toolchains and the [native patch used in network tests](NATIVE.md#hyperdht-callback-lifetime).
 
 ```sh
 git clone https://github.com/timcash/portal.git

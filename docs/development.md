@@ -8,7 +8,7 @@ The repository has two entry points. [`portal`](../src/main.blood) is the host p
 
 ## Build from source
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its native toolchain. Use Clang 16 or newer on Linux. On Windows, use Git Bash with Blood, LLVM and the Windows SDK available.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its native toolchain. Both the host and developer packages pin this version. With an existing Blood installation, run `blood toolchain install 0.0.28` once and verify `blood --version` from the checkout. Use Clang 16 or newer on Linux. On Windows, use Git Bash with Blood, LLVM and the Windows SDK available.
 
 ```sh
 git clone https://github.com/timcash/portal.git
@@ -137,7 +137,8 @@ From a development checkout with the Portal SDK installed, run the two stacks on
 
 ```sh
 ./portal-dev compare
-./portal-dev compare --rounds 2 --messages 32 --probes 10 --json > comparison.jsonl
+./portal-dev compare --rounds 2 --messages 128 --probes 12 --kv-probes 12 --json > comparison.jsonl
+./portal-dev compare-report comparison.jsonl
 ./portal-dev compare --only holepunch
 ./portal-dev compare --only portal
 ./portal-dev compare --only portal-cli
@@ -150,7 +151,7 @@ This optional lab needs Node.js 22+ and npm on the development machines. First u
 * **Holepunch** runs a [separate application in Bare](../dev/holepunch/peer.js). It uses [Hyperswarm](https://github.com/holepunchto/hyperswarm) with pinned Noise keys, [Corestore](https://github.com/holepunchto/corestore) and Hypercore replication, an [Autobase](https://github.com/holepunchto/autobase) owner granting a second writer, and a [Hyperbee](https://github.com/holepunchto/hyperbee) view. An already-running Bare process handles writes. The view reader assumes the scripted turn order and a single sender during the burst.
 * The [Node driver](../dev/holepunch/compare.cjs) controls processes and measures wall time. Each stack delivers its own data over its own connections. The experiment compares application paths, including command startup costs when using `portal-cli`. It cannot isolate network transport, database or language performance.
 
-Each round uses new identities and disk stores. Odd rounds run Portal first and even rounds run Holepunch first. The default is one round. Use 1–10 rounds, 1–50 probes and 1–512 burst messages. Each JSON line describes one successful stack and round. A failed peer, missing message, duplicate, incorrect KV read or timeout fails the command. Check the exit status before comparing results.
+Each round uses new identities and disk stores. Odd rounds run Portal first and even rounds run Holepunch first. The default is one round. Use 1–10 rounds, 1–50 chat probes, 1–50 KV probes (default 1) and 1–512 burst messages. Each JSON line describes one successful stack and round. A failed peer, missing message, duplicate, incorrect KV read or timeout fails the command. Check the exit status before comparing results.
 
 | Output | What the initiating host times |
 |---|---|
@@ -158,7 +159,19 @@ Each round uses new identities and disk stores. Odd rounds run Portal first and 
 | `samples_ms`, `p50_ms`, `p95_ms` | Sequential application round trips. The other writer must observe each message through its view and persist its reply. Percentiles use nearest rank. |
 | `append_ms` | Time to complete the local burst with up to four requests outstanding. |
 | `confirmed_ms`, `confirmed_per_s` | Burst start through receipt of a reply after the other application has read every numbered message. |
-| `kv_ms` | A KV write through the peer reading the expected value and the sender receiving its chat acknowledgement. |
+| `kv_ms`, `kv_samples_ms`, `kv_p50_ms`, `kv_p95_ms` | First sample, all samples and percentiles for sequential overwrites of one key. Each write waits for the remote application to read the expected value and acknowledge it via chat. |
+
+`compare-report` accepts one or more JSONL files from successful paired runs. It pools individual latency samples per target and divides total messages by total confirmed burst time. It rejects missing partners, duplicate rounds, mixed workloads on one target and single-engine trials. Use a fresh output file per target. The development CLI and remote responder need matching versions for repeated KV probes.
+
+These timings include discovery for startup and the application, local persistence, network and view updates for each request. The small-message burst has up to four submissions in flight. Bare queues individual Autobase appends. Real connections, routing and background load can change between rounds. To measure database performance separately, run a local storage workload with matching durability, history size, key distribution and batching.
+
+### Compare local KV operations
+
+Run `./portal-dev compare --local-kv > kv.jsonl` on one machine. This uses the same locked developer dependencies and the built host. Each process receives one request at a time over JSON lines. No peer joins the room.
+
+The three engines are Portal's persistent application API, a single writer with Autobase maintaining a Hyperbee view, and standalone Hyperbee on a named Corestore core. The harness rotates the order for three rounds. Each fresh store gets 16 warm-up writes, then 512 distinct inserts, 512 overwrites and 512 verified reads in a fixed permutation with 64-byte values. The worker restarts and reads back every final value before reporting success. The nine lines contain the elapsed milliseconds per phase. Divide 512,000 by the median phase time for operations per second.
+
+This measures the application paths with their usual indexing, notification and persistence behavior. The Portal process handles change events and uses an in-memory projection. Hyperbee alone has no Autobase writer coordination. Reopening after graceful shutdown checks persistence but cannot establish crash durability.
 
 ### Run across hosts
 

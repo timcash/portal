@@ -21,7 +21,7 @@ To rebuild libraries, extract the native sources, start in `hyperdht-cpp` and fo
 
 ## Standalone host release v0.3.0
 
-The developer SDK remains pinned to v0.2.0. The host release uses the same Portal sources and transport, with different final link steps. The developer CLI and SDK are never required to install a host. Use Blood 0.0.23. The compiler writes its LLVM IR and compilation flags with `blood build --release --emit ir -o ir`.
+The developer SDK remains pinned to v0.2.0. The host release uses the same Portal sources and transport, with different final link steps. The developer CLI and SDK are never required to install a host. Use Blood 0.0.28. The compiler writes its LLVM IR and compilation flags with `blood build --release --emit ir -o ir`.
 
 - macOS uses the original v0.2.0 executable. It links only Apple system libraries and frameworks.
 - Linux uses static linking. On Debian 12, use the target SDK libraries from v0.2.0 and the target glibc development archives (2.36-9+deb12u15). The [glibc source and Debian patches](https://github.com/timcash/portal/releases/download/v0.3.0/glibc-source.tar) are available separately. Standard files and DNS resolution work without any shared libraries. Custom name service plugins may require additional system configuration.

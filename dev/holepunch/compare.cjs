@@ -43,7 +43,15 @@ async function prepare (dir) {
   return encoded
 }
 
-async function endpoint (dir, role, engine, other, count, probes) {
+function percentile (samples, n) {
+  const sorted = samples.slice().sort((a, b) => a - b)
+  return sorted[Math.ceil(sorted.length * n / 100) - 1]
+}
+
+async function endpoint (dir, role, engine, other, count, probes, updates = 1) {
+  check(Number.isInteger(updates) && updates >= 1 && updates <= 50, 'Choose 1..50 KV probes')
+  const value = i => updates === 1 ? 'updated' : 'updated-' + i
+  const ack = i => updates === 1 ? 'kv-ok' : 'kv-ok-' + i
   const server = role === 'serve'
   check(supported.includes(engine) && ['serve','connect'].includes(role), 'Invalid test role')
   check(Number.isInteger(count) && count >= 1 && count <= 512 && Number.isInteger(probes) && probes >= 1 && probes <= 50, 'Invalid workload')
@@ -131,7 +139,9 @@ async function endpoint (dir, role, engine, other, count, probes) {
         }, s => { if (s.includes('Following messages')) subscribed = true })
         await wait(() => subscribed, 'subscriber')
         if (server) {
-          kvReader = launch(portal,['tail','state'], s => { if (s === 'put\tstate\tupdated') receive('updated') })
+          kvReader = launch(portal,['tail','state'], s => {
+            if (s.startsWith('put\tstate\t')) receive(s.slice('put\tstate\t'.length))
+          })
         }
       }
     } else {
@@ -154,9 +164,13 @@ async function endpoint (dir, role, engine, other, count, probes) {
       for (let i = 0; i < count; i++) await received('burst-' + i)
       check(incoming.size === 1 + probes + count, 'Unexpected event count')
       await send('replicated')
-      await received('updated')
-      if (isPortal) check((api ? await request(['get','state']) : await cli(dir,'get','state')) === 'updated', 'Incorrect KV state')
-      await send('kv-ok')
+      // One outstanding overwrite at a time. Bare reports the value read
+      // from Hyperbee, and Portal must also read its materialized state.
+      for (let i = 0; i < updates; i++) {
+        await received(value(i))
+        if (isPortal) check((api ? await request(['get','state']) : await cli(dir,'get','state')) === value(i), 'Incorrect KV state')
+        await send(ack(i))
+      }
       await received('finished')
       return
     }
@@ -178,19 +192,21 @@ async function endpoint (dir, role, engine, other, count, probes) {
     const append = ms(burst)
     await received('replicated')
     const confirmed = ms(burst)
-    const kv = clock()
-    await send('updated', true)
-    await received('kv-ok')
-    const kvMs = ms(kv)
-    check(incoming.size === probes + 3, 'Unexpected replies')
+    const kvSamples = []
+    for (let i = 0; i < updates; i++) {
+      const kv = clock()
+      await send(value(i), true)
+      await received(ack(i))
+      kvSamples.push(ms(kv))
+    }
+    check(incoming.size === probes + 2 + updates, 'Unexpected replies')
     await send('finished')
     // Keep the sender online until the responder has read the last record.
     await sleep(1800)
-    const sorted = samples.slice().sort((a,b) => a-b)
-    const pct = n => sorted[Math.ceil(sorted.length * n / 100) - 1]
-    return { engine, count, startup_ms: startup, p50_ms: pct(50), p95_ms: pct(95),
+    return { engine, count, startup_ms: startup, p50_ms: percentile(samples, 50), p95_ms: percentile(samples, 95),
       append_ms: append, confirmed_ms: confirmed, confirmed_per_s: Math.round(count * 1000 / Math.max(1,confirmed)),
-      kv_ms: kvMs, samples_ms: samples }
+      kv_ms: kvSamples[0], kv_p50_ms: percentile(kvSamples, 50), kv_p95_ms: percentile(kvSamples, 95),
+      kv_samples_ms: kvSamples, samples_ms: samples }
   } finally {
     if (worker) await cli(dir,'watch','stop').catch(() => {})
     if (task && !worker) task.stdin.end()
@@ -239,14 +255,14 @@ async function runPair (c, round) {
     for (const engine of c.engines) {
       console.error(dest + '  round ' + round + '  running ' + engine)
       const responder = c.node
-        ? remote(['serve',id,engine,pubB,String(c.count),String(c.probes)])
-        : endpoint(a,'serve',engine,guest,c.count,c.probes)
-      const [server,client] = await Promise.allSettled([responder,endpoint(b,'connect',engine,owner,c.count,c.probes)])
+        ? remote(['serve',id,engine,pubB,String(c.count),String(c.probes),String(c.updates)])
+        : endpoint(a,'serve',engine,guest,c.count,c.probes,c.updates)
+      const [server,client] = await Promise.allSettled([responder,endpoint(b,'connect',engine,owner,c.count,c.probes,c.updates)])
       if (server.status === 'rejected') throw server.reason
       if (client.status === 'rejected') throw client.reason
       const row = { target:dest, round, ...client.value }
       if (c.json) console.log(JSON.stringify(row))
-      else console.log(engine.padEnd(12)+'  ready '+row.startup_ms+'ms  RTT p50 '+row.p50_ms+'ms  p95 '+row.p95_ms+'ms  '+row.count+' confirmed in '+row.confirmed_ms+'ms  KV '+row.kv_ms+'ms')
+      else console.log(engine.padEnd(12)+'  ready '+row.startup_ms+'ms  RTT p50 '+row.p50_ms+'ms  p95 '+row.p95_ms+'ms  '+row.count+' confirmed in '+row.confirmed_ms+'ms  KV p50 '+row.kv_p50_ms+'ms  p95 '+row.kv_p95_ms+'ms')
     }
   } finally {
     try {
@@ -259,15 +275,15 @@ async function runPair (c, round) {
 
 async function main (args) {
   if (['prepare','serve','cleanup'].includes(args[0])) {
-    const [mode,id,engine,encoded,n,p] = args
+    const [mode,id,engine,encoded,n,p,k=1] = args
     check(/^trial-[0-9a-f]{16}$/.test(id),'Invalid test directory')
     const dir=path.join(__dirname,id)
     if (mode==='prepare') console.log(await prepare(dir))
-    if (mode==='serve') await endpoint(dir,mode,engine,descriptor(encoded),Number(n),Number(p))
+    if (mode==='serve') await endpoint(dir,mode,engine,descriptor(encoded),Number(n),Number(p),Number(k))
     if (mode==='cleanup') fs.rmSync(dir,{recursive:true,force:true,maxRetries:3})
     return
   }
-  const c={ count:32, probes:10, rounds:1, engines:engines.slice() }
+  const c={ count:32, probes:10, updates:1, rounds:1, engines:engines.slice() }
   for (let i=0; i<args.length; i++) {
     switch(args[i]) {
       case '--node': c.node=args[++i]; break
@@ -276,6 +292,7 @@ async function main (args) {
       case '--json': c.json=true; break
       case '--rounds': c.rounds=Number(args[++i]); break
       case '--messages': c.count=Number(args[++i]); break
+      case '--kv-probes': c.updates=Number(args[++i]); break
       case '--probes': c.probes=Number(args[++i]); break
       case '--only': c.engines=[args[++i]]; break
       default: throw Error('Unknown option')
@@ -283,6 +300,7 @@ async function main (args) {
   }
   check(c.engines.every(e=>supported.includes(e)) && Number.isInteger(c.count) && c.count>=1 && c.count<=512 &&
     Number.isInteger(c.probes) && c.probes>=1 && c.probes<=50, 'Choose 1..512 messages and 1..50 probes')
+  check(Number.isInteger(c.updates) && c.updates >= 1 && c.updates <= 50, 'Choose 1..50 KV probes')
   check(!!c.node===!!c.remoteDir && (!c.windows || c.node), 'Use --node with --remote-dir')
   check(Number.isInteger(c.rounds) && c.rounds>=1 && c.rounds<=10, 'Choose 1..10 rounds')
   for (let round=1; round<=c.rounds; round++) {

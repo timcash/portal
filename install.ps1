@@ -4,9 +4,12 @@
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64') { throw 'Portal for Windows requires an x64 PC.' }
 
-    $version = 'v0.3.0'
-    $expected = '805b032696e70f1f56bbef9eaca9a6fe716b020eed4b15aa2ce455fe48878399'
-    $previous = '5c6e5aa1b418328fd4028b36273f8b66adf963fc6ab6e9af1e7b234a3f02f1dc'
+    $version = 'v0.4.0'
+    $expected = 'f1ae1b4ed539a2887d80e65df61e3f4dea00d22a1207c8bde97b1a3c9c99b79d'
+    $previous = @(
+        '5c6e5aa1b418328fd4028b36273f8b66adf963fc6ab6e9af1e7b234a3f02f1dc'
+        '4352db02c0d999732764f6564ebc6e913ba3c803e030f769d70a6106587bcdf7'
+    )
     $url = "https://github.com/timcash/portal/releases/download/$version/portal-windows-x64.zip"
     $root = if ($env:PORTAL_HOME) { $env:PORTAL_HOME } else { Join-Path $env:LOCALAPPDATA 'Programs\Portal' }
     $bin = Join-Path $root 'bin'
@@ -30,7 +33,7 @@
             }
             $old = (Get-FileHash -LiteralPath $dest).Hash
             $copy = $old -ne (Get-FileHash -LiteralPath $exe).Hash
-            if ($copy -and $old -ne $previous) { throw "Refusing to overwrite $dest" }
+            if ($copy -and $previous -notcontains $old) { throw "Refusing to overwrite $dest" }
         }
         Copy-Item -LiteralPath (Join-Path $tmp 'licenses'),(Join-Path $tmp 'NATIVE.md') -Destination $root -Recurse -Force
         if ($copy) { Copy-Item -LiteralPath $exe -Destination $dest -Force }

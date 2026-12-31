@@ -2,43 +2,43 @@
 
 Connect two computers by exchanging public keys. Portal uses HyperDHT to find the other machine and prefers a reachable LAN connection when it detects a shared network. Each machine runs one native executable.
 
-[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v030) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
+[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v040) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
 
 | Choose a build | What you can do |
 |---|---|
-| [Released CLI · v0.3.0](https://github.com/timcash/portal/releases/tag/v0.3.0) | Check a direct connection, verify both endpoints and keep a listener running. |
-| [Source build · main](#build-from-source) | Also exchange signed messages, replicate a key-value store, stream updates, sync live folders and test a relay. |
+| [Released CLI · v0.4.0](https://github.com/timcash/portal/releases/tag/v0.4.0) | Direct connections with LAN preference, signed rooms, auto-merging multiwriter KV (`put`/`get`/`ls`/`range`/`batch`/`--at`), live folder sync, `watch --stdio` agent API, and self-hosted relays. |
+| [Source build · main](#build-from-source) | Build directly from Blood 0.0.28 and run the developer test/benchmark/video CLI (`./portal-dev`). |
 | [QUIC media preview](docs/media.md) | Build a separate `portal-media` executable to stream encoded audio and video between peers. |
 
-## Install v0.3.0
+## Install v0.4.0
 
 Run one command on each machine. The installer checks the archive’s SHA-256, installs the host binary for your account and runs `portal --help`. It updates your PATH for this session and future terminals. No administrator access or developer tools are required.
 
 **Windows 10/11 x64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/timcash/portal/v0.3.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/timcash/portal/v0.4.0/install.ps1 | iex
 ```
 
 **macOS 15+ on Apple silicon or Linux · Bash or Zsh**
 
 ```sh
-source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.3.0/install.sh)"
+source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.4.0/install.sh)"
 ```
 
 <details>
 <summary>Download sizes, supported CPUs and install locations</summary>
 
-The installers use built-in PowerShell commands or standard Unix tools (curl, tar with gzip, and sha256sum or shasum). If you downloaded [install.sh](install.sh) yourself, use `source ./install.sh` for immediate access. It also accepts wget if curl is absent. On Windows the [PowerShell installer](install.ps1) uses your local Programs folder. On Unix the destination is `~/.local/bin`. The installer recognizes the previous release and refuses to overwrite unrelated binaries. Set `PORTAL_NO_PROFILE=1` to skip persistent PATH changes. A custom `PREFIX` on Unix or `PORTAL_HOME` on Windows also skips them.
+The installers use built-in PowerShell commands or standard Unix tools (curl, tar with gzip, and sha256sum or shasum). If you downloaded [install.sh](install.sh) yourself, use `source ./install.sh` for immediate access. It also accepts wget if curl is absent. On Windows the [PowerShell installer](install.ps1) uses your local Programs folder. On Unix the destination is `~/.local/bin`. The installer recognizes previous releases and refuses to overwrite unrelated binaries. Set `PORTAL_NO_PROFILE=1` to skip persistent PATH changes. A custom `PREFIX` on Unix or `PORTAL_HOME` on Windows also skips them.
 
 | Manual download | Archive | Executable | Runtime |
 |---|---|---|---|
-| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-macos-arm64.tar.gz) | 509 KB | 1.16 MB | Apple system libraries |
-| [Linux x64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-linux-x64.tar.gz) | 1.27 MB | 2.67 MB | Static, x86-64-v3 including Steam Deck |
-| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-linux-arm64.tar.gz) | 1.16 MB | 2.31 MB | Static, ARM64 |
-| [Windows x64](https://github.com/timcash/portal/releases/download/v0.3.0/portal-windows-x64.zip) | 618 KB | 1.41 MB | Windows 10/11 system DLLs, x86-64-v3 |
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-macos-arm64.tar.gz) | 860 KB | 1.85 MB | Apple system libraries |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-linux-x64.tar.gz) | 1.67 MB | 3.54 MB | Static, x86-64-v3 including Steam Deck |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-linux-arm64.tar.gz) | 1.51 MB | 3.03 MB | Static, ARM64 |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-windows-x64.zip) | 1.04 MB | 2.29 MB | Windows 10/11 system DLLs, x86-64-v3 |
 
-[Release checksums](https://github.com/timcash/portal/releases/download/v0.3.0/SHA256SUMS) cover the archives. You only need the matching host archive if you prefer to install manually.
+[Release checksums](https://github.com/timcash/portal/releases/download/v0.4.0/SHA256SUMS) cover the archives. You only need the matching host archive if you prefer to install manually.
 
 </details>
 
@@ -90,7 +90,7 @@ cd portal
 
 ## Use Portal with agents
 
-Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Use the [source build](#build-from-source) on both devices. The v0.3.0 installers only provide connection checks.
+Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Install [v0.4.0](#install-v040) or use the [source build](#build-from-source) on both devices.
 
 | Data | Portal commands | What gets shared |
 |---|---|---|

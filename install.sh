@@ -6,7 +6,7 @@ _portal_install() (
     set -eu
     fail() { printf '%s\n' "$*" >&2; exit 1; }
     exe=portal
-    version=v0.3.0
+    version=v0.4.0
     url="https://github.com/timcash/portal/releases/download/$version"
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) platform=macos-arm64 ;;
@@ -21,9 +21,9 @@ _portal_install() (
         *) fail "For development, run ./portal-dev setup in the checkout." ;;
     esac
     case "$asset" in
-        portal-linux-arm64) expected=3e36619c27ea4a93874fbdda1aa8f91ccb53e89fb18eddd50aebb75670f105c9 ;;
-        portal-linux-x64) expected=87918e2742503dcfde941a63b5524aae595cb600951637c396bc0968cc5e1d87 ;;
-        portal-macos-arm64) expected=c8d1cb52b742dfa057d205ce4114a9dc5beb7566b7b24ee43f88bc06dac8970d ;;
+        portal-linux-arm64) expected=8cdb26dc4762edbc333eb1a7848b185c382b6872efb96f7a3e5314a0e810797a ;;
+        portal-linux-x64) expected=e68725a6ac190b84375d418336fb75b42eb33f325b13b87fb19ea3ab212ae9da ;;
+        portal-macos-arm64) expected=526b1d6c3cb4cfb97319a6368903b4cc9df44bbf1a82b0c45045844062f9f064 ;;
     esac
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/portal.XXXXXXXX") || exit 1
     trap 'rm -r "$tmp"' EXIT
@@ -56,7 +56,7 @@ _portal_install() (
         new=$(sha256 "$tmp/$exe")
         case "${old%% *}" in
             "${new%% *}") ;;
-            ee065febc098f69544a9beae6935d6d49065ad8a7b4e51c2206fa03602597699|010b8e416da46035f424ec7c2f057da2fbf64d46db3be9ee7074b21862ea6d58) ;;
+            ee065febc098f69544a9beae6935d6d49065ad8a7b4e51c2206fa03602597699|010b8e416da46035f424ec7c2f057da2fbf64d46db3be9ee7074b21862ea6d58|2258d49a1858adb7dff012cb293e29db837c4a44688957ea8ca9f7d59623ea20|c2c385b01c1aa0c8da4bebd5a02e8bde60e0d4002486d9290de9a4aeccbac564|48bd5adf11d2861ab5525c05a19188d787a4829e2a4e2df7502fd45468dd0883) ;;
             *) fail "Refusing to overwrite $dest. Choose a different PREFIX." ;;
         esac
     fi

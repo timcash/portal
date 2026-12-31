@@ -1,0 +1,223 @@
+namespace video
+
+// Deterministic Bloodshot project JSON builder (schema v1, 24 fps).
+// Every clip rectangle is snapped to even physical pixels to satisfy
+// Bloodshot's preflight validator on every output aspect ratio.
+priv const FPS:i64=24
+priv const TOTAL_FRAMES:i64=864
+
+priv const C_BG:str="#080A0D"
+priv const C_PANEL:str="#0B0E14F4"
+priv const C_PANEL_HI:str="#161F2EF5"
+priv const C_RED:str="#FF5A52"
+priv const C_RED_GLOW:str="#FF5A5250"
+priv const C_RED_BORDER:str="#FF5A52AA"
+priv const C_YELLOW:str="#FFDA56"
+priv const C_YELLOW_GLOW:str="#FFDA5650"
+priv const C_YELLOW_BORDER:str="#FFDA56AA"
+priv const C_MINT:str="#4AFFDC"
+priv const C_MINT_GLOW:str="#4AFFDC4A"
+priv const C_MINT_BORDER:str="#4AFFDCAA"
+priv const C_BLUE:str="#5AB4FF"
+priv const C_BLUE_GLOW:str="#5AB4FF44"
+priv const C_INK:str="#F4F6FA"
+priv const C_MUTED:str="#9AA4B2"
+priv const C_DIM:str="#596373"
+priv const C_LINE:str="#FFFFFF24"
+
+@derive(Copy)
+priv struct Rect { x:i64, y:i64, w:i64, h:i64 }
+
+priv fn even(v:i64) -> i64 {
+    let rem=v%2
+    if rem==0 {v} else if v>=0 {v-1} else {v+1}
+}
+priv fn even_pos(v:i64) -> i64 {
+    let e=even(v)
+    if e<2 {2} else {e}
+}
+priv fn r_new(x:i64,y:i64,w:i64,h:i64) -> Rect {
+    Rect {x:even(x),y:even(y),w:even_pos(w),h:even_pos(h)}
+}
+priv fn r_i64(x:f64) -> i64 { std.f64.round(x).to_i64() }
+
+priv fn fmt_f1(v:f64) -> str {
+    let neg=v<0.0
+    let av=if neg {-v} else {v}
+    let tenths=std.f64.round(av*10.0).to_i64()
+    let whole=tenths/10
+    let frac=tenths%10
+    if neg && (whole>0 || frac>0) {"-${whole}.${frac}"} else {"${whole}.${frac}"}
+}
+
+priv struct Project {
+    w:i64, h:i64, seq:u64=0, track:i64=0,
+    media:Vec<str>, clips:Vec<str>, markers:Vec<str>
+}
+
+priv fn project_new(w:i64,h:i64) -> Project {
+    Project {w:even_pos(w),h:even_pos(h),media:[],clips:[],markers:[]}
+}
+
+priv fn next_id(mut p:Project,prefix:str) -> str {
+    p.seq+=1
+    "${prefix}_${p.seq}"
+}
+
+priv fn add_marker(mut p:Project,name:str,at:i64) {
+    p.markers.push("${std.json.encode(name)}:${at}")
+}
+
+priv fn add_media_raw(mut p:Project,prefix:str,body:str) -> str {
+    let id=next_id(mut p,prefix)
+    p.media.push("${std.json.encode(id)}:${body}")
+    id
+}
+
+priv fn add_clip_raw(mut p:Project,src:str,at:i64,dur:i64,rect:Option<Rect>,fade_in:i64,fade_out:i64,blend:str,opacity:str) {
+    if dur<=0 {return}
+    let cid=next_id(mut p,"c")
+    let tr=p.track
+    p.track+=1
+    let b=std.bytes.Bytes.new()
+    b.push_str("{\"id\":${std.json.encode(cid)},\"track\":$tr,\"src\":${std.json.encode(src)},\"at\":$at,\"in\":0,\"duration\":$dur")
+    if rect is .Some(rc) {
+        b.push_str(",\"rect\":[${rc.x},${rc.y},${rc.w},${rc.h}]")
+    }
+    if fade_in>0 {b.push_str(",\"fade_in\":$fade_in")}
+    if fade_out>0 {b.push_str(",\"fade_out\":$fade_out")}
+    if blend!="normal" {b.push_str(",\"blend\":${std.json.encode(blend)}")}
+    if opacity!="1" {b.push_str(",\"opacity\":$opacity")}
+    b.push_str("}")
+    p.clips.push(b.to_str() ?? "")
+}
+
+priv fn add_solid(mut p:Project,color:str,radius:i64,rect:Option<Rect>,at:i64,dur:i64,fi:i64,fo:i64,blend:str) {
+    let rad=if radius>0 {",\"radius\":$radius"} else {""}
+    let m=add_media_raw(mut p,"sol","{\"type\":\"solid\",\"color\":${std.json.encode(color)}$rad}")
+    add_clip_raw(mut p,m,at,dur,rect,fi,fo,blend,"1")
+}
+
+priv fn add_gradient(mut p:Project,from:str,to:str,angle:i64,rect:Option<Rect>,at:i64,dur:i64,fi:i64,fo:i64) {
+    let m=add_media_raw(mut p,"grd","{\"type\":\"gradient\",\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"angle\":$angle}")
+    add_clip_raw(mut p,m,at,dur,rect,fi,fo,"normal","1")
+}
+
+priv fn add_text(mut p:Project,text:str,font:str,size:i64,color:str,align:str,valign:str,rect:Rect,at:i64,dur:i64,fi:i64,fo:i64) {
+    let body="{\"type\":\"text\",\"text\":${std.json.encode(text)},\"font\":${std.json.encode(font)},\"size\":$size,\"color\":${std.json.encode(color)},\"align\":${std.json.encode(align)},\"valign\":${std.json.encode(valign)}}"
+    let m=add_media_raw(mut p,"txt",body)
+    add_clip_raw(mut p,m,at,dur,.Some(rect),fi,fo,"normal","1")
+}
+
+priv fn add_typing_text(mut p:Project,text:str,font:str,size:i64,color:str,rect:Rect,at:i64,dur:i64,type_frames:i64,fo:i64) {
+    let tf=if type_frames<2 {2} else {type_frames}
+    let anim="\"animator\":{\"opacity\":0,\"selector\":{\"basis\":\"characters\",\"shape\":\"square\",\"start\":0,\"end\":1,\"offset\":[{\"at\":0,\"value\":0},{\"at\":$tf,\"value\":1}]}}"
+    let body="{\"type\":\"text\",\"text\":${std.json.encode(text)},\"font\":${std.json.encode(font)},\"size\":$size,\"color\":${std.json.encode(color)},\"align\":\"left\",\"valign\":\"top\",$anim}"
+    let m=add_media_raw(mut p,"typ",body)
+    add_clip_raw(mut p,m,at,dur,.Some(rect),0,fo,"normal","1")
+}
+
+priv fn add_path(mut p:Project,cmds:str,stroke:str,sw:f64,fill:str,trim_s:str,trim_e:str,at:i64,dur:i64,fi:i64,fo:i64,blend:str) {
+    let b=std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"path\",\"viewbox\":[${p.w},${p.h}],\"commands\":[$cmds]")
+    if stroke!="" {b.push_str(",\"stroke\":${std.json.encode(stroke)},\"stroke_width\":${fmt_f1(sw)}")}
+    if fill!="" {b.push_str(",\"fill\":${std.json.encode(fill)}")}
+    if trim_s!="" {b.push_str(",\"trim_start\":$trim_s")}
+    if trim_e!="" {b.push_str(",\"trim_end\":$trim_e")}
+    b.push_str("}")
+    let m=add_media_raw(mut p,"pth",b.to_str() ?? "")
+    add_clip_raw(mut p,m,at,dur,.None,fi,fo,blend,"1")
+}
+
+priv fn rounded_rect_cmds(rc:Rect,rad:i64) -> str {
+    let r=if rad*2>rc.w {rc.w/2} else if rad*2>rc.h {rc.h/2} else {rad}
+    let k:f64=r.to_f64()*0.55228475
+    let x0=rc.x.to_f64()
+    let y0=rc.y.to_f64()
+    let x1=(rc.x+rc.w).to_f64()
+    let y1=(rc.y+rc.h).to_f64()
+    let rf=r.to_f64()
+    let b=std.bytes.Bytes.new()
+    b.push_str("[\"M\",${fmt_f1(x0+rf)},${fmt_f1(y0)}],")
+    b.push_str("[\"L\",${fmt_f1(x1-rf)},${fmt_f1(y0)}],")
+    b.push_str("[\"C\",${fmt_f1(x1-rf+k)},${fmt_f1(y0)},${fmt_f1(x1)},${fmt_f1(y0+rf-k)},${fmt_f1(x1)},${fmt_f1(y0+rf)}],")
+    b.push_str("[\"L\",${fmt_f1(x1)},${fmt_f1(y1-rf)}],")
+    b.push_str("[\"C\",${fmt_f1(x1)},${fmt_f1(y1-rf+k)},${fmt_f1(x1-rf+k)},${fmt_f1(y1)},${fmt_f1(x1-rf)},${fmt_f1(y1)}],")
+    b.push_str("[\"L\",${fmt_f1(x0+rf)},${fmt_f1(y1)}],")
+    b.push_str("[\"C\",${fmt_f1(x0+rf-k)},${fmt_f1(y1)},${fmt_f1(x0)},${fmt_f1(y1-rf+k)},${fmt_f1(x0)},${fmt_f1(y1-rf)}],")
+    b.push_str("[\"L\",${fmt_f1(x0)},${fmt_f1(y0+rf)}],")
+    b.push_str("[\"C\",${fmt_f1(x0)},${fmt_f1(y0+rf-k)},${fmt_f1(x0+rf-k)},${fmt_f1(y0)},${fmt_f1(x0+rf)},${fmt_f1(y0)}],")
+    b.push_str("[\"Z\"]")
+    b.to_str() ?? ""
+}
+
+priv fn add_card(mut p:Project,rc:Rect,radius:i64,fill:str,border:str,at:i64,dur:i64,fi:i64,fo:i64) {
+    add_solid(mut p,fill,radius,.Some(rc),at,dur,fi,fo,"normal")
+    if border!="" {
+        add_path(mut p,rounded_rect_cmds(rc,radius),border,1.5,"","","",at,dur,fi,fo,"normal")
+    }
+}
+
+priv fn add_dot(mut p:Project,cx:f64,cy:f64,r:f64,color:str,glow:str,at:i64,dur:i64,fi:i64,fo:i64) {
+    if glow!="" {
+        let gr=r*2.4
+        let grc=r_new(r_i64(cx-gr),r_i64(cy-gr),r_i64(gr*2.0),r_i64(gr*2.0))
+        add_solid(mut p,glow,r_i64(gr),.Some(grc),at,dur,fi,fo,"add")
+    }
+    let rc=r_new(r_i64(cx-r),r_i64(cy-r),r_i64(r*2.0),r_i64(r*2.0))
+    add_solid(mut p,color,r_i64(r),.Some(rc),at,dur,fi,fo,"normal")
+    let ir=r*0.42
+    if ir>=2.0 {
+        let irc=r_new(r_i64(cx-ir),r_i64(cy-ir),r_i64(ir*2.0),r_i64(ir*2.0))
+        add_solid(mut p,C_BG,r_i64(ir),.Some(irc),at,dur,fi,fo,"normal")
+    }
+}
+
+priv fn add_arc(mut p:Project,x0:f64,y0:f64,cx1:f64,cy1:f64,cx2:f64,cy2:f64,x1:f64,y1:f64,
+    color:str,glow:str,sw:f64,at:i64,dur:i64,draw_f:i64,erase_at:i64,erase_f:i64,fi:i64,fo:i64) {
+    let cmds="[\"M\",${fmt_f1(x0)},${fmt_f1(y0)}],[\"C\",${fmt_f1(cx1)},${fmt_f1(cy1)},${fmt_f1(cx2)},${fmt_f1(cy2)},${fmt_f1(x1)},${fmt_f1(y1)}]"
+    let te=if draw_f>0 {"[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":$draw_f,\"value\":100}]"} else {""}
+    let ts=if erase_f>0 {"[{\"at\":$erase_at,\"value\":0,\"ease\":\"smooth\"},{\"at\":${erase_at+erase_f},\"value\":100}]"} else {""}
+    if glow!="" {
+        add_path(mut p,cmds,glow,sw*3.4,"",ts,te,at,dur,fi,fo,"add")
+    }
+    add_path(mut p,cmds,color,sw,"",ts,te,at,dur,fi,fo,"normal")
+}
+
+priv fn add_burst(mut p:Project,seed:i64,ox:f64,oy:f64,color:str,mid:str,end_c:str,count:i64,speed:i64,at:i64,dur:i64) {
+    let oxs=fmt_f1(ox/p.w.to_f64())
+    let oys=fmt_f1(oy/p.h.to_f64())
+    let body="{\"type\":\"particles\",\"seed\":$seed,\"rate\":0,\"burst\":$count,\"life_ms\":950,\"life_random\":0.35,\"shape\":\"point\",\"origin\":[$oxs,$oys],\"angle\":0,\"spread\":180,\"speed\":$speed,\"speed_random\":0.55,\"drag\":2.4,\"color\":${std.json.encode(color)},\"mid_color\":${std.json.encode(mid)},\"end_color\":${std.json.encode(end_c)},\"size\":[4,6,1],\"fade\":[1,0.9,0],\"streak_ms\":22,\"blend\":\"add\"}"
+    let m=add_media_raw(mut p,"prt",body)
+    add_clip_raw(mut p,m,at,dur,.None,0,6,"add","1")
+}
+
+priv fn add_starfield(mut p:Project) {
+    let body="{\"type\":\"particles\",\"seed\":2026,\"rate\":18,\"burst\":55,\"life_ms\":12000,\"life_random\":0.4,\"shape\":\"box\",\"origin\":[0.5,0.5],\"extent\":[${p.w},${p.h}],\"angle\":-20,\"spread\":35,\"speed\":14,\"speed_random\":0.6,\"color\":\"#FFFFFF66\",\"mid_color\":\"#9AC6FF44\",\"end_color\":\"#FFDA5600\",\"size\":[1.5,2.5,1],\"fade\":[0,0.85,0],\"blend\":\"add\"}"
+    let m=add_media_raw(mut p,"stars",body)
+    add_clip_raw(mut p,m,0,TOTAL_FRAMES,.None,12,18,"add","1")
+}
+
+priv fn project_json(p:Project) -> str {
+    let b=std.bytes.Bytes.new()
+    b.push_str("{\n  \"version\": 1,\n  \"rate\": \"$FPS/1\",\n  \"size\": [${p.w}, ${p.h}],\n  \"media\": {\n")
+    for i in 0..p.media.len() {
+        b.push_str("    ${p.media[i]}")
+        if i+1<p.media.len() {b.push_str(",")}
+        b.push_str("\n")
+    }
+    b.push_str("  },\n  \"markers\": {\n")
+    for i in 0..p.markers.len() {
+        b.push_str("    ${p.markers[i]}")
+        if i+1<p.markers.len() {b.push_str(",")}
+        b.push_str("\n")
+    }
+    b.push_str("  },\n  \"clips\": [\n")
+    for i in 0..p.clips.len() {
+        b.push_str("    ${p.clips[i]}")
+        if i+1<p.clips.len() {b.push_str(",")}
+        b.push_str("\n")
+    }
+    b.push_str("  ]\n}\n")
+    b.to_str() ?? ""
+}

@@ -80,6 +80,17 @@ test('framed input, commit notifications, external writes and restart', { timeou
   assert.deepEqual(replies.map(r => [r.id, r.ok]), [[7, true], [8, false], [9, true], [10, true]])
   assert.equal(replies[3].result, 'after')
   assert.deepEqual(values, ['before', 'after'])
+  p.stdin.write(line(11, 'batch', 'put', 'jobs/42/state', 'queued', 'put', 'jobs/42/assignee', 'worker', 'put', 'jobs/99/state', 'idle') +
+    line(12, 'ls', 'jobs/42/') + line(13, 'range', 'jobs/42/a', 'jobs/42/z') + line(14, 'ls'))
+  const scanReplies = []
+  while (scanReplies.length < 4) {
+    const m = await again()
+    if (m.kind === 'reply') scanReplies.push(m)
+  }
+  assert.equal(scanReplies[0].ok, true)
+  assert.equal(scanReplies[1].result, 'jobs/42/assignee\tworker\njobs/42/state\tqueued\n')
+  assert.equal(scanReplies[2].result, 'jobs/42/assignee\tworker\njobs/42/state\tqueued\n')
+  assert.equal(scanReplies[3].result, 'jobs/42/assignee\tworker\njobs/42/state\tqueued\njobs/99/state\tidle\nk\tafter\n')
   await stop()
   assert.equal(cli('get', 'k'), 'after')
 })

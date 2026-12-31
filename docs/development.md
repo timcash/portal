@@ -1,6 +1,6 @@
 # Developing Portal
 
-[Overview](../README.md) · [User guide](guide.md) · [Test results](benchmarks.md) · [Native dependencies](../NATIVE.md)
+[Overview](../README.md) · [User guide](guide.md) · [Workflows & matrix](workflows.md) · [Test results](benchmarks.md) · [Native dependencies](../NATIVE.md)
 
 The repository has two entry points. [`portal`](../src/main.blood) is the host program. [`portal-dev`](../portal-dev) runs builds, tests and comparisons from a checkout.
 
@@ -30,6 +30,9 @@ cd portal
 | `./portal-dev media-build` | Build the optional [QUIC media executable](media.md) |
 | `./portal-dev media-test` | Stream live H.264 and Opus, compare bytes and verify decoding |
 | `./portal-dev file-test` | Exercise OS file events, block reuse and verified writes between two temporary folders |
+| `./portal-dev workflow-test` | Run the end-to-end 6-act [Planner → Worker → Audit storyline](workflows.md) locally or against a remote `#metal` peer |
+| `./portal-dev fleet-test` | Join all online `#metal` hosts into one shared multiwriter KV room, write concurrently + offline, and audit identical `VIEW` hashes |
+| `./portal-dev video` | Generate and render the Bloodshot overview video (`wide`, `square`, `tall`, or `all`) plus optional contact sheets and QA |
 | `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |

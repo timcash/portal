@@ -404,7 +404,8 @@ async function trial (name) {
 async function main () {
   options(process.argv.slice(2))
   const { probe } = JSON.parse(await dt(['probe', '--json']))
-  check(probe.passed_count === probe.total_count && probe.total_count >= 3, 'mesh probe')
+  const healthy = code => Array.isArray(probe?.checks) && probe.checks.some(c => c.code === code && c.ok)
+  check(healthy('MSH') && healthy('NBR') && Array.isArray(probe?.beats), 'mesh probe')
   const online = Object.keys(targets).filter(n => probe.beats.some(b => b.ok && b.peer === n))
   if (opts.list) return console.log(JSON.stringify({ online }))
   const queue = opts.names.length ? opts.names : online

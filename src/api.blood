@@ -67,11 +67,11 @@ priv struct Message {kind:str="event",writer:str,topic:str,text:str,seq:u64,id:s
 priv struct KeyUpdate {kind:str="kv",writer:str,key:str,value:str,deleted:bool,id:str}
 priv struct Api {
     line:std.bytes.Bytes,overflow:bool=false,cursor:u64=0,
-    latest:Map<str,u64>,values:Map<str,str>
+    latest:Map<str,u64>,values:std.BTreeMap<str,str>
 }
 
 priv fn api_new() -> Api {
-    Api {line:std.bytes.Bytes.new(),latest:Map.new<str,u64>(),values:Map.new<str,str>()}
+    Api {line:std.bytes.Bytes.new(),latest:Map.new<str,u64>(),values:std.BTreeMap.new<str,str>()}
 }
 
 // Only the last write per key in a transaction is visible. Remember
@@ -160,30 +160,42 @@ priv fn flush_writes(mut calls:Vec<Call>,mut journal:Journal,pair:[u8])
     std.sys.Stdio.write_out(answers)?
 }
 
+priv fn stdio_read(a:[str]) -> bool {
+    if a.is_empty() || at_offset(a)!=a.len() {return false}
+    (a[0]=="get" && a.len()==2) || (a[0]=="ls" && (a.len()==1 || a.len()==2)) || (a[0]=="range" && a.len()==3)
+}
+
 priv fn dispatch(mut calls:Vec<Call>,mut api:Api,mut journal:Journal,pair:[u8],call:Call)
     needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,Box} fails {SyncError,std.sys.IoError} {
     let id=call.id
     let a=call.args
+    let reading=stdio_read(a)
     if id==0 || a.is_empty() || !local_args(a) || !(a[0]=="chat" || kv_write(a[0]) ||
-        (a[0]=="core" && a[1]=="append") || (a[0]=="get" && a.len()==2)) {
+        (a[0]=="core" && a[1]=="append") || reading) {
         flush_writes(mut calls,mut journal,pair)?
-        std.sys.Stdio.write_out(reply(id,false,"Use a positive id and chat, core append, put, del, batch or get"))?
+        std.sys.Stdio.write_out(reply(id,false,"Use a positive id and chat, core append, put, del, batch, get, ls or range"))?
         return
     }
-    if a[0]!="get" {
+    if !reading {
         calls.push(Call {id,args:a.clone()})
         if calls.len()==32 {flush_writes(mut calls,mut journal,pair)?}
         return
     }
     flush_writes(mut calls,mut journal,pair)?
-    try {check_key(a[1])?} catch {SyncError {message}=>{
-        std.sys.Stdio.write_out(reply(id,false,message))?
-        return
-    }}
+    if a[0]=="get" {
+        try {check_key(a[1])?} catch {SyncError {message}=>{
+            std.sys.Stdio.write_out(reply(id,false,message))?
+            return
+        }}
+    }
     let _=refresh(mut journal)?
     let changes=project(mut api,journal.room,true)?
     if !changes.is_empty() {std.sys.Stdio.write_out(changes)?}
-    let answer=if api.values.get_view(a[1]) is .Some(value) {reply(id,true,value)} else {reply(id,false,"Key not found")}
+    let answer=if a[0]=="get" {
+        if api.values.get_view(a[1]) is .Some(value) {reply(id,true,value)} else {reply(id,false,"Key not found")}
+    } else {
+        try {reply(id,true,kv_scan(api.values,a)?)} catch {SyncError {message}=>reply(id,false,message)}
+    }
     std.sys.Stdio.write_out(answer)?
 }
 

@@ -1,0 +1,124 @@
+namespace video
+
+priv const PI:f64=3.141592653589793
+
+// Orthogonal projection of a tilted sphere (lat/lon in degrees) onto (gx, gy, r).
+priv fn project_pt(gx:f64,gy:f64,r:f64,lat_deg:f64,lon_deg:f64) -> (f64,f64,f64) {
+    let lat=lat_deg*PI/180.0
+    let lon=lon_deg*PI/180.0
+    let tilt=18.0*PI/180.0
+    let x0=std.f64.cos(lat)*std.f64.sin(lon)
+    let y0=std.f64.sin(lat)
+    let z0=std.f64.cos(lat)*std.f64.cos(lon)
+    let y1=y0*std.f64.cos(tilt)-z0*std.f64.sin(tilt)
+    let z1=y0*std.f64.sin(tilt)+z0*std.f64.cos(tilt)
+    (gx+x0*r, gy-y1*r, z1)
+}
+
+priv fn circle_cmds(cx:f64,cy:f64,rx:f64,ry:f64) -> str {
+    let kx=rx*0.55228475
+    let ky=ry*0.55228475
+    let b=std.bytes.Bytes.new()
+    b.push_str("[\"M\",${fmt_f1(cx+rx)},${fmt_f1(cy)}],")
+    b.push_str("[\"C\",${fmt_f1(cx+rx)},${fmt_f1(cy+ky)},${fmt_f1(cx+kx)},${fmt_f1(cy+ry)},${fmt_f1(cx)},${fmt_f1(cy+ry)}],")
+    b.push_str("[\"C\",${fmt_f1(cx-kx)},${fmt_f1(cy+ry)},${fmt_f1(cx-rx)},${fmt_f1(cy+ky)},${fmt_f1(cx-rx)},${fmt_f1(cy)}],")
+    b.push_str("[\"C\",${fmt_f1(cx-rx)},${fmt_f1(cy-ky)},${fmt_f1(cx-kx)},${fmt_f1(cy-ry)},${fmt_f1(cx)},${fmt_f1(cy-ry)}],")
+    b.push_str("[\"C\",${fmt_f1(cx+kx)},${fmt_f1(cy-ry)},${fmt_f1(cx+rx)},${fmt_f1(cy-ky)},${fmt_f1(cx+rx)},${fmt_f1(cy)}],")
+    b.push_str("[\"Z\"]")
+    b.to_str() ?? ""
+}
+
+priv fn hex_cmds(cx:f64,cy:f64,r:f64) -> str {
+    let b=std.bytes.Bytes.new()
+    for i in 0..6 {
+        let a=(i.to_f64()*60.0+30.0)*PI/180.0
+        let x=cx+r*std.f64.cos(a)
+        let y=cy+r*std.f64.sin(a)
+        if i==0 {b.push_str("[\"M\",${fmt_f1(x)},${fmt_f1(y)}]")}
+        else {b.push_str(",[\"L\",${fmt_f1(x)},${fmt_f1(y)}]")}
+    }
+    b.push_str(",[\"Z\"]")
+    b.to_str() ?? ""
+}
+
+priv fn add_globe(mut p:Project,gx:f64,gy:f64,r:f64) {
+    // Wide orbital sweep lines behind the globe.
+    let orb=std.bytes.Bytes.new()
+    for i in 0..4 {
+        let rx=r*(1.55+i.to_f64()*0.38)
+        let ry=r*(0.42+i.to_f64()*0.13)
+        if i>0 {orb.push_str(",")}
+        orb.push_str(circle_cmds(gx-r*0.25,gy+r*0.05,rx,ry))
+    }
+    add_path(mut p,orb.to_str() ?? "","#FFFFFF14",1.2,"","","",0,TOTAL_FRAMES,12,18,"normal")
+
+    // Dark filled sphere body + outer glowing rim (separate clips for fill vs translucent stroke).
+    let sphere=circle_cmds(gx,gy,r,r)
+    add_path(mut p,sphere,"",0.0,"#0E131B","","",0,TOTAL_FRAMES,12,18,"normal")
+    add_path(mut p,sphere,"#4C5A6B40",8.0,"","","",0,TOTAL_FRAMES,12,18,"normal")
+    add_path(mut p,sphere,"#8FA4BC88",2.0,"","","",0,TOTAL_FRAMES,12,18,"normal")
+
+    // Wireframe graticule (5 parallels + 6 meridians kept compact for low stroke cost).
+    let grid=std.bytes.Bytes.new()
+    let first=true
+    for li in 0..5 {
+        let lat=-45.0+li.to_f64()*22.5
+        let started=false
+        for si in 0..17 {
+            let lon=-85.0+si.to_f64()*10.625
+            let (px,py,pz)=project_pt(gx,gy,r,lat,lon)
+            if pz>=0.0 {
+                if !started {
+                    if !first {grid.push_str(",")}
+                    grid.push_str("[\"M\",${fmt_f1(px)},${fmt_f1(py)}]")
+                    started=true
+                    first=false
+                } else {
+                    grid.push_str(",[\"L\",${fmt_f1(px)},${fmt_f1(py)}]")
+                }
+            }
+        }
+    }
+    for mi in 0..5 {
+        let lon=-64.0+mi.to_f64()*32.0
+        let started=false
+        for si in 0..15 {
+            let lat=-70.0+si.to_f64()*10.0
+            let (px,py,pz)=project_pt(gx,gy,r,lat,lon)
+            if pz>=0.0 {
+                if !started {
+                    if !first {grid.push_str(",")}
+                    grid.push_str("[\"M\",${fmt_f1(px)},${fmt_f1(py)}]")
+                    started=true
+                    first=false
+                } else {
+                    grid.push_str(",[\"L\",${fmt_f1(px)},${fmt_f1(py)}]")
+                }
+            }
+        }
+    }
+    add_path(mut p,grid.to_str() ?? "","#6F829934",1.1,"","","",0,TOTAL_FRAMES,12,18,"normal")
+
+    // Stylized H3-inspired land hex patches (North America, Europe, South America, Asia edges).
+    let hex_pts:[(f64,f64);24]=[
+        (38.0,-46.0),(44.0,-34.0),(31.0,-38.0),(24.0,-30.0),(48.0,-22.0),(36.0,-24.0),
+        (52.0,-40.0),(18.0,-22.0),(54.0,18.0),(48.0,30.0),(42.0,22.0),(46.0,42.0),
+        (38.0,36.0),(56.0,34.0),(50.0,54.0),(34.0,52.0),(24.0,44.0),(14.0,32.0),
+        (-10.0,-18.0),(-20.0,-14.0),(-28.0,-20.0),(-14.0,-8.0),(34.0,66.0),(40.0,70.0)
+    ]
+    let hexes=std.bytes.Bytes.new()
+    let hfirst=true
+    for i in 0..24 {
+        let (lat,lon)=hex_pts[i]
+        let (px,py,pz)=project_pt(gx,gy,r,lat,lon)
+        if pz>0.22 {
+            let hr=r*0.056*(0.55+0.45*pz)
+            if !hfirst {hexes.push_str(",")}
+            hexes.push_str(hex_cmds(px,py,hr))
+            hfirst=false
+        }
+    }
+    let hcmds=hexes.to_str() ?? ""
+    add_path(mut p,hcmds,"",0.0,"#7E8FA32E","","",0,TOTAL_FRAMES,12,18,"normal")
+    add_path(mut p,hcmds,"#A8B7C938",1.0,"","","",0,TOTAL_FRAMES,12,18,"normal")
+}

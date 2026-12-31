@@ -94,15 +94,12 @@ priv fn kv_order(room:Room,at:str) -> Vec<u64> fails {SyncError} {
 }
 
 priv fn kv_index(room:Room,at:str) -> std.BTreeMap<str,str> fails {SyncError} {
-    let index=std.BTreeMap.new<str,str>()
     if at=="" && room.cached.cursor>0 {
         let api=api_new()
         let _=project(mut api,room,false)?
-        for k in api.values.keys_view() {
-            if api.values.get_view(k) is .Some(v) {index.insert(k.clone(),v.to_owned())}
-        }
-        return index
+        return api.values
     }
+    let index=std.BTreeMap.new<str,str>()
     for i in kv_order(room,at)? {
         let e=room.events[i]
         if e.topic!=KV_TOPIC {continue}
@@ -113,6 +110,16 @@ priv fn kv_index(room:Room,at:str) -> std.BTreeMap<str,str> fails {SyncError} {
         }
     }
     index
+}
+
+priv fn kv_scan(index:std.BTreeMap<str,str>,args:[str]) -> str fails {SyncError} {
+    let n=at_offset(args)
+    let key=if n>1 {args[1]} else {""}
+    let out=std.bytes.Bytes.new()
+    let hi=if args[0]=="range" {std.Bound.Excluded {value:args[2].clone()}} else {prefix_end(key)}
+    let lo=std.Bound.Included {value:key.clone()}
+    index.for_each_range(lo,hi,|k:str,v:str| out.push_str("$k\t$v\n"))
+    out.to_str() ?? fail SyncError {message:"Invalid index output"}
 }
 
 // Smallest exclusive upper bound above every string with this prefix.
@@ -164,9 +171,7 @@ priv fn kv_read(room:Room,args:[str]) -> str fails {SyncError} {
             let value=index.get_view(key) ?? fail SyncError {message:"Key not found"}
             return "$value\n"
         }
-        let hi=if args[0]=="range" {std.Bound.Excluded {value:args[2].clone()}} else {prefix_end(key)}
-        let lo=std.Bound.Included {value:key.clone()}
-        index.for_each_range(lo,hi,|k:str,v:str| out.push_str("$k\t$v\n"))
+        return kv_scan(index,args)?
     }
     out.to_str() ?? fail SyncError {message:"Invalid index output"}
 }

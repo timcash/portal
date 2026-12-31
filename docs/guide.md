@@ -71,7 +71,7 @@ printf '%s\n' \
   '{"id":3,"args":["get","robot/state"]}' | portal watch --stdio
 ```
 
-Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`. The `args` array accepts `chat`, `core append`, `put`, `del`, `batch` and single-key `get` using the CLI argument order. Room permissions and record limits still apply. Drain stdout continuously while sending. Match responses by `kind` and `id` because notifications can arrive between replies.
+Send UTF-8 JSON Lines up to 32 KiB per line with a unique positive integer `id`. The `args` array accepts `chat`, `core append`, `put`, `del`, `batch`, single-key `get`, prefix `ls [PREFIX]` and half-open `range FROM TO` using the CLI argument order (historical `--at` reads remain CLI-only). Room permissions and record limits still apply. Drain stdout continuously while sending. Match responses by `kind` and `id` because notifications can arrive between replies.
 
 | Output kind | Meaning |
 |---|---|

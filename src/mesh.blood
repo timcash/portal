@@ -8,6 +8,7 @@ priv const PATCH:u32=0x50574431
 priv const PULSE:u32=0x50575031
 priv const WATCH_CAP:u64=FRAME_LIMIT+MAX_WRITERS*68+64
 priv const SECOND_NS:u64=1000000000
+priv const REPLY_WAIT_NS:u64=15000000
 priv struct Neighbor {
     pk:str,ctx:u64,dial:bool,heads:Map<str,Tip>,
     prefer_lan:bool=true,pending:bool=false,closing:bool=false,online:bool=false,turn:bool=false,
@@ -168,7 +169,7 @@ priv fn consume(mut p:Neighbor,mut journal:Journal,me:str,now:u64) needs {Dht,Bo
     p.received_count=journal.room.events.len()
     // A subscriber may read the projection before writing a reply. Coalesce
     // an empty acknowledgement with that reply, but never delay local data.
-    p.ack_at=if p.sent==before && p.received_count>before {now+8000000} else {0}
+    p.ack_at=if p.sent==before && p.received_count>before {now+REPLY_WAIT_NS} else {0}
     p.turn=true
 }
 

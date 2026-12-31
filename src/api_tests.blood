@@ -23,7 +23,12 @@ test "stdio: snapshot does not replay, batches coalesce, late writes cannot undo
         record(mut room,a,KV_TOPIC,encode_changes(["put","k","initial"])?)?
         let api=api_new()
         assert project(mut api,room,false)?.is_empty()
-        assert api.values.get("k")?=="initial"
+        assert api.values.get_cloned("k")==.Some("initial")
+        assert kv_scan(api.values,["ls"])?=="k\tinitial\n"
+        assert kv_scan(api.values,["ls","k"])?=="k\tinitial\n"
+        assert kv_scan(api.values,["ls","z"])?==""
+        assert kv_scan(api.values,["range","a","l"])?=="k\tinitial\n"
+        assert kv_scan(api.values,["range","k","k"])?==""
         record(mut room,a,KV_TOPIC,encode_changes(["put","k","skip","del","k"])?)?
         let event=room.events[room.events.len()-1]
         let expected=std.json.encode(KeyUpdate {writer:room.owner.clone(),key:"k",value:"",deleted:true,id:event.id.clone()})
@@ -38,8 +43,20 @@ test "stdio: snapshot does not replay, batches coalesce, late writes cannot undo
 }
 
 test "watch: a queued reply skips the empty acknowledgement delay" {
-    let p=Neighbor {pk:"peer",ctx:0,dial:true,heads:Map.new<str,Tip>(),turn:true,received_count:9,ack_at:100}
-    assert waiting_for_reply(p,9,99)
-    assert !waiting_for_reply(p,10,99)
-    assert !waiting_for_reply(p,9,100)
+    let p=Neighbor {pk:"peer",ctx:0,dial:true,heads:Map.new<str,Tip>(),turn:true,received_count:9,ack_at:REPLY_WAIT_NS}
+    assert waiting_for_reply(p,9,REPLY_WAIT_NS-1)
+    assert !waiting_for_reply(p,10,REPLY_WAIT_NS-1)
+    assert !waiting_for_reply(p,9,REPLY_WAIT_NS)
+}
+
+test "stdio: read commands allow get, ls and range without historical --at" {
+    let id="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert stdio_read(["get","k"])
+    assert stdio_read(["ls"])
+    assert stdio_read(["ls","jobs/"])
+    assert stdio_read(["range","a","z"])
+    assert !stdio_read(["get","k","--at",id.clone()])
+    assert !stdio_read(["ls","--at",id.clone()])
+    assert !stdio_read(["range","a","z","--at",id])
+    assert !stdio_read(["history"])
 }

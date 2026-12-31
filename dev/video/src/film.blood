@@ -1,0 +1,406 @@
+namespace video
+
+priv struct Layout {
+    w:i64, h:i64,
+    // Primary visual stage (shifted right on wide, upper half on tall for timcash.github.io)
+    sx:i64, sy:i64, sw:i64, sh:i64,
+    gx:f64, gy:f64, gr:f64,
+    compact:bool
+}
+
+priv fn layout_for(shape:str) -> Layout {
+    if shape=="square" {
+        Layout {w:1060,h:900,sx:160,sy:40,sw:860,sh:820,gx:620.0,gy:440.0,gr:305.0,compact:false}
+    } else if shape=="tall" {
+        Layout {w:810,h:1440,sx:36,sy:46,sw:738,sh:780,gx:405.0,gy:410.0,gr:268.0,compact:true}
+    } else {
+        // wide: 1600x900 matching timcash.github.io portal-wide.mp4
+        Layout {w:1600,h:900,sx:560,sy:44,sw:980,sh:812,gx:1070.0,gy:435.0,gr:320.0,compact:false}
+    }
+}
+
+priv struct TermChrome { title:str, badge:str, accent:str, border:str }
+priv struct Caption { eyebrow:str, headline:str, sub:str, accent:str }
+
+// Reusable terminal card with title bar, accent dot, badge, and up to 4 typed/static lines.
+priv fn add_terminal(mut p:Project,rc:Rect,ch:TermChrome,
+    lines:[str],colors:[str],at:i64,dur:i64,step:i64) {
+    add_card(mut p,rc,12,C_PANEL,ch.border,at,dur,8,10)
+    // Top bar divider + accent dot combined as one crisp header indicator
+    add_solid(mut p,ch.accent,4,.Some(r_new(rc.x+16,rc.y+13,8,8)),at,dur,8,10,"normal")
+    let hdr=if ch.badge!="" {"${ch.title}   [${ch.badge}]"} else {ch.title.clone()}
+    add_text(mut p,hdr,"Menlo-Bold",13,ch.accent,"left","center",r_new(rc.x+34,rc.y+6,rc.w-50,24),at,dur,8,10)
+    let fs:i64=if rc.w<760 {14} else {17}
+    let lh:i64=if rc.w<760 {25} else {29}
+    for i in 0..lines.len() {
+        let la=at+3+i.to_i64()*step
+        let ld=at+dur-la
+        if ld<=6 {continue}
+        let lrc=r_new(rc.x+18,rc.y+42+i.to_i64()*lh,rc.w-36,lh)
+        let col=colors[i]
+        if lines[i].starts_with(">") {
+            add_typing_text(mut p,lines[i],"Menlo-Bold",fs,col,lrc,la,ld,16,10)
+        } else {
+            add_text(mut p,lines[i],"Menlo-Regular",fs-1,col,"left","top",lrc,la,ld,6,10)
+        }
+    }
+}
+
+// Reusable bottom-of-stage act caption banner.
+priv fn add_caption(mut p:Project,ly:Layout,cap:Caption,at:i64,dur:i64) {
+    let bx=ly.sx+24
+    let bw=ly.sw-48
+    let by=ly.sy+ly.sh-126
+    // Subtle dark readability backing pill
+    add_card(mut p,r_new(bx-14,by-12,bw+28,122),14,"#080A0DCC","#FFFFFF1A",at,dur,10,12)
+    // Accent bar + eyebrow
+    add_solid(mut p,cap.accent,2,.Some(r_new(bx,by+4,32,4)),at,dur,10,12,"normal")
+    add_text(mut p,cap.eyebrow,"Menlo-Bold",14,cap.accent,"left","center",r_new(bx+44,by-4,bw-50,22),at,dur,10,12)
+    let h_sz:i64=if ly.compact {30} else {36}
+    let s_sz:i64=if ly.compact {16} else {19}
+    add_text(mut p,cap.headline,"HelveticaNeue-Bold",h_sz,C_INK,"left","top",r_new(bx,by+24,bw,44),at+2,dur-2,10,12)
+    add_text(mut p,cap.sub,"HelveticaNeue",s_sz,C_MUTED,"left","top",r_new(bx,by+72,bw,32),at+6,dur-6,10,12)
+}
+
+priv fn add_node_tag(mut p:Project,cx:f64,cy:f64,label:str,accent:str,border:str,at:i64,dur:i64) {
+    let tw:i64=114
+    let tx=r_i64(cx)-tw/2
+    let ty=r_i64(cy)+18
+    let rc=r_new(tx,ty,tw,28)
+    add_card(mut p,rc,8,C_PANEL_HI,border,at,dur,8,10)
+    add_text(mut p,label,"Menlo-Bold",13,accent,"center","center",rc,at,dur,8,10)
+}
+
+// ── ACT 1 (f0..f168): Public-key identity & zero-config room pairing ─────────
+priv fn act1_pairing(mut p:Project,ly:Layout) {
+    let s:i64=0
+    let d:i64=168
+    add_marker(mut p,"act1_pairing",s)
+    let (ax,ay,_)=project_pt(ly.gx,ly.gy,ly.gr,28.0,-44.0)
+    let (bx,by,_)=project_pt(ly.gx,ly.gy,ly.gr,36.0,42.0)
+
+    add_dot(mut p,ax,ay,10.0,C_RED,C_RED_GLOW,s+4,d-4,10,12)
+    add_dot(mut p,bx,by,10.0,C_YELLOW,C_YELLOW_GLOW,s+10,d-10,10,12)
+    add_arc(mut p,ax,ay,(ax+bx)*0.5,ay-120.0,(ax+bx)*0.5,by-120.0,bx,by,
+        "#FFFFFF40","",1.5,s+16,d-16,32,0,0,6,12)
+
+    let tw=if ly.compact {ly.sw-40} else {ly.sw-140}
+    let tx=ly.sx+(ly.sw-tw)/2
+    let t1=r_new(tx,ly.sy+36,tw,176)
+    let t2=r_new(tx,ly.sy+232,tw,176)
+    add_terminal(mut p,t1,TermChrome {title:"HOST A  /  OWNER (rosie)",badge:"* OWNER",accent:C_RED,border:C_RED_BORDER},
+        ["> portal id",
+         "051393264160c6a2...7ed50efe",
+         "> portal init && portal invite b9f4a21c...",
+         "APPENDED + #1  writer authorized"],
+        [C_INK,C_RED,C_INK,C_MINT],s+8,d-8,22)
+    add_terminal(mut p,t2,TermChrome {title:"HOST B  /  WORKER (legion)",badge:"* CONNECTED",accent:C_YELLOW,border:C_YELLOW_BORDER},
+        ["> portal join 051393264160c6a2...",
+         "> portal watch start",
+         "running listening=1 connected=1 writer=true",
+         "verified signed grant · zero central servers"],
+        [C_INK,C_INK,C_YELLOW,C_MUTED],s+52,d-52,22)
+
+    add_caption(mut p,ly,Caption {eyebrow:"01 / PUBLIC-KEY IDENTITY",headline:"Exchange public keys. Connect directly.",
+        sub:"One standalone Blood binary. No accounts, logins or brokers.",accent:C_RED},s+6,d-6)
+}
+
+// ── ACT 2 (f168..f360): HyperDHT, UDP hole punching & LAN shortest path ─────
+priv fn act2_holepunch(mut p:Project,ly:Layout) {
+    let s:i64=168
+    let d:i64=192
+    add_marker(mut p,"act2_holepunch",s)
+    let (ax,ay,_)=project_pt(ly.gx,ly.gy,ly.gr,24.0,-46.0)
+    let (bx,by,_)=project_pt(ly.gx,ly.gy,ly.gr,32.0,44.0)
+    let (dx,dy,_)=project_pt(ly.gx,ly.gy,ly.gr,-24.0,16.0)
+    let (lx,ly_p,_)=project_pt(ly.gx,ly.gy,ly.gr,8.0,-32.0)
+
+    // NAT / router rings around A and B
+    add_path(mut p,circle_cmds(ax,ay,32.0,32.0),"#FF5A5277",2.0,"","","",s,d,8,10,"normal")
+    add_path(mut p,circle_cmds(bx,by,32.0,32.0),"#FFDA5677",2.0,"","","",s,d,8,10,"normal")
+    add_dot(mut p,ax,ay,11.0,C_RED,C_RED_GLOW,s,d,8,10)
+    add_dot(mut p,bx,by,11.0,C_YELLOW,C_YELLOW_GLOW,s,d,8,10)
+    add_node_tag(mut p,ax,ay,"HOST A",C_RED,C_RED_BORDER,s,d)
+    add_node_tag(mut p,bx,by,"HOST B",C_YELLOW,C_YELLOW_BORDER,s,d)
+
+    // Step 2a: Discovery lookup through HyperDHT (f0..f100 of act)
+    add_dot(mut p,dx,dy,8.0,C_BLUE,C_BLUE_GLOW,s+8,116,8,14)
+    add_node_tag(mut p,dx,dy,"HYPERDHT",C_BLUE,"#5AB4FF88",s+8,116)
+    add_arc(mut p,ax,ay,ax+40.0,dy+20.0,dx-80.0,dy+25.0,dx,dy,C_RED,C_RED_GLOW,2.5,s+12,110,28,72,24,4,10)
+    add_arc(mut p,bx,by,bx-20.0,dy+10.0,dx+70.0,dy+18.0,dx,dy,C_YELLOW,C_YELLOW_GLOW,2.5,s+20,102,28,64,24,4,10)
+
+    // Step 2b: Simultaneous outbound UDP probes punching both NATs (f58..f106 of act)
+    let mx=(ax+bx)*0.5
+    let my=std.num.min(r_i64(ay),r_i64(by)).to_f64()-82.0
+    add_arc(mut p,ax,ay,ax+70.0,my,mx-40.0,my,mx,my,C_RED,C_RED_GLOW,3.5,s+58,56,28,34,16,2,6)
+    add_arc(mut p,bx,by,bx-70.0,my,mx+40.0,my,mx,my,C_YELLOW,C_YELLOW_GLOW,3.5,s+58,56,28,34,16,2,6)
+    add_burst(mut p,102,mx,my,"#FFFFFF",C_YELLOW,C_RED_GLOW,48,220,s+86,32)
+
+    // Step 2c: Direct Noise-encrypted UDX beam locks in + LAN peer shortcut!
+    add_arc(mut p,ax,ay,ax+80.0,my,bx-80.0,my,bx,by,"#FFFFFF",C_YELLOW_GLOW,4.0,s+88,d-88,18,0,0,4,12)
+    add_dot(mut p,lx,ly_p,9.0,C_MINT,C_MINT_GLOW,s+108,d-108,8,10)
+    add_node_tag(mut p,lx,ly_p,"LAN PEER",C_MINT,C_MINT_BORDER,s+108,d-108)
+    add_arc(mut p,ax,ay,(ax+lx)*0.5+14.0,(ay+ly_p)*0.5-18.0,(ax+lx)*0.5+14.0,(ay+ly_p)*0.5-18.0,lx,ly_p,
+        C_MINT,C_MINT_GLOW,3.8,s+114,d-114,14,0,0,4,12)
+    add_burst(mut p,103,lx,ly_p,C_MINT,"#FFFFFF",C_MINT_GLOW,28,150,s+126,28)
+
+    // Live terminal trace at top of stage
+    let tw=if ly.compact {ly.sw-40} else {ly.sw-140}
+    let tx=ly.sx+(ly.sw-tw)/2
+    add_terminal(mut p,r_new(tx,ly.sy+12,tw,132),TermChrome {title:"HOLE PUNCH  /  ROUTE SELECTION",badge:"* DIRECT + LAN",accent:C_MINT,border:C_MINT_BORDER},
+        ["OPEN direct session 583bc99f  route=lan",
+         "TRACE relay_attempts=0  rejected_pin=0",
+         "CHECKED 64 exchanges  11.7 ms/RTT  (0 relays)"],
+        [C_MINT,C_INK,C_YELLOW],s+86,d-86,16)
+
+    add_caption(mut p,ly,Caption {eyebrow:"02 / HOLE PUNCHING & LAN",headline:"Direct UDP punch. Auto LAN shortest path.",
+        sub:"HyperDHT discovers peers, NATs punch directly, local subnets stay on LAN.",accent:C_YELLOW},s+6,d-6)
+}
+
+priv fn add_dag_event(mut p:Project,cx:f64,cy:f64,pw:i64,lbl:str,col:str,fs:i64,at_e:i64,end_f:i64) {
+    let rc=r_new(r_i64(cx)-pw/2,r_i64(cy)-16,pw,32)
+    add_solid(mut p,C_PANEL_HI,8,.Some(rc),at_e,end_f-at_e,6,10,"normal")
+    add_text(mut p,lbl,"Menlo-Bold",fs,col,"center","center",rc,at_e,end_f-at_e,6,10)
+}
+
+// ── ACT 3 (f360..f552): Auto-merging multiwriter causal DAG + BTreeMap KV ───
+priv fn act3_dag_kv(mut p:Project,ly:Layout) {
+    let s:i64=360
+    let d:i64=192
+    add_marker(mut p,"act3_automerge_kv",s)
+
+    let pw=if ly.compact {ly.sw-32} else {ly.sw-72}
+    let px=ly.sx+(ly.sw-pw)/2
+    let dag_rc=r_new(px,ly.sy+24,pw,292)
+    add_card(mut p,dag_rc,14,C_PANEL,"#FFFFFF28",s,d,8,10)
+    add_text(mut p,"SIGNED CAUSAL DAG (PCR1)  ->  DETERMINISTIC BTREEMAP KV","Menlo-Bold",13,C_MINT,"left","center",
+        r_new(dag_rc.x+18,dag_rc.y+8,dag_rc.w-36,22),s,d,8,10)
+
+    // Reserve right 38% for the merged KV card, then lay out the 4 DAG columns cleanly inside the left 62%.
+    let kv_x=dag_rc.x+(dag_rc.w*62)/100
+    let kv_w=dag_rc.x+dag_rc.w-kv_x-16
+    let pill_w:i64=if ly.compact {76} else {88}
+    let pill_fs:i64=if ly.compact {11} else {12}
+    let half_pw=pill_w/2
+    let left_cx=(dag_rc.x+36+half_pw).to_f64()
+    let right_cx=(kv_x-18-half_pw).to_f64()
+    let span=right_cx-left_cx
+    let y_a=(dag_rc.y+88).to_f64()
+    let y_b=(dag_rc.y+164).to_f64()
+    let y_c=(dag_rc.y+240).to_f64()
+
+    add_text(mut p,"A","Menlo-Bold",15,C_RED,"center","center",r_new(dag_rc.x+8,r_i64(y_a)-14,22,28),s,d,8,10)
+    add_text(mut p,"B","Menlo-Bold",15,C_YELLOW,"center","center",r_new(dag_rc.x+8,r_i64(y_b)-14,22,28),s,d,8,10)
+    add_text(mut p,"C","Menlo-Bold",15,C_MINT,"center","center",r_new(dag_rc.x+8,r_i64(y_c)-14,22,28),s,d,8,10)
+
+    let a1x=left_cx
+    let a2x=left_cx+span*0.34
+    let b1x=left_cx+span*0.34
+    let b2x=left_cx+span*0.67
+    let c1x=left_cx+span*0.67
+    let c2x=right_cx
+
+    // Batched causal parent edges per color (3 crisp animated path layers)
+    let red_e="[\"M\",${fmt_f1(a1x)},${fmt_f1(y_a)}],[\"L\",${fmt_f1(a2x)},${fmt_f1(y_a)}]"
+    let yel_e="[\"M\",${fmt_f1(a1x)},${fmt_f1(y_a)}],[\"C\",${fmt_f1(a1x+36.0)},${fmt_f1(y_b)},${fmt_f1(b1x-36.0)},${fmt_f1(y_b)},${fmt_f1(b1x)},${fmt_f1(y_b)}],[\"M\",${fmt_f1(b1x)},${fmt_f1(y_b)}],[\"L\",${fmt_f1(b2x)},${fmt_f1(y_b)}]"
+    let mnt_e="[\"M\",${fmt_f1(a2x)},${fmt_f1(y_a)}],[\"C\",${fmt_f1(a2x+36.0)},${fmt_f1(y_c)},${fmt_f1(c1x-36.0)},${fmt_f1(y_c)},${fmt_f1(c1x)},${fmt_f1(y_c)}],[\"M\",${fmt_f1(b2x)},${fmt_f1(y_b)}],[\"C\",${fmt_f1(b2x+28.0)},${fmt_f1(y_c)},${fmt_f1(c2x-28.0)},${fmt_f1(y_c)},${fmt_f1(c2x)},${fmt_f1(y_c)}],[\"M\",${fmt_f1(c1x)},${fmt_f1(y_c)}],[\"L\",${fmt_f1(c2x)},${fmt_f1(y_c)}]"
+    add_path(mut p,red_e,C_RED,2.6,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":18,\"value\":100}]",s+18,d-18,2,10,"normal")
+    add_path(mut p,yel_e,C_YELLOW,2.6,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":30,\"value\":100}]",s+28,d-28,2,10,"normal")
+    add_path(mut p,mnt_e,C_MINT,2.8,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":38,\"value\":100}]",s+56,d-56,2,10,"normal")
+
+    // Event pills
+    add_dag_event(mut p,a1x,y_a,pill_w,"A#1 init",C_RED,pill_fs,s+6,s+d)
+    add_dag_event(mut p,a2x,y_a,pill_w,"A#2 queue",C_RED,pill_fs,s+28,s+d)
+    add_dag_event(mut p,b1x,y_b,pill_w,"B#1 work",C_YELLOW,pill_fs,s+38,s+d)
+    add_dag_event(mut p,b2x,y_b,pill_w,"B#2 offln",C_YELLOW,pill_fs,s+58,s+d)
+    add_dag_event(mut p,c1x,y_c,pill_w,"C#1 hash",C_MINT,pill_fs,s+68,s+d)
+    add_dag_event(mut p,c2x,y_c,pill_w,"C#2 done",C_MINT,pill_fs,s+94,s+d)
+
+    // Merged BTreeMap KV view box on the right
+    let kv_rc=r_new(kv_x,dag_rc.y+50,kv_w,226)
+    let kv_fs:i64=if ly.compact {12} else {13}
+    add_card(mut p,kv_rc,10,"#0A1318F4",C_MINT_BORDER,s+42,d-42,8,10)
+    add_text(mut p,"MERGED KV (HEIGHT, ID)\n\njobs/42/assignee  legion\njobs/42/offline   ok\njobs/42/state     done","Menlo-Regular",kv_fs,C_INK,"left","top",
+        r_new(kv_rc.x+12,kv_rc.y+12,kv_rc.w-24,136),s+52,d-52,8,10)
+    add_text(mut p,"VIEW e0bb5fef2155\nEd25519 + BLAKE2b OK","Menlo-Bold",if ly.compact {13} else {14},C_MINT,"left","top",
+        r_new(kv_rc.x+12,kv_rc.y+158,kv_rc.w-24,56),s+104,d-104,6,10)
+    add_burst(mut p,301,(kv_rc.x+kv_rc.w/2).to_f64(),(kv_rc.y+168).to_f64(),C_MINT,"#FFFFFF",C_BLUE_GLOW,30,140,s+104,28)
+
+    // Bottom terminal above caption
+    let term_rc=r_new(px,dag_rc.y+dag_rc.h+16,pw,166)
+    add_terminal(mut p,term_rc,TermChrome {title:"CLI  /  MULTIWRITER KV & TIME-TRAVEL",badge:"0 LOCKS",accent:C_YELLOW,border:C_YELLOW_BORDER},
+        ["> portal batch put jobs/42/state queued put jobs/42/assignee legion",
+         "> portal get jobs/42/state --at 69010f01...   # queued",
+         "> portal ls jobs/42/  &&  portal diff 69010f01...",
+         "audit verified=31  VIEW e0bb5fef2155  (16.9x faster w/ checkpoint)"],
+        [C_INK,C_YELLOW,C_INK,C_MINT],s+16,d-16,24)
+
+    add_caption(mut p,ly,Caption {eyebrow:"03 / AUTO-MERGING DATABASE",headline:"Causal DAG. Auto-merging KV store.",
+        sub:"Every edit is Ed25519-signed. Offline writes converge deterministically.",accent:C_MINT},s+6,d-6)
+}
+
+// ── ACT 4 (f552..f708): Live folder sync (64 KiB block reuse) & --stdio API ─
+priv fn act4_files_api(mut p:Project,ly:Layout) {
+    let s:i64=552
+    let d:i64=156
+    add_marker(mut p,"act4_files_stdio",s)
+
+    let pw=if ly.compact {ly.sw-32} else {ly.sw-72}
+    let px=ly.sx+(ly.sw-pw)/2
+    let blk_rc=r_new(px,ly.sy+26,pw,224)
+    add_card(mut p,blk_rc,14,C_PANEL,C_MINT_BORDER,s,d,8,10)
+    add_text(mut p,"LIVE FOLDER SYNC  /  4 MiB FILE  ->  64 KiB BLOCK REUSE","Menlo-Bold",13,C_MINT,"left","center",
+        r_new(blk_rc.x+18,blk_rc.y+8,blk_rc.w-36,22),s,d,8,10)
+
+    // 16 sleek block tiles batched into ONE path (2 layers total instead of 32!) + 1 glowing changed block!
+    let pad=20
+    let gap=6
+    let tile_w=(blk_rc.w-pad*2-gap*15)/16
+    let tile_y=blk_rc.y+54
+    let tile_h:i64=54
+    let hot_x:f64=0.0
+    let hot_rc=r_new(blk_rc.x+pad,tile_y,tile_w,tile_h)
+    let tiles=std.bytes.Bytes.new()
+    for i in 0..16 {
+        let bx=blk_rc.x+pad+i.to_i64()*(tile_w+gap)
+        let rc=r_new(bx,tile_y,tile_w,tile_h)
+        if i>0 {tiles.push_str(",")}
+        tiles.push_str("[\"M\",${rc.x},${rc.y}],[\"L\",${rc.x+rc.w},${rc.y}],[\"L\",${rc.x+rc.w},${rc.y+rc.h}],[\"L\",${rc.x},${rc.y+rc.h}],[\"Z\"]")
+        if i==9 {
+            hot_x=(bx+tile_w/2).to_f64()
+            hot_rc=rc
+        }
+    }
+    let tcmds=tiles.to_str() ?? ""
+    add_path(mut p,tcmds,"",0.0,"#18202B","","",s,d,6,10,"normal")
+    add_path(mut p,tcmds,"#FFFFFF26",1.2,"","","",s,d,6,10,"normal")
+    add_card(mut p,hot_rc,5,C_MINT,"#FFFFFF",s+34,d-34,4,10)
+
+    // Streaming arc from changed block down to receiver badge
+    let rx_x=(blk_rc.x+blk_rc.w-190).to_f64()
+    let rx_y=(blk_rc.y+168).to_f64()
+    add_arc(mut p,hot_x,(tile_y+tile_h).to_f64(),hot_x,rx_y-6.0,rx_x-56.0,rx_y,rx_x,rx_y,
+        C_MINT,C_MINT_GLOW,3.5,s+42,d-42,22,0,0,2,10)
+    add_burst(mut p,401,rx_x,rx_y,C_MINT,"#FFFFFF",C_BLUE_GLOW,32,140,s+62,28)
+
+    add_text(mut p,"4-byte edit in 4 MiB  ->  63/64 blocks reused\nsent: 65,536 bytes (64 KiB) · BLAKE2b verified","Menlo-Regular",if ly.compact {13} else {14},C_INK,"left","top",
+        r_new(blk_rc.x+20,blk_rc.y+144,blk_rc.w-224,56),s+34,d-34,6,10)
+    add_card(mut p,r_new(blk_rc.x+blk_rc.w-190,blk_rc.y+144,166,48),10,"#0A1C19",C_MINT_BORDER,s+58,d-58,6,10)
+    add_text(mut p,"50 ms LAN","Menlo-Bold",18,C_MINT,"center","center",r_new(blk_rc.x+blk_rc.w-190,blk_rc.y+144,166,48),s+58,d-58,6,10)
+
+    let term_rc=r_new(px,blk_rc.y+blk_rc.h+18,pw,192)
+    add_terminal(mut p,term_rc,TermChrome {title:"LIVE FILES & AGENT PIPE API",badge:"0 LOCAL PORTS",accent:C_BLUE,border:"#5AB4FFAA"},
+        ["> portal share WORKER_KEY ./outbox --live",
+         "> portal sync  PLANNER_KEY ./input --live",
+         "SYNC files=1 bytes=65536 elapsed_ms=50 route=lan",
+         "> portal watch --stdio  # {\"id\":1,\"args\":[\"ls\",\"jobs/42/\"]}"],
+        [C_INK,C_INK,C_MINT,C_YELLOW],s+12,d-12,20)
+
+    add_caption(mut p,ly,Caption {eyebrow:"04 / LIVE SYNC & AGENT API",headline:"Live folders & piped JSON Lines.",
+        sub:"OS file watchers, 64 KiB block reuse, and an embedded stdio API.",accent:C_BLUE},s+6,d-6)
+}
+
+// ── ACT 5 (f708..f864): 10-host cross-OS fleet convergence & finale ─────────
+priv fn act5_fleet(mut p:Project,ly:Layout) {
+    let s:i64=708
+    let d:i64=TOTAL_FRAMES-s
+    add_marker(mut p,"act5_fleet",s)
+
+    let coords:[(f64,f64);10]=[
+        (28.0,-46.0),(20.0,-38.0),(32.0,-22.0),(36.0,22.0),(26.0,62.0),
+        (10.0,-16.0),(4.0,-8.0),(16.0,-6.0),(8.0,4.0),(-2.0,-18.0)
+    ]
+    let edges:[(u64,u64,bool);14]=[
+        (0,1,true),(5,6,true),(5,7,true),(7,8,true),(6,9,true),
+        (0,2,false),(2,3,false),(3,4,false),(2,5,false),(0,5,false),
+        (1,2,false),(2,4,false),(3,7,false),(4,8,false)
+    ]
+    // Batch LAN edges into 1 glowing path pair & WAN edges into 1 path pair (4 layers total!)
+    let lan_cmds=std.bytes.Bytes.new()
+    let wan_cmds=std.bytes.Bytes.new()
+    let lfirst=true
+    let wfirst=true
+    for ei in 0..14 {
+        let (u,v,is_lan)=edges[ei]
+        let (lat0,lon0)=coords[u]
+        let (lat1,lon1)=coords[v]
+        let (x0,y0,_)=project_pt(ly.gx,ly.gy,ly.gr,lat0,lon0)
+        let (x1,y1,_)=project_pt(ly.gx,ly.gy,ly.gr,lat1,lon1)
+        let mx=(x0+x1)*0.5
+        let my=(y0+y1)*0.5-(if is_lan {12.0} else {32.0})
+        let seg="[\"M\",${fmt_f1(x0)},${fmt_f1(y0)}],[\"C\",${fmt_f1(mx)},${fmt_f1(my)},${fmt_f1(mx)},${fmt_f1(my)},${fmt_f1(x1)},${fmt_f1(y1)}]"
+        if is_lan {
+            if !lfirst {lan_cmds.push_str(",")}
+            lan_cmds.push_str(seg)
+            lfirst=false
+        } else {
+            if !wfirst {wan_cmds.push_str(",")}
+            wan_cmds.push_str(seg)
+            wfirst=false
+        }
+    }
+    let te="[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":30,\"value\":100}]"
+    let wcs=wan_cmds.to_str() ?? ""
+    let lcs=lan_cmds.to_str() ?? ""
+    add_path(mut p,wcs,C_YELLOW_GLOW,7.0,"","",te,s+8,d-8,4,16,"add")
+    add_path(mut p,wcs,"#FFDA56CC",2.2,"","",te,s+8,d-8,4,16,"normal")
+    add_path(mut p,lcs,C_MINT_GLOW,9.0,"","",te,s+18,d-18,4,16,"add")
+    add_path(mut p,lcs,C_MINT,3.2,"","",te,s+18,d-18,4,16,"normal")
+
+    // Batch 10 node discs into 3 colored path layers (Red, Yellow, Mint/Blue)
+    let r_nodes=std.bytes.Bytes.new()
+    let y_nodes=std.bytes.Bytes.new()
+    let m_nodes=std.bytes.Bytes.new()
+    let (rx0,ry0,_)=project_pt(ly.gx,ly.gy,ly.gr,28.0,-46.0)
+    r_nodes.push_str(circle_cmds(rx0,ry0,10.0,10.0))
+    let yfirst=true
+    let mfirst=true
+    for i in 1..10 {
+        let (lat,lon)=coords[i]
+        let (px,py,_)=project_pt(ly.gx,ly.gy,ly.gr,lat,lon)
+        let rad=if i==2 || i==5 {9.0} else {7.5}
+        if i==5 || i==6 {
+            if !yfirst {y_nodes.push_str(",")}
+            y_nodes.push_str(circle_cmds(px,py,rad,rad))
+            yfirst=false
+        } else {
+            if !mfirst {m_nodes.push_str(",")}
+            m_nodes.push_str(circle_cmds(px,py,rad,rad))
+            mfirst=false
+        }
+    }
+    add_path(mut p,r_nodes.to_str() ?? "","",0.0,C_RED,"","",s+4,d-4,6,16,"normal")
+    add_path(mut p,y_nodes.to_str() ?? "","",0.0,C_YELLOW,"","",s+10,d-10,6,16,"normal")
+    add_path(mut p,m_nodes.to_str() ?? "","",0.0,C_MINT,"","",s+14,d-14,6,16,"normal")
+    add_burst(mut p,501,rx0,ry0,C_MINT,C_YELLOW,C_RED_GLOW,44,190,s+42,36)
+
+    // Verified fleet convergence summary card
+    let pw=if ly.compact {ly.sw-36} else {ly.sw-120}
+    let px=ly.sx+(ly.sw-pw)/2
+    let card=r_new(px,ly.sy+10,pw,152)
+    add_card(mut p,card,14,C_PANEL,C_MINT_BORDER,s+20,d-20,10,16)
+    add_text(mut p,"PORTAL  ·  WRITTEN IN BLOOD 0.0.28","Menlo-Bold",14,C_RED,"left","top",
+        r_new(card.x+20,card.y+14,card.w-40,22),s+22,d-22,8,16)
+    add_text(mut p,"10/10 HOSTS CONVERGED  ·  VIEW 61862a0fa65e","Menlo-Bold",if ly.compact {16} else {20},C_MINT,"left","top",
+        r_new(card.x+20,card.y+42,card.w-40,28),s+28,d-28,8,16)
+    add_text(mut p,"macOS ARM64 · Linux x64 · Linux ARM64 · Windows x64\n1.8 MB native binary · 4.1x lower RTT · 16.9x faster open","Menlo-Regular",if ly.compact {13} else {15},C_INK,"left","top",
+        r_new(card.x+20,card.y+80,card.w-40,58),s+34,d-34,8,16)
+
+    add_caption(mut p,ly,Caption {eyebrow:"05 / 10-HOST MESH VERIFIED",headline:"One KV store across every device.",
+        sub:"macOS, Linux, ARM64 and Windows. Auto LAN + direct WAN. Zero servers.",accent:C_MINT},s+8,d-8)
+}
+
+priv fn build_film(shape:str) -> Project {
+    let ly=layout_for(shape)
+    let p=project_new(ly.w,ly.h)
+    add_solid(mut p,C_BG,0,.None,0,TOTAL_FRAMES,0,0,"normal")
+    add_gradient(mut p,"#0E152266","#080A0D00",135,.None,0,TOTAL_FRAMES,0,0)
+    add_starfield(mut p)
+    add_globe(mut p,ly.gx,ly.gy,ly.gr)
+    act1_pairing(mut p,ly)
+    act2_holepunch(mut p,ly)
+    act3_dag_kv(mut p,ly)
+    act4_files_api(mut p,ly)
+    act5_fleet(mut p,ly)
+    p
+}

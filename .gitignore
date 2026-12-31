@@ -5,6 +5,7 @@ vendor/
 /peer.exe
 *.pdb
 *.dll
+*.jsonl
 .DS_Store
 
 /portal
@@ -16,5 +17,6 @@ vendor/
 /dev/holepunch/trial-*/
 /dev/metal/bin/
 /dev/media/target/
+/dev/video/out/
 /portal-media
 /portal-media.exe

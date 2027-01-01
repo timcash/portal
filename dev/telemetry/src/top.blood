@@ -177,7 +177,7 @@ priv fn collect_processes(mem_total_mb:u64) -> Vec<ProcInfo> needs {std.sys.Proc
         return Vec.new<ProcInfo>()
     }
     if std.os.windows() {
-        let ps_script=r"Get-Process | ForEach-Object { $c=0; if ($_.CPU) { $c=[math]::Round($_.CPU,1) }; $m=[math]::Round($_.WorkingSet64/1MB); Write-Output ($_.Id.ToString() + '|' + $c.ToString() + '|' + $m.ToString() + '|' + $_.ProcessName) }"
+        let ps_script=r"$t0=@{}; Get-Process | ForEach-Object { if ($_.CPU) { $t0[$_.Id]=$_.CPU } }; Start-Sleep -Milliseconds 250; Get-Process | ForEach-Object { $c=0.0; if ($_.CPU -and $t0.ContainsKey($_.Id)) { $d=$_.CPU-$t0[$_.Id]; if ($d -gt 0) { $c=[math]::Round($d*400.0,1) } }; $m=[math]::Round($_.WorkingSet64/1MB); Write-Output ($_.Id.ToString() + '|' + $c.ToString() + '|' + $m.ToString() + '|' + $_.ProcessName) }"
         let (ok,out)=run_cmd("powershell",["-NoProfile","-Command",ps_script])
         if ok {return parse_win_proc_lines(out,mem_total_mb)}
         return Vec.new<ProcInfo>()

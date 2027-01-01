@@ -22,8 +22,6 @@ priv const C_BLUE:str="#5AB4FF"
 priv const C_BLUE_GLOW:str="#5AB4FF44"
 priv const C_INK:str="#F4F6FA"
 priv const C_MUTED:str="#9AA4B2"
-priv const C_DIM:str="#596373"
-priv const C_LINE:str="#FFFFFF24"
 
 @derive(Copy)
 priv struct Rect { x:i64, y:i64, w:i64, h:i64 }

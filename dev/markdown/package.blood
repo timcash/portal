@@ -1,0 +1,7 @@
+Package {
+    name: "portal_markdown"
+    src: "src"
+    entry: "markdown.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    toolchain: "0.0.30"
+}

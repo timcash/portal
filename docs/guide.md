@@ -346,7 +346,7 @@ journalctl --user -u portal-relay.service -n 10
 
 Restart only the Portal unit after updating the pins. Stop and disable with `systemctl --user disable --now portal-relay.service`. Check that the user manager persists after logout if continuous operation is needed.
 
-## Run as a boot service and manage A/B plugins
+## Run as a boot service and manage KV-driven A/B plugins
 
 Register the room worker with your operating system so Portal restarts on reboot or crash:
 
@@ -357,29 +357,86 @@ portal service restart [NAME]
 portal service uninstall [NAME]
 ```
 
-Portal can also supervise plugins (such as `video`, backed by end-to-end QUIC `portal-media`) from a signed plugin index with automatic A/B updates and crash rollback:
+Portal stores **all** plugin configuration in replicated Portal KV — there is no `.portal/plugins.json` file. Every room can define a **default set of plugins** asked of new and existing hosts (`plugins/defaults/<name>`), plus **per-host desired state and overrides** (`plugins/desired/@<host>/<name>`):
 
 ```sh
-# Point this workspace at a signed plugin index
-portal plugin init https://example.com/plugins-index.json --signing-key SIGNER_PORTAL_ID --interval 300
+# 1. Initialize a room with the official signed plugin index + default telemetry plugin
+portal init --defaults
+# Or configure an existing room (omit URL to use the official signed latest index + defaults)
+portal plugin init
+portal plugin init https://example.com/plugins-index.json --signing-key SIGNER_PORTAL_ID --interval 60
 portal plugin index
 
-# Install and test a plugin into slot A (verifies Ed25519 signature, SHA-256 and --self-check)
+# 2. Manage the room's default plugin set (loaded automatically by every host joining the room)
+portal plugin defaults
+portal plugin default add telemetry run --interval auto
+portal plugin default remove telemetry
+
+# 3. Customize desired state for a specific host (overrides or extends room defaults on that host only)
+portal plugin enable video --host build-1 send RECEIVER_KEY
+portal plugin disable telemetry --host build-1
+portal plugin unset telemetry --host build-1   # Revert build-1 back to the room default
+
+# 4. Inspect, manually install, test, update, rollback, or sign an index
+portal plugin status
 portal plugin install video
 portal plugin run video --self-check
-
-# Keep a plugin running under `portal watch` / `portal service` with automatic A/B updates
-portal plugin enable video [ARGS...]
-portal plugin status
 portal plugin update [NAME]
 portal plugin rollback NAME
-portal plugin disable NAME
-
-# Sign a plugin index with this directory's Portal identity (.peer-seed)
 portal plugin sign plugins-index.json
 ```
 
-Each plugin maintains two slots (`.portal/plugins/<name>/slots/{a,b}` plus `state.json`). Updates stage into the inactive slot, verify the optional Ed25519 index signature, SHA-256 digest and `<binary> --self-check`, then flip the active slot with `pending: true`. While `portal watch run` supervises the plugin, staying healthy promotes the new slot (`pending: false`); crashing early automatically rolls back to the previous slot and records `failed_sha256` to prevent crash loops.
+Each plugin maintains two local slots (`.portal/plugins/<name>/slots/{a,b}` plus `state.json`). Under `portal watch` / `portal service`, updates stage into the inactive slot, verify the Ed25519 index signature, SHA-256 digest and `<binary> --self-check`, then flip the active slot with `pending: true`. Staying healthy promotes the new slot (`pending: false`); crashing early automatically rolls back to the previous slot and records `failed_sha256` to prevent crash loops. All lifecycle transitions (`installed`, `started`, `promoted`, `rolled-back`, `exited`, `error`) are emitted to the built-in `logs` feed.
+
+## Built-in mesh logs (`portal logs`), TUI (`portal tui`), and lazy `portal top`
+
+`portal logs` is built directly into the core `portal` binary and backed by Portal's rolling sparse signed `logs` feed (1 h default retention, 30 s hot tail, lazy backfill, automatic secret redaction, **0** Autobase KV/room log growth):
+
+```sh
+portal logs query --since 10m --app plugin
+portal logs tail --host build-1 --level warn
+portal logs query --grep timeout -i --json
+portal logs emit app info "deployment healthy"
+portal logs pull --since 1h
+portal logs local [PLUGIN_NAME [-n LINES]]
+```
+
+Inspect the entire room interactively with the pure-Blood 7-tab terminal dashboard:
+
+```sh
+portal tui                    # Tabs: 1 Overview (fleet telemetry), 2 Peers, 3 KV, 4 Chat, 5 Feeds, 6 Plugins, 7 Logs
+portal tui --once --tab logs  # Single non-interactive snapshot
+```
+
+Request an on-demand OS & process snapshot (`p50`/`p95` CPU & RAM, PID, executable basename only — never full argv) from any host running the `telemetry` plugin without background process-table polling:
+
+```sh
+portal top --host build-1 --sort cpu --limit 10
+portal top --host vm-eu --sort mem --limit 15
+```
+
+## Collaborative Markdown editing (`markdown` plugin · Fugue CRDT)
+
+The signed `markdown` plugin (`portal-markdown`, pure Blood implementing the [Fugue List CRDT, arXiv:2305.00583](https://arxiv.org/abs/2305.00583)) lets every writer in a Portal room edit shared Markdown documents asynchronously (including offline) or live from any text editor with **maximal non-interleaving** and deterministic conflict resolution:
+
+```sh
+# Enable as a room default (every host loads it automatically from KV) or install locally
+portal plugin install markdown
+portal plugin run markdown --self-check
+
+# Create and collaboratively edit a shared Markdown doc over Portal's signed log (md-<doc>)
+portal plugin run markdown create notes --text "# Fleet Notes\n\n## Updates\n"
+portal plugin run markdown append notes "- rosie: online"
+portal plugin run markdown insert notes --at 24 "- build-1: RTX 5090 ready\n"
+portal plugin run markdown edit notes --replace "# Fleet Notes" --with "# Fleet Notes (Live)"
+portal plugin run markdown cat notes
+portal plugin run markdown status notes
+
+# Live bidirectional `.md` file sync — edit `notes.md` in any editor while peers edit concurrently!
+portal plugin run markdown sync notes ./notes.md
+```
+
+Each edit produces surgical line-LCS + scalar-diff Fugue tree operations stored as signed `portal core append md-<doc>` events. Concurrent insertions at the exact same position form disjoint subtrees ordered deterministically by `(replica, counter)`, so passages never interleave and every peer converges to the exact same document hash regardless of delivery order or offline duration.
 
 ## Rolling sparse append-only feeds (`portal feed`)
 

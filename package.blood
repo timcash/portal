@@ -4,10 +4,25 @@ Package {
     entry: "portal.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
     ffi: Ffi {
-        macos: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","c++"], frameworks: ["CoreFoundation","CoreServices","IOKit","Security"] }
-        linux: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht","udx","sodium","uv","peer_cpp","m","pthread","dl","rt"] }
-        windows: Link { lib_dirs: ["vendor/lib"], libs: ["hyperdht_static", "udx", "libsodium", "libuv", "bcrypt", "crypt32", "vcruntime", "msvcprt", "ws2_32", "iphlpapi", "userenv", "advapi32", "psapi", "shell32", "ole32", "dbghelp", "user32"] }
+        links: [
+            Link {
+                target: "macos"
+                libs: ["hyperdht", "udx", "sodium", "uv", "c++"]
+                lib_dirs: ["vendor/lib"]
+                frameworks: ["CoreFoundation", "CoreServices", "IOKit", "Security"]
+            }
+            Link {
+                target: "linux"
+                libs: ["hyperdht", "udx", "sodium", "uv", "peer_cpp", "m", "pthread", "dl", "rt"]
+                lib_dirs: ["vendor/lib"]
+            }
+            Link {
+                target: "windows"
+                libs: ["hyperdht_static", "udx", "libsodium", "libuv", "bcrypt", "crypt32", "vcruntime", "msvcprt", "synchronization", "legacy_stdio_definitions", "ws2_32", "iphlpapi", "userenv", "advapi32", "psapi", "shell32", "ole32", "dbghelp", "user32"]
+                lib_dirs: ["vendor/lib"]
+            }
+        ]
         symbols: ["hyperdht_*","uv_*","peer_*","calloc","free","memcpy","memcmp","crypto_box_keypair","crypto_box_easy","crypto_box_open_easy","crypto_sign_detached","crypto_sign_verify_detached","crypto_generichash","crypto_generichash_statebytes","crypto_generichash_init","crypto_generichash_update","crypto_generichash_final","crypto_hash_sha256","sodium_memzero","sodium_memcmp","randombytes_buf"]
     }
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

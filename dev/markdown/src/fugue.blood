@@ -1,0 +1,606 @@
+namespace markdown
+
+// Fugue List CRDT (Kleppmann & Weidner, arXiv:2305.00583 — "The Art of the Fugue:
+// Minimizing Interleaving in Collaborative Text Editing") in pure Blood 0.0.30.
+//
+// Core invariant (Algorithm 1):
+//   - Nodes form a tree rooted at ROOT=("", 0). Every node has left_children
+//     (ordered BEFORE the node) and right_children (ordered AFTER the node),
+//     each sorted deterministically by NodeId (replica, counter).
+//   - To insert between `left_origin` and `right_origin`:
+//       * If `left_origin` has no right children: attach as a Right child of `left_origin`.
+//       * Otherwise: attach as a Left child of the next node in tree order after
+//         `left_origin` (which is the leftmost descendant of `left_origin`'s first
+//         right child, and therefore has no left children).
+//   - Concurrent passages inserted at the same position form disjoint subtrees
+//     under the same parent, sorted by NodeId -> ZERO interleaving!
+//   - Deletes are idempotent tombstones (supporting out-of-order delete-before-insert).
+
+priv const ROOT_KEY:str=":0"
+
+@derive(std.Json,std.Eq)
+priv struct NodeId {
+    r:str,
+    c:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct DelSpan {
+    r:str,
+    c:u64,
+    n:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct WireOp {
+    op:str,
+    r:str="",
+    c:u64=0,
+    pr:str="",
+    pc:u64=0,
+    side:str="R",
+    text:str="",
+    spans:Vec<DelSpan>=[]
+}
+
+@derive(std.Json,std.Eq)
+priv struct OpBatch {
+    v:u64=1,
+    host:str,
+    ts:u64,
+    ops:Vec<WireOp>
+}
+
+priv struct FugueNode {
+    id:NodeId,
+    val:str,
+    deleted:bool,
+    left:Vec<u64>,
+    right:Vec<u64>
+}
+
+priv struct FugueDoc {
+    nodes:Vec<FugueNode>,
+    by_id:Map<str,u64>,
+    max_c:Map<str,u64>,
+    tombstones:Map<str,bool>,
+    pending:Vec<WireOp>,
+    applied_ops:u64,
+    contributors:Map<str,u64>
+}
+
+priv fn node_key(r:str,c:u64) -> str {
+    "$r:$c"
+}
+
+priv fn id_key(id:NodeId) -> str {
+    node_key(id.r,id.c)
+}
+
+priv fn cmp_node_id(a:NodeId,b:NodeId) -> Ordering {
+    let rc=std.text.cmp(a.r,b.r)
+    if rc!=Ordering.Equal {return rc}
+    a.c.cmp(b.c)
+}
+
+priv fn fugue_new() -> FugueDoc {
+    let nodes=Vec.new<FugueNode>()
+    nodes.push(FugueNode {
+        id:NodeId {r:"",c:0},
+        val:"",
+        deleted:true,
+        left:Vec.new<u64>(),
+        right:Vec.new<u64>()
+    })
+    let by_id=Map.new<str,u64>()
+    by_id.insert(ROOT_KEY.clone(),0)
+    FugueDoc {
+        nodes,
+        by_id,
+        max_c:Map.new<str,u64>(),
+        tombstones:Map.new<str,bool>(),
+        pending:Vec.new<WireOp>(),
+        applied_ops:0,
+        contributors:Map.new<str,u64>()
+    }
+}
+
+priv fn clone_wire_op(op:WireOp) -> WireOp {
+    let sp=Vec.new<DelSpan>()
+    for s in op.spans {
+        sp.push(DelSpan {r:s.r.clone(),c:s.c,n:s.n})
+    }
+    WireOp {
+        op:op.op.clone(),r:op.r.clone(),c:op.c,
+        pr:op.pr.clone(),pc:op.pc,side:op.side.clone(),
+        text:op.text.clone(),spans:sp
+    }
+}
+
+priv fn split_scalars(s:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    for ch in s.chars() {
+        out.push(std.text.from_scalar(ch))
+    }
+    out
+}
+
+priv fn next_counter(doc:FugueDoc,replica:str) -> u64 {
+    match doc.max_c.lookup(replica) {
+        .Some(v)=>v+1,
+        .None=>1
+    }
+}
+
+priv fn record_counter(mut doc:FugueDoc,replica:str,c:u64) {
+    let cur=match doc.max_c.lookup(replica) {
+        .Some(v)=>v,
+        .None=>0
+    }
+    if c>cur {doc.max_c.insert(replica.clone(),c)}
+}
+
+priv fn insert_child_sorted(mut doc:FugueDoc,parent_idx:u64,side:str,child_idx:u64) {
+    let cid=NodeId {r:doc.nodes[child_idx].id.r.clone(),c:doc.nodes[child_idx].id.c}
+    let list_len=if side=="L" {doc.nodes[parent_idx].left.len()} else {doc.nodes[parent_idx].right.len()}
+    let pos=list_len
+    for i in 0..list_len {
+        let existing_idx=if side=="L" {doc.nodes[parent_idx].left[i]} else {doc.nodes[parent_idx].right[i]}
+        let eid=doc.nodes[existing_idx].id
+        if cmp_node_id(cid,eid)==Ordering.Less {
+            pos=i
+            break
+        }
+    }
+    if side=="L" {
+        let _=try {doc.nodes[parent_idx].left.insert(pos,child_idx)?;true} catch {std.NotFound {..}=>false}
+    } else {
+        let _=try {doc.nodes[parent_idx].right.insert(pos,child_idx)?;true} catch {std.NotFound {..}=>false}
+    }
+}
+
+priv fn attach_one_node(mut doc:FugueDoc,id:NodeId,parent_idx:u64,side:str,val:str) -> u64 {
+    let k=id_key(id)
+    if doc.by_id.lookup(k) is .Some(existing) {
+        return existing
+    }
+    let dead=doc.tombstones.lookup(k) ?? false
+    if dead {let _=doc.tombstones.remove(k)}
+    let idx=doc.nodes.len()
+    doc.nodes.push(FugueNode {
+        id:NodeId {r:id.r.clone(),c:id.c},
+        val:val.clone(),
+        deleted:dead,
+        left:Vec.new<u64>(),
+        right:Vec.new<u64>()
+    })
+    doc.by_id.insert(k,idx)
+    record_counter(mut doc,id.r,id.c)
+    insert_child_sorted(mut doc,parent_idx,side,idx)
+    idx
+}
+
+// Iterative in-order traversal (safe for arbitrarily large documents — zero recursion depth limit).
+priv fn traverse_all(doc:FugueDoc) -> Vec<u64> {
+    let out=Vec.new<u64>()
+    // Stack entries: (node_idx, phase) where phase=0 means visit left, phase=1 means emit + visit right.
+    let stack_node=Vec.new<u64>()
+    let stack_phase=Vec.new<u8>()
+    stack_node.push(0)
+    stack_phase.push(0)
+    while !stack_node.is_empty() {
+        let ni=stack_node.pop() ?? break
+        let ph=stack_phase.pop() ?? break
+        if ph==0 {
+            stack_node.push(ni)
+            stack_phase.push(1)
+            let lc=doc.nodes[ni].left
+            let j=lc.len()
+            while j>0 {
+                j-=1
+                stack_node.push(lc[j])
+                stack_phase.push(0)
+            }
+        } else {
+            out.push(ni)
+            let rc=doc.nodes[ni].right
+            let j=rc.len()
+            while j>0 {
+                j-=1
+                stack_node.push(rc[j])
+                stack_phase.push(0)
+            }
+        }
+    }
+    out
+}
+
+priv fn fugue_render(doc:FugueDoc) -> str {
+    let order=traverse_all(doc)
+    let out=std.bytes.Bytes.new()
+    for idx in order {
+        if idx!=0 && !doc.nodes[idx].deleted {
+            out.push_str(doc.nodes[idx].val)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fugue_visible_nodes(doc:FugueDoc) -> Vec<u64> {
+    let order=traverse_all(doc)
+    let vis=Vec.new<u64>()
+    for idx in order {
+        if idx!=0 && !doc.nodes[idx].deleted {vis.push(idx)}
+    }
+    vis
+}
+
+priv fn fugue_visible_len(doc:FugueDoc) -> u64 {
+    fugue_visible_nodes(doc).len()
+}
+
+// Apply a single WireOp to the Fugue tree. Returns true if applied immediately,
+// false if buffered waiting for its causal parent.
+priv fn try_apply_op(mut doc:FugueDoc,op:WireOp) -> bool {
+    if op.op=="del" {
+        for sp in op.spans {
+            for k in 0..sp.n {
+                let key=node_key(sp.r,sp.c+k)
+                match doc.by_id.lookup(key) {
+                    .Some(idx)=>{doc.nodes[idx].deleted=true},
+                    .None=>{doc.tombstones.insert(key,true)}
+                }
+            }
+        }
+        doc.applied_ops+=1
+        return true
+    }
+    if op.op=="ins" {
+        if op.r.is_empty() || op.text.is_empty() {return true}
+        let pk=node_key(op.pr,op.pc)
+        let parent_idx=match doc.by_id.lookup(pk) {
+            .Some(i)=>i,
+            .None=>return false
+        }
+        let chars=split_scalars(op.text)
+        let cur_parent=parent_idx
+        let cur_side=if op.side=="L" {"L"} else {"R"}
+        for k in 0..chars.len() {
+            let nid=NodeId {r:op.r.clone(),c:op.c+k}
+            let added=attach_one_node(mut doc,nid,cur_parent,cur_side,chars[k])
+            cur_parent=added
+            cur_side="R"
+        }
+        doc.applied_ops+=1
+        return true
+    }
+    true
+}
+
+priv fn fugue_apply_op(mut doc:FugueDoc,op:WireOp) {
+    if !try_apply_op(mut doc,op) {
+        doc.pending.push(clone_wire_op(op))
+        return
+    }
+    // Drain any previously buffered out-of-order ops whose parent has now arrived.
+    let progress=true
+    while progress && !doc.pending.is_empty() {
+        progress=false
+        let still=Vec.new<WireOp>()
+        for p in doc.pending {
+            if try_apply_op(mut doc,p) {
+                progress=true
+            } else {
+                still.push(clone_wire_op(p))
+            }
+        }
+        doc.pending=still
+    }
+}
+
+priv fn fugue_apply_batch(mut doc:FugueDoc,batch:OpBatch) {
+    if !batch.host.is_empty() {
+        let prev=doc.contributors.lookup(batch.host) ?? 0
+        doc.contributors.insert(batch.host.clone(),prev+1)
+    }
+    for op in batch.ops {
+        fugue_apply_op(mut doc,op)
+    }
+}
+
+// Local Fugue insertion at visible character index `vis_idx` (Algorithm 1 of arXiv:2305.00583).
+// Splits very long insertions into <= 1200-char chunks so each Portal event stays well under 4096 B.
+priv fn fugue_local_insert(mut doc:FugueDoc,replica:str,vis_idx:u64,text:str) -> Vec<WireOp> {
+    let ops=Vec.new<WireOp>()
+    let scalars=split_scalars(text)
+    if scalars.is_empty() {return ops}
+    let cur_vis=vis_idx
+    let offset:u64=0
+    while offset<scalars.len() {
+        let chunk_end=std.num.min(offset+1000,scalars.len())
+        let chunk_buf=std.bytes.Bytes.new()
+        for j in offset..chunk_end {chunk_buf.push_str(scalars[j])}
+        let chunk_str=chunk_buf.to_str() ?? ""
+
+        let order=traverse_all(doc)
+        let vis=Vec.new<u64>()
+        let pos_in_order=Map.new<u64,u64>()
+        for oi in 0..order.len() {
+            let ni=order[oi]
+            pos_in_order.insert(ni,oi)
+            if ni!=0 && !doc.nodes[ni].deleted {vis.push(ni)}
+        }
+        let clamped=std.num.min(cur_vis,vis.len())
+        let left_node:u64=if clamped==0 {0} else {vis[clamped-1]}
+
+        let pr=""
+        let pc:u64=0
+        let side="R"
+        if doc.nodes[left_node].right.is_empty() {
+            pr=doc.nodes[left_node].id.r.clone()
+            pc=doc.nodes[left_node].id.c
+            side="R"
+        } else {
+            // Left origin already has right children -> attach as Left child of the
+            // immediate next node in full tree order (leftmost descendant of right[0]).
+            let lo_pos=pos_in_order.lookup(left_node) ?? 0
+            let next_node=order[lo_pos+1]
+            pr=doc.nodes[next_node].id.r.clone()
+            pc=doc.nodes[next_node].id.c
+            side="L"
+        }
+        let c=next_counter(doc,replica)
+        let wop=WireOp {
+            op:"ins",r:replica.clone(),c,pr,pc,side,text:chunk_str,spans:Vec.new<DelSpan>()
+        }
+        fugue_apply_op(mut doc,wop)
+        ops.push(wop)
+        cur_vis+=(chunk_end-offset)
+        offset=chunk_end
+    }
+    ops
+}
+
+// Local Fugue deletion of `count` visible characters starting at `vis_idx`.
+priv fn fugue_local_delete(mut doc:FugueDoc,vis_idx:u64,count:u64) -> std.Option<WireOp> {
+    if count==0 {return .None}
+    let vis=fugue_visible_nodes(doc)
+    if vis_idx>=vis.len() {return .None}
+    let end=std.num.min(vis_idx+count,vis.len())
+    let spans=Vec.new<DelSpan>()
+    for i in vis_idx..end {
+        let nid=doc.nodes[vis[i]].id
+        let merged=false
+        if !spans.is_empty() {
+            let last_i=spans.len()-1
+            if spans[last_i].r==nid.r && spans[last_i].c+spans[last_i].n==nid.c {
+                spans[last_i].n+=1
+                merged=true
+            }
+        }
+        if !merged {
+            spans.push(DelSpan {r:nid.r.clone(),c:nid.c,n:1})
+        }
+    }
+    if spans.is_empty() {return .None}
+    let wop=WireOp {op:"del",spans}
+    fugue_apply_op(mut doc,wop)
+    .Some(wop)
+}
+
+// Split a document into lines preserving each trailing '\n' so joining reproduces the exact text.
+priv fn split_lines_keep_nl(s:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    if s.is_empty() {return out}
+    let cur=std.bytes.Bytes.new()
+    for ch in s.chars() {
+        cur.push_str(std.text.from_scalar(ch))
+        if ch==10 {
+            out.push(cur.to_str() ?? "")
+            cur=std.bytes.Bytes.new()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn scalar_len(s:str) -> u64 {
+    let n:u64=0
+    for _ in s.chars() {n+=1}
+    n
+}
+
+// Translate a change from current `doc` text to `new_text` into surgical Fugue ops.
+// Uses line-level LCS so edits to disjoint sections of a Markdown document NEVER
+// delete untouched lines in between, then scalar prefix/suffix diff within each hunk!
+priv fn fugue_diff_to_ops(mut doc:FugueDoc,replica:str,new_text:str) -> Vec<WireOp> {
+    let old_text=fugue_render(doc)
+    let ops=Vec.new<WireOp>()
+    if old_text==new_text {return ops}
+
+    let old_lines=split_lines_keep_nl(old_text)
+    let new_lines=split_lines_keep_nl(new_text)
+
+    // Trim common leading & trailing lines first for O(changed) LCS table.
+    let pre:u64=0
+    let max_pre=std.num.min(old_lines.len(),new_lines.len())
+    while pre<max_pre && old_lines[pre]==new_lines[pre] {pre+=1}
+
+    let suf:u64=0
+    let max_suf=std.num.min(old_lines.len()-pre,new_lines.len()-pre)
+    while suf<max_suf && old_lines[old_lines.len()-1-suf]==new_lines[new_lines.len()-1-suf] {suf+=1}
+
+    let base_offset:u64=0
+    for i in 0..pre {base_offset+=scalar_len(old_lines[i])}
+
+    let om=old_lines.len()-pre-suf
+    let nm=new_lines.len()-pre-suf
+
+    // If the changed middle region is small enough for LCS (<= 200 lines each), compute exact line LCS
+    // so multi-hunk edits produce independent surgical ops. Otherwise fall back to single-hunk scalar diff.
+    if om<=200 && nm<=200 && (om>1 || nm>1) {
+        let cols=nm+1
+        let dp=Vec.filled<u64>((om+1)*cols,0)
+        let i=om
+        while i>0 {
+            i-=1
+            let j=nm
+            while j>0 {
+                j-=1
+                if old_lines[pre+i]==new_lines[pre+j] {
+                    dp[i*cols+j]=dp[(i+1)*cols+(j+1)]+1
+                } else {
+                    let a=dp[(i+1)*cols+j]
+                    let b=dp[i*cols+(j+1)]
+                    dp[i*cols+j]=if a>=b {a} else {b}
+                }
+            }
+        }
+        // Walk LCS to emit per-hunk scalar diffs while tracking the live visible offset
+        let oi:u64=0
+        let ni:u64=0
+        let cur_pos=base_offset
+        while oi<om || ni<nm {
+            if oi<om && ni<nm && old_lines[pre+oi]==new_lines[pre+ni] {
+                cur_pos+=scalar_len(old_lines[pre+oi])
+                oi+=1
+                ni+=1
+                continue
+            }
+            // Accumulate contiguous changed hunk until the next matching line
+            let old_hunk=std.bytes.Bytes.new()
+            let new_hunk=std.bytes.Bytes.new()
+            while oi<om || ni<nm {
+                if oi<om && ni<nm && old_lines[pre+oi]==new_lines[pre+ni] {break}
+                if oi<om && (ni==nm || dp[(oi+1)*cols+ni]>=dp[oi*cols+(ni+1)]) {
+                    old_hunk.push_str(old_lines[pre+oi])
+                    oi+=1
+                } else if ni<nm {
+                    new_hunk.push_str(new_lines[pre+ni])
+                    ni+=1
+                }
+            }
+            let oh=old_hunk.to_str() ?? ""
+            let nh=new_hunk.to_str() ?? ""
+            let hunk_ops=apply_scalar_hunk(mut doc,replica,cur_pos,oh,nh)
+            for hop in hunk_ops {ops.push(clone_wire_op(hop))}
+            cur_pos+=scalar_len(nh)
+        }
+        return ops
+    }
+
+    // Single hunk scalar prefix/suffix diff
+    let oh_buf=std.bytes.Bytes.new()
+    for i in pre..(old_lines.len()-suf) {oh_buf.push_str(old_lines[i])}
+    let nh_buf=std.bytes.Bytes.new()
+    for i in pre..(new_lines.len()-suf) {nh_buf.push_str(new_lines[i])}
+    apply_scalar_hunk(mut doc,replica,base_offset,oh_buf.to_str() ?? "",nh_buf.to_str() ?? "")
+}
+
+priv fn apply_scalar_hunk(mut doc:FugueDoc,replica:str,hunk_offset:u64,old_h:str,new_h:str) -> Vec<WireOp> {
+    let ops=Vec.new<WireOp>()
+    let oa=split_scalars(old_h)
+    let na=split_scalars(new_h)
+    let p:u64=0
+    let mp=std.num.min(oa.len(),na.len())
+    while p<mp && oa[p]==na[p] {p+=1}
+    let s:u64=0
+    let ms=std.num.min(oa.len()-p,na.len()-p)
+    while s<ms && oa[oa.len()-1-s]==na[na.len()-1-s] {s+=1}
+
+    let del_len=oa.len()-p-s
+    if del_len>0 {
+        if fugue_local_delete(mut doc,hunk_offset+p,del_len) is .Some(dop) {
+            ops.push(dop)
+        }
+    }
+    let ins_len=na.len()-p-s
+    if ins_len>0 {
+        let ibuf=std.bytes.Bytes.new()
+        for j in p..(na.len()-s) {ibuf.push_str(na[j])}
+        let iops=fugue_local_insert(mut doc,replica,hunk_offset+p,ibuf.to_str() ?? "")
+        for iop in iops {ops.push(clone_wire_op(iop))}
+    }
+    ops
+}
+
+// Fast FNV-1a 64-bit hex fingerprint of document content for convergence checks.
+priv fn content_fingerprint(s:str) -> str {
+    let h:u64=14695981039346656037
+    for b in std.bytes.of_str(s) {
+        h=h^b.to_u64()
+        h=h.wrapping_mul(1099511628211)
+    }
+    let hex_chars="0123456789abcdef"
+    let out=std.bytes.Bytes.with_capacity(16)
+    let shift:u64=60
+    for _ in 0..16 {
+        let nib=((h>>shift)&15)
+        out.push_byte(hex_chars.byte(nib))
+        if shift>=4 {shift-=4}
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+// Built-in self-check proving Fugue maximal non-interleaving + multi-order convergence.
+priv fn run_fugue_self_check() -> std.Result<str,str> {
+    // 1. Create base Markdown doc
+    let base=fugue_new()
+    let init_ops=fugue_local_insert(mut base,"init",0,"# Fleet Notes\n\n## Status\n")
+    // 2. Three concurrent peers edit the EXACT SAME insertion point (after "## Status\n")
+    let a=fugue_new()
+    let b=fugue_new()
+    let c=fugue_new()
+    for op in init_ops {
+        fugue_apply_op(mut a,op)
+        fugue_apply_op(mut b,op)
+        fugue_apply_op(mut c,op)
+    }
+    let pos=fugue_visible_len(a)
+    let ops_a=fugue_local_insert(mut a,"alice",pos,"- alice: GPU online\n")
+    let ops_b=fugue_local_insert(mut b,"bob",pos,"- bob: mesh synced\n")
+    let ops_c=fugue_local_insert(mut c,"carol",pos,"- carol: logs live\n")
+
+    // Merge in two different permutations -> MUST converge identically with ZERO interleaving!
+    let m1=fugue_new()
+    for op in init_ops {fugue_apply_op(mut m1,op)}
+    for op in ops_a {fugue_apply_op(mut m1,op)}
+    for op in ops_b {fugue_apply_op(mut m1,op)}
+    for op in ops_c {fugue_apply_op(mut m1,op)}
+
+    let m2=fugue_new()
+    // Out-of-order: apply c, b, a BEFORE init_ops to prove causal pending buffer!
+    for op in ops_c {fugue_apply_op(mut m2,op)}
+    for op in ops_b {fugue_apply_op(mut m2,op)}
+    for op in ops_a {fugue_apply_op(mut m2,op)}
+    for op in init_ops {fugue_apply_op(mut m2,op)}
+
+    let t1=fugue_render(m1)
+    let t2=fugue_render(m2)
+    if t1!=t2 {return .Err("Fugue replicas diverged")}
+    let expected="# Fleet Notes\n\n## Status\n- alice: GPU online\n- bob: mesh synced\n- carol: logs live\n"
+    if t1!=expected {return .Err("Fugue interleaving detected: got '$t1'")}
+
+    // 3. Backward insertion non-interleaving (character-by-character prepend at index 0)
+    let d1=fugue_new()
+    let d2=fugue_new()
+    let o0=fugue_local_insert(mut d1,"r0",0,"END")
+    for op in o0 {fugue_apply_op(mut d2,op)}
+    // Replica A prepends "AB" right-to-left ('B' at 0, then 'A' at 0)
+    let a1=fugue_local_insert(mut d1,"alice",0,"B")
+    let a2=fugue_local_insert(mut d1,"alice",0,"A")
+    // Replica B concurrently prepends "XY" right-to-left ('Y' at 0, then 'X' at 0)
+    let b1=fugue_local_insert(mut d2,"bob",0,"Y")
+    let b2=fugue_local_insert(mut d2,"bob",0,"X")
+    for op in b1 {fugue_apply_op(mut d1,op)}
+    for op in b2 {fugue_apply_op(mut d1,op)}
+    for op in a1 {fugue_apply_op(mut d2,op)}
+    for op in a2 {fugue_apply_op(mut d2,op)}
+    let bt1=fugue_render(d1)
+    let bt2=fugue_render(d2)
+    if bt1!=bt2 || bt1!="ABXYEND" {return .Err("Fugue backward non-interleaving failed: '$bt1' vs '$bt2'")}
+
+    .Ok("OK portal-markdown fugue_crdt=arXiv:2305.00583 non_interleaving=forward+backward hash=${content_fingerprint(t1)}")
+}

@@ -69,3 +69,28 @@ The following commands require the [configured test hosts and matching platform 
 In a separate test of the LAN-aware build, the Mac and Steam Deck both reported `lan` on the initial sync and again after restarting the worker. The US cloud host, Jetson 9 and two Windows hosts reported `direct` at both ends. Each pair independently verified the same 2,058 events within its room. The US host also failed a deliberate `--require-lan` check, as expected for a remote connection.
 
 The route check compares the peer address selected by HyperDHT with the device’s IPv4 interfaces and subnet masks when the stream opens. It does not measure the physical path of every packet or test internet-free discovery. See [the test setup](development.md#checkpoint-tests-on-real-peers) to repeat it.
+
+## Blood 0.0.30 end-to-end & Holepunch comparison (Apple silicon Mac)
+
+Measured on Blood `0.0.30` (`portal` executable `2.1 MB`, `portal-markdown` `507 KB`) against the upstream Holepunch stack (Autobase, Hyperbee, Hypercore, Corestore, Hyperswarm):
+
+### Portal vs Holepunch (`./portal-dev compare --rounds 2 --messages 128 --probes 12 --kv-probes 12`)
+
+| Target | Engine | Rounds | Chat p50 / p95 ms | KV p50 / p95 ms | Confirmed messages/s |
+|---|---|---:|---:|---:|---:|
+| local | **Portal** | 2 | **6 / 14** | **9 / 15** | **1,080** |
+| local | Holepunch | 2 | 24 / 34 | 17 / 24 | 300 |
+
+### Local KV (`./portal-dev compare --local-kv`, 512 keys, 3 rounds)
+
+| Engine | Insert (ms) | Overwrite (ms) | Reopen & read 512 keys (ms) |
+|---|---:|---:|---:|
+| **Portal** | 569 – 822 | 520 – 694 | **23.4 – 35.2** |
+| Autobase | 1,264 – 1,490 | 1,333 – 1,726 | 60.3 – 71.2 |
+| Hyperbee (single-writer) | 215 – 253 | 155 – 228 | 47.2 – 80.2 |
+
+### Storage, Live P2P, and 24-Writer Chord Scale (`storage-test`, `system-test --live`, `scale-test --writers 24`)
+
+- **Segmented local writes (`storage-test`):** `3,711 – 4,529 writes/s` sustained up to 8,064 existing events; 8,192-event reopen `25.1 ms` indexed vs `370.4 ms` full audit (**14.8× faster**).
+- **Live 3-writer HyperDHT (`system-test --live --messages 128`):** `live_delivery` p50 `74 ms` / p95 `92 ms`; `live_append` p50 `23 ms` / p95 `35 ms` (`166/s`); `burst_convergence` `995 ms`; offline recovery `3,697 ms`.
+- **24-writer live Chord overlay (`scale-test --writers 24`):** `79` peer links (vs `276` full-mesh), **8.0 MB** median RSS (`8.2 MB` max), 24-writer concurrent KV convergence in **111 ms**, owner-offline Chord-only convergence in **104 ms**, 24/24 independent audits matched.

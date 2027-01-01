@@ -8,7 +8,7 @@ The repository has two entry points. [`portal`](../src/main.blood) is the host p
 
 ## Build from source
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) with its native toolchain. Both the host and developer packages pin this version. With an existing Blood installation, run `blood toolchain install 0.0.28` once and verify `blood --version` from the checkout. Use Clang 16 or newer on Linux. On Windows, use Git Bash with Blood, LLVM and the Windows SDK available.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) with its native toolchain. Both the host and developer packages pin this version (`package.blood` uses Blood 0.0.29+ per-target `Ffi.links`). With an existing Blood installation, run `blood toolchain install 0.0.30` once and verify `blood --version` from the checkout. Use Apple Clang 17+ on macOS arm64, Clang 18+ on Linux arm64, and Clang 16+ on Linux x64. On Windows, use Git Bash with Blood, LLVM and the Windows SDK available.
 
 ```sh
 git clone https://github.com/timcash/portal.git
@@ -27,8 +27,15 @@ cd portal
 | `./portal-dev api-test` | Exercise the real piped API with Node.js 22+ and no npm dependencies |
 | `./portal-dev compare` | Compare application round trips and confirmed throughput with the upstream Holepunch stack |
 | `./portal-dev metal-test --list` | Show supported live Dialtone peers without starting a trial |
-| `./portal-dev media-build` | Build the optional [QUIC media executable](media.md) |
+| `./portal-dev media-build` | Build the optional [QUIC media executable](media.md) (`portal-media`) |
 | `./portal-dev media-test` | Stream live H.264 and Opus, compare bytes and verify decoding |
+| `./portal-dev telemetry-build` / `telemetry-test` | Build & test `portal-telemetry` (1 h rolling metrics, hardware/USB/GPU inventory, lazy `portal top`) |
+| `./portal-dev agent-build` / `agent-test` | Build & test `portal-agent` (distributed AI coding agents with zero-secret credential wrapping) |
+| `./portal-dev compute-build` / `compute-test` | Build & test `portal-compute` (distributed `primes`, `pi`, and `hash` workers over Portal KV) |
+| `./portal-dev markdown-build` / `markdown-test` | Build & test `portal-markdown` (Fugue CRDT `arXiv:2305.00583` collaborative Markdown editing & live `.md` sync) |
+| `./portal-dev plugin-test` | Run the 8-act KV-only plugin test suite (room defaults, per-host desired state, A/B swap, rollback, signatures, logs) |
+| `./portal-dev logs-test` | Test built-in `portal logs` (secret redaction, rolling-feed replication, 0 KV growth, live `tail`) |
+| `./portal-dev feed-test` | Test rolling sparse signed feeds (30 s hot tail, lazy backfill, chunk pruning, dynamic cadence) |
 | `./portal-dev file-test` | Exercise OS file events, block reuse and verified writes between two temporary folders |
 | `./portal-dev workflow-test` | Run the end-to-end 6-act [Planner → Worker → Audit storyline](workflows.md) locally or against a remote `#metal` peer |
 | `./portal-dev fleet-test` | Join all online `#metal` hosts into one shared multiwriter KV room, write concurrently + offline, and audit identical `VIEW` hashes |

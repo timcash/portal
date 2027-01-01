@@ -6,7 +6,6 @@ namespace compute
 // every active peer in a Portal room, executes them natively on each host, and
 // aggregates & verifies the signed results.
 
-priv const PLUGIN_NAME:str="compute"
 priv const PLUGIN_VERSION:str="0.1.0"
 priv const NODE_SCHEMA:str="portal.compute.node.v1"
 priv const JOB_SCHEMA:str="portal.compute.job.v1"

@@ -1,0 +1,87 @@
+namespace markdown
+
+test "fugue: built-in self-check proves forward and backward non-interleaving" {
+    match run_fugue_self_check() {
+        .Ok(msg)=>{assert msg.starts_with("OK portal-markdown fugue_crdt=arXiv:2305.00583")},
+        .Err(err)=>{assert false}
+    }
+}
+
+test "fugue: 5-replica concurrent Markdown edits with deletes and out-of-order delivery converge" {
+    let base_md="# Portal Mesh Roadmap\n\n## Done\n- QUIC media\n\n## Active\n- TBD\n"
+    let r0=fugue_new()
+    let seed_ops=fugue_local_insert(mut r0,"owner",0,base_md)
+
+    // Fork 4 offline replicas from the same base document
+    let r1=fugue_new()
+    let r2=fugue_new()
+    let r3=fugue_new()
+    let r4=fugue_new()
+    for op in seed_ops {
+        fugue_apply_op(mut r1,op)
+        fugue_apply_op(mut r2,op)
+        fugue_apply_op(mut r3,op)
+        fugue_apply_op(mut r4,op)
+    }
+
+    // Replica 1 (rosie): adds item under ## Done AND edits title
+    let ops1=fugue_diff_to_ops(mut r1,"rosie","# Portal Mesh Roadmap (v0.5)\n\n## Done\n- QUIC media\n- KV-only plugins\n\n## Active\n- TBD\n")
+    // Replica 2 (build-1): replaces "- TBD" with "- Fugue Markdown CRDT"
+    let ops2=fugue_diff_to_ops(mut r2,"build-1","# Portal Mesh Roadmap\n\n## Done\n- QUIC media\n\n## Active\n- Fugue Markdown CRDT\n")
+    // Replica 3 (vm-us): appends a new section concurrently
+    let ops3=fugue_local_insert(mut r3,"vm-us",fugue_visible_len(r3),"\n## Benchmarks\n- vm-us online\n")
+    // Replica 4 (vm-eu): ALSO appends at the exact same EOF concurrently (must NOT interleave!)
+    let ops4=fugue_local_insert(mut r4,"vm-eu",fugue_visible_len(r4),"\n## Europe\n- vm-eu online\n")
+
+    // Merge into 3 fresh replicas in 3 wildly different delivery orders (including delete-before-insert!)
+    let m_a=fugue_new()
+    for op in seed_ops {fugue_apply_op(mut m_a,op)}
+    for op in ops1 {fugue_apply_op(mut m_a,op)}
+    for op in ops2 {fugue_apply_op(mut m_a,op)}
+    for op in ops3 {fugue_apply_op(mut m_a,op)}
+    for op in ops4 {fugue_apply_op(mut m_a,op)}
+
+    let m_b=fugue_new()
+    // Reverse order: ops4, ops3, ops2 (contains deletes of seed_ops!), ops1, THEN seed_ops last!
+    for op in ops4 {fugue_apply_op(mut m_b,op)}
+    for op in ops3 {fugue_apply_op(mut m_b,op)}
+    for op in ops2 {fugue_apply_op(mut m_b,op)}
+    for op in ops1 {fugue_apply_op(mut m_b,op)}
+    for op in seed_ops {fugue_apply_op(mut m_b,op)}
+
+    let m_c=fugue_new()
+    for op in ops2 {fugue_apply_op(mut m_c,op)}
+    for op in seed_ops {fugue_apply_op(mut m_c,op)}
+    for op in ops4 {fugue_apply_op(mut m_c,op)}
+    for op in ops1 {fugue_apply_op(mut m_c,op)}
+    for op in ops3 {fugue_apply_op(mut m_c,op)}
+
+    let ta=fugue_render(m_a)
+    let tb=fugue_render(m_b)
+    let tc=fugue_render(m_c)
+    assert ta==tb
+    assert tb==tc
+    assert ta.contains("# Portal Mesh Roadmap (v0.5)")
+    assert ta.contains("- KV-only plugins")
+    assert ta.contains("- Fugue Markdown CRDT")
+    assert !ta.contains("- TBD")
+    // Both concurrent EOF sections must remain completely intact (zero interleaving!)
+    assert ta.contains("## Europe\n- vm-eu online\n")
+    assert ta.contains("## Benchmarks\n- vm-us online\n")
+    assert m_a.pending.is_empty()
+    assert m_b.pending.is_empty()
+    assert m_c.pending.is_empty()
+}
+
+test "fugue: wire batch JSON roundtrip and idempotent duplicate op replay" {
+    let d=fugue_new()
+    let ops=fugue_local_insert(mut d,"rosie",0,"Hello **Portal**!\n")
+    let batch=OpBatch {v:1,host:"rosie",ts:1798825000,ops}
+    let raw=std.json.encode(batch)
+    let decoded=std.json.decode<OpBatch>(raw)?
+
+    let replay=fugue_new()
+    fugue_apply_batch(mut replay,decoded)
+    fugue_apply_batch(mut replay,decoded) // duplicate replay must be 100% idempotent
+    assert fugue_render(replay)=="Hello **Portal**!\n"
+}

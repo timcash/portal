@@ -379,7 +379,7 @@ priv fn act5_fleet(mut p:Project,ly:Layout) {
     let px=ly.sx+(ly.sw-pw)/2
     let card=r_new(px,ly.sy+10,pw,152)
     add_card(mut p,card,14,C_PANEL,C_MINT_BORDER,s+20,d-20,10,16)
-    add_text(mut p,"PORTAL  ·  WRITTEN IN BLOOD 0.0.28","Menlo-Bold",14,C_RED,"left","top",
+    add_text(mut p,"PORTAL  ·  WRITTEN IN BLOOD 0.0.30","Menlo-Bold",14,C_RED,"left","top",
         r_new(card.x+20,card.y+14,card.w-40,22),s+22,d-22,8,16)
     add_text(mut p,"10/10 HOSTS CONVERGED  ·  VIEW 61862a0fa65e","Menlo-Bold",if ly.compact {16} else {20},C_MINT,"left","top",
         r_new(card.x+20,card.y+42,card.w-40,28),s+28,d-28,8,16)

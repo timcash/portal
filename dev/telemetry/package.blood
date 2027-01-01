@@ -3,5 +3,5 @@ Package {
     src: "src"
     entry: "telemetry.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Process]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

@@ -44,13 +44,6 @@ priv fn read_file_str(path:str) -> str needs {std.sys.Fs} {
     opt ?? ""
 }
 
-priv fn host_os_label() -> str {
-    if std.os.macos() {"macos"}
-    else if std.os.linux() {"linux"}
-    else if std.os.windows() {"windows"}
-    else {"unknown"}
-}
-
 priv fn host_arch_label() -> str needs {std.sys.Env} {
     match std.os.host_arch() {
         .Some(.Aarch64)=>"arm64",

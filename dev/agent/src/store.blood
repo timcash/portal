@@ -5,7 +5,6 @@ namespace agent
 // Portal Autobase KV (`agent/node/*`, `agent/task/*`, `agent/req/*`, `agent/inject/*`)
 // plus Portal rolling feeds (`agent_logs`).
 
-priv const AGENT_DIR:str=".portal/agent"
 priv const TASKS_DIR:str=".portal/agent/tasks"
 priv const LOGS_DIR:str=".portal/agent/logs"
 priv const CMD_TIMEOUT_NS:u64=15000000000

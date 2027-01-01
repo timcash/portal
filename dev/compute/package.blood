@@ -3,5 +3,5 @@ Package {
     src: "src"
     entry: "compute.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

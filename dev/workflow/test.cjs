@@ -497,11 +497,11 @@ async function runWorkflow (opts) {
       try {
         const state = await worker.roomCmd('get', 'jobs/42/state')
         const sha = await worker.roomCmd('get', 'jobs/42/input_sha256')
-        return state === 'queued' && sha === initialSha
+        if (state !== 'queued' || sha !== initialSha) return false
+        const workerLog = await worker.roomCmd('log')
+        return workerLog.includes('Dispatching job 42')
       } catch { return false }
-    }, 'worker job dispatch receipt', 30000, 200)
-    const workerLog = await worker.roomCmd('log')
-    check(workerLog.includes('Dispatching job 42'), 'worker missed dispatch chat')
+    }, 'worker job dispatch receipt (batch + chat)', 30000, 200)
     logAct(2, 'Dispatch job via atomic batch + chat', elapsed(t), `event=${dispatchEvent.slice(0, 12)}`)
 
     // ── ACT 3: Live Input Folder Handoff + 64 KiB Block Reuse ───────────────

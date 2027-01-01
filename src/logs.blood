@@ -203,8 +203,12 @@ priv struct LogFilter {
     host:str,
     app:str,
     level:str,
+    kind:str,
+    run_id:str,
     grep:str,
     ignore_case:bool,
+    dedup:bool,
+    mesh:bool,
     since_sec:u64,
     limit:u64,
     timeout_sec:u64
@@ -212,7 +216,8 @@ priv struct LogFilter {
 
 priv fn default_log_filter() -> LogFilter {
     LogFilter {
-        host:"",app:"",level:"",grep:"",ignore_case:false,
+        host:"",app:"",level:"",kind:"",run_id:"",grep:"",
+        ignore_case:false,dedup:false,mesh:false,
         since_sec:LOGS_DEFAULT_SINCE_SEC,limit:LOGS_DEFAULT_LIMIT,timeout_sec:0
     }
 }
@@ -269,7 +274,7 @@ priv fn logs_filter_args_ok(a:[str],start:u64) -> bool {
     let i=start
     while i<a.len() {
         let f=a[i]
-        if f=="-i" || f=="--ignore-case" {
+        if f=="-i" || f=="--ignore-case" || f=="--dedup" || f=="--mesh" {
             i+=1
         } else if f=="--host" || f=="--node" {
             if i+1>=a.len() || !valid_host_label(a[i+1]) {return false}
@@ -281,6 +286,12 @@ priv fn logs_filter_args_ok(a:[str],start:u64) -> bool {
             if i+1>=a.len() {return false}
             let l=a[i+1]
             if l!="info" && l!="warn" && l!="error" && l!="debug" {return false}
+            i+=2
+        } else if f=="--kind" {
+            if i+1>=a.len() || log_kind_code(a[i+1])==255 {return false}
+            i+=2
+        } else if f=="--run" {
+            if i+1>=a.len() || a[i+1].is_empty() || a[i+1].len()>64 {return false}
             i+=2
         } else if f=="--since" || f=="--timeout" {
             if i+1>=a.len() || parse_duration_sec(a[i+1]).is_none() {return false}
@@ -298,11 +309,38 @@ priv fn logs_filter_args_ok(a:[str],start:u64) -> bool {
     true
 }
 
+priv fn logs_ingest_args_ok(a:[str]) -> bool {
+    let i:u64=2
+    while i<a.len() {
+        let f=a[i]
+        if f=="--auto" || f=="--emit-alerts" {i+=1}
+        else if f=="--file" {
+            if i+1>=a.len() || a[i+1].is_empty() {return false}
+            i+=2
+        } else if f=="--app" {
+            if i+1>=a.len() || !valid_topic(a[i+1]) {return false}
+            i+=2
+        } else if f=="--host" || f=="--node" {
+            if i+1>=a.len() || !valid_host_label(a[i+1]) {return false}
+            i+=2
+        } else if f=="--run" {
+            if i+1>=a.len() || a[i+1].is_empty() || a[i+1].len()>64 {return false}
+            i+=2
+        } else {return false}
+    }
+    true
+}
+
 priv fn logs_args(a:[str]) -> bool {
     if a.len()==0 || a[0]!="logs" {return false}
     if a.len()==1 {return true}
     let sub=a[1]
-    if sub=="query" || sub=="tail" {return logs_filter_args_ok(a,2)}
+    if sub=="query" || sub=="tail" || sub=="summary" {return logs_filter_args_ok(a,2)}
+    if sub=="ingest" {return logs_ingest_args_ok(a)}
+    if sub=="cache" {
+        if a.len()==2 {return true}
+        return a.len()==3 && (a[2]=="stats" || a[2]=="clear")
+    }
     if sub=="pull" {
         if a.len()==2 {return true}
         return a.len()==4 && a[2]=="--since" && parse_duration_sec(a[3]).is_some()
@@ -330,9 +368,13 @@ priv fn parse_log_filter(a:[str],start:u64) -> LogFilter {
     while i<a.len() {
         let arg=a[i]
         if arg=="-i" || arg=="--ignore-case" {f.ignore_case=true; i+=1}
+        else if arg=="--dedup" {f.dedup=true; i+=1}
+        else if arg=="--mesh" {f.mesh=true; i+=1}
         else if (arg=="--host" || arg=="--node") && i+1<a.len() {f.host=a[i+1].clone(); i+=2}
         else if arg=="--app" && i+1<a.len() {f.app=a[i+1].clone(); i+=2}
         else if arg=="--level" && i+1<a.len() {f.level=a[i+1].clone(); i+=2}
+        else if arg=="--kind" && i+1<a.len() {f.kind=a[i+1].clone(); i+=2}
+        else if arg=="--run" && i+1<a.len() {f.run_id=a[i+1].clone(); i+=2}
         else if arg=="--since" && i+1<a.len() {f.since_sec=parse_duration_sec(a[i+1]) ?? LOGS_DEFAULT_SINCE_SEC; i+=2}
         else if arg=="--timeout" && i+1<a.len() {f.timeout_sec=parse_duration_sec(a[i+1]) ?? 0; i+=2}
         else if arg=="--grep" && i+1<a.len() {f.grep=a[i+1].clone(); i+=2}
@@ -340,6 +382,136 @@ priv fn parse_log_filter(a:[str],start:u64) -> LogFilter {
         else {i+=1}
     }
     f
+}
+
+priv fn open_local_signing_pair() -> [u8;96] needs {Dht,std.sys.Fs,std.sys.Random} fails {SyncError} {
+    let seed=identity()
+    if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
+    let opts=Options {bootstrap:0}
+    for j in 0..32 {opts.seed[j]=seed[j]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Cannot initialize signing identity"}}
+    defer {
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+    }
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    pair
+}
+
+priv fn format_log_summary(s:LogSummary) -> str {
+    let out=std.bytes.Bytes.new()
+    out.push_str("SUMMARY host=${s.host} raw=${s.raw_total} unique=${s.unique_count} chunks_scanned=${s.chunks_scanned} chunks_skipped=${s.chunks_skipped}\n")
+    out.push_str("  levels: error=${s.err_cnt} warn=${s.warn_cnt} info=${s.info_cnt} debug=${s.debug_cnt}\n")
+    out.push_str("  kinds:  tool=${s.tool_cnt} api=${s.api_cnt} lifecycle=${s.lifecycle_cnt}\n")
+    if !s.top.is_empty() {
+        out.push_str("  top_templates:\n")
+        for t in s.top {
+            let lvl=if t.level==4 {"ERROR"} else if t.level==3 {"WARN "} else if t.level==1 {"DEBUG"} else {"INFO "}
+            out.push_str("    [x${t.count}] $lvl ${t.app}  ${t.sample}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_mesh_log_query(room:Room,f:LogFilter,summary_mode:bool)
+    needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let pair=open_local_signing_pair()?
+    defer Dht.wipe(mut pair)
+    let now=wall_now_sec()
+    let cutoff=if f.since_sec==0 || now<=f.since_sec {0} else {now-f.since_sec}
+    let qid=std.sys.Clock.now()
+    let q=LogMeshQuery {
+        qid,since_ts:cutoff,ignore_case:f.ignore_case,summary_mode,dedup:f.dedup,
+        level:if f.level.is_empty() {0} else {log_level_to_code(f.level)},
+        kind:if f.kind.is_empty() {0} else {log_kind_code(f.kind)},
+        limit:f.limit,target_host:f.host.clone(),app:f.app.clone(),
+        run_id:f.run_id.clone(),grep:f.grep.clone()
+    }
+    let q_pkt=encode_lq1(q)
+    let _=append_local_feed_bytes(room,pair,LOGS_Q_FEED,q_pkt,LOGS_Q_RETAIN_SEC,now)?
+
+    let local_host=local_host_name()
+    let wait_ms:u64=if f.timeout_sec>0 {f.timeout_sec*1000} else {2000}
+    let expected_peers:u64=if !f.host.is_empty() {1} else if room.writers.len()>1 {room.writers.len()-1} else {0}
+    let seen_hosts=Set.new<str>()
+    let replies=Vec.new<LogMeshReply>()
+
+    // Evaluate locally immediately as well if local host matches target filter
+    if f.host.is_empty() || f.host==local_host {
+        let loc_rep=evaluate_local_lq1(room,local_host,q,now)
+        if loc_rep.summary_mode || !loc_rep.rows.is_empty() {
+            seen_hosts.insert(local_host.clone())
+            replies.push(loc_rep)
+        }
+    }
+
+    let deadline=std.sys.Clock.now()+wait_ms*1000000
+    let remote_seen:u64=0
+    while expected_peers>0 && std.sys.Clock.now()<deadline {
+        std.time.sleep(std.time.millis(120))
+        let ws=list_feed_writers(LOGS_Q_FEED)
+        let r_cut=if now>LOGS_Q_RETAIN_SEC {now-LOGS_Q_RETAIN_SEC} else {0}
+        for w in ws {
+            if !room.writers.contains(w) {continue}
+            let recs=try {read_writer_feed(LOGS_Q_FEED,w,room.owner,r_cut,0)?} catch {
+                SyncError {..}=>continue,
+                std.sys.IoError {..}=>continue
+            }
+            for r in recs {
+                let rep=decode_lr1(r.payload_bytes) ?? continue
+                if rep.qid!=qid {continue}
+                if !seen_hosts.contains(rep.host) {
+                    if rep.host!=local_host {remote_seen+=1}
+                    seen_hosts.insert(rep.host.clone())
+                    replies.push(rep)
+                }
+            }
+        }
+        if remote_seen>=expected_peers {break}
+    }
+
+    if summary_mode {
+        let out=std.bytes.Bytes.new()
+        for rep in replies {out.push_str(format_log_summary(rep.summary))}
+        if out.is_empty() {
+            std.sys.Stdio.write_out("no matching logs across mesh (lq1=${q_pkt.len()}B)\n")?
+        } else {
+            std.sys.Stdio.write_out(out)?
+        }
+        return
+    }
+
+    // Read-through local cache: cache remote PLG2 rows locally so repeat queries hit disk with 0 RTT!
+    let remote_to_cache=Vec.new<CachedLog>()
+    let merged=Vec.new<CachedLog>()
+    let total_scanned:u64=0
+    let total_skipped:u64=0
+    for rep in replies {
+        total_scanned+=rep.chunks_scanned
+        total_skipped+=rep.chunks_skipped
+        for row in rep.rows {
+            if row.host!=local_host {remote_to_cache.push(clone_cached_log(row))}
+            merged.push(clone_cached_log(row))
+        }
+    }
+    if !remote_to_cache.is_empty() {
+        let _=try {let _=cache_append_logs(remote_to_cache)?;true} catch {std.sys.IoError {..}=>false}
+    }
+    let final_rows=if f.dedup {dedup_cached_logs(merged)} else {merged}
+    final_rows.sort_by { (a:CachedLog,b:CachedLog) -> Ordering =>
+        if a.last_ts!=b.last_ts {a.last_ts.cmp(b.last_ts)}
+        else {std.text.cmp(a.host,b.host)}
+    }
+    let from_i=if f.limit>0 && final_rows.len()>f.limit {final_rows.len()-f.limit} else {0}
+    let out=std.bytes.Bytes.new()
+    for i in from_i..final_rows.len() {out.push_str(format_cached_log_row(final_rows[i]))}
+    out.push_str("MESH_QUERY lq1=${q_pkt.len()}B replies=${replies.len()} rows=${final_rows.len()} cached_remote=${remote_to_cache.len()} chunks_scanned=$total_scanned chunks_skipped=$total_skipped\n")
+    std.sys.Stdio.write_out(out)?
 }
 
 priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio}
@@ -371,6 +543,80 @@ priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys
             out.push_str("${redact_log_msg(lines[idx])}\n")
         }
         if !out.is_empty() {std.sys.Stdio.write_out(out)?}
+        return
+    }
+
+    if sub=="cache" {
+        let action=if a.len()==3 {a[2]} else {"stats"}
+        if action=="clear" {
+            let _=remove_tree_quiet(LOGS_CACHE_DIR)
+            std.sys.Stdio.write_out("CACHE cleared\n")?
+            return
+        }
+        let hdrs=load_log_index()
+        let bms=load_log_bookmarks()
+        let recs_total:u64=0
+        let raw_total:u64=0
+        let bytes_total:u64=0
+        for h in hdrs {
+            recs_total+=h.rec_count.to_u64()
+            raw_total+=h.raw_count.to_u64()
+            bytes_total+=h.chunk_bytes.to_u64()
+        }
+        std.sys.Stdio.write_out("CACHE chunks=${hdrs.len()} dedup_recs=$recs_total raw_lines=$raw_total chunk_bytes=$bytes_total bookmarks=${bms.len()}\n")?
+        return
+    }
+
+    if sub=="ingest" {
+        let file_path=""
+        let app_name="agent"
+        let run_id=""
+        let host_ov=""
+        let emit_alerts=false
+        let i:u64=2
+        while i<a.len() {
+            let arg=a[i]
+            if arg=="--file" && i+1<a.len() {file_path=a[i+1].clone(); i+=2}
+            else if arg=="--app" && i+1<a.len() {app_name=a[i+1].clone(); i+=2}
+            else if (arg=="--host" || arg=="--node") && i+1<a.len() {host_ov=sanitize_host_label(a[i+1]); i+=2}
+            else if arg=="--run" && i+1<a.len() {run_id=a[i+1].clone(); i+=2}
+            else if arg=="--emit-alerts" {emit_alerts=true; i+=1}
+            else {i+=1}
+        }
+        let host=if host_ov.is_empty() {local_host_name()} else {host_ov}
+        let now=wall_now_sec()
+        let targets=Vec.new<(str,str,str)>()
+        if !file_path.is_empty() {
+            targets.push((file_path,app_name,run_id))
+        } else {
+            targets=auto_discover_log_files()
+        }
+        let total_raw:u64=0
+        let total_dedup:u64=0
+        let alerts=Vec.new<CachedLog>()
+        for t in targets {
+            let (p,ap,rid)=t
+            let (r_cnt,d_cnt,ded)=ingest_log_file(IngestTarget {path:p.clone(),host:host.clone(),app:ap.clone(),run_id:rid.clone()},now)?
+            total_raw+=r_cnt
+            total_dedup+=d_cnt
+            if emit_alerts {
+                for item in ded {
+                    if item.level>=3 || item.kind==5 {alerts.push(clone_cached_log(item))}
+                }
+            }
+        }
+        let alerts_emitted:u64=0
+        if emit_alerts && !alerts.is_empty() {
+            let room=load_room()?
+            let pair=open_local_signing_pair()?
+            defer Dht.wipe(mut pair)
+            for al in alerts {
+                let rep=if al.repeat_count>1 {"[x${al.repeat_count}] ${al.msg}"} else {al.msg.clone()}
+                emit_mesh_log(room,pair,LogEvent {host:al.host.clone(),app:al.app.clone(),level:log_code_to_level(al.level),msg:rep})
+                alerts_emitted+=1
+            }
+        }
+        std.sys.Stdio.write_out("INGESTED files=${targets.len()} raw=$total_raw dedup=$total_dedup alerts=$alerts_emitted\n")?
         return
     }
 
@@ -463,13 +709,81 @@ priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys
         return
     }
 
+    if sub=="summary" {
+        let f=parse_log_filter(a,2)
+        if f.mesh {
+            run_mesh_log_query(room,f,true)?
+            return
+        }
+        let now=wall_now_sec()
+        let qr=query_cached_logs(f,now)
+        let feed_rows=load_mesh_logs(room,f,now)?
+        for row in feed_rows {
+            let (_,_,lr)=row
+            let lvl=log_level_to_code(lr.level)
+            let cl=CachedLog {
+                first_ts:lr.ts,last_ts:lr.ts,repeat_count:1,
+                template_hash:compute_template_hash(lr.app,lvl,lr.msg),
+                level:lvl,kind:classify_log_kind(lvl,lr.msg),
+                host:lr.host.clone(),app:lr.app.clone(),run_id:"",msg:lr.msg.clone()
+            }
+            let cutoff=if f.since_sec==0 || now<=f.since_sec {0} else {now-f.since_sec}
+            if cached_log_matches(cl,f,cutoff) {
+                qr.raw_matched+=1
+                qr.rows.push(cl)
+            }
+        }
+        let label=if f.host.is_empty() {"all"} else {f.host}
+        let sum=summarize_cached_logs(label,qr)
+        std.sys.Stdio.write_out(format_log_summary(sum))?
+        return
+    }
+
     let is_tail=sub=="tail"
     let start_idx:u64=if sub=="query" || sub=="tail" {2} else {1}
     let f=parse_log_filter(a,start_idx)
-    let rows=load_mesh_logs(room,f,wall_now_sec())?
+    if !is_tail && f.mesh {
+        run_mesh_log_query(room,f,false)?
+        return
+    }
+    let now=wall_now_sec()
+    let rows=load_mesh_logs(room,f,now)?
     let seen=Map.new<str,u64>()
-    let from_i=if f.limit>0 && rows.len()>f.limit {rows.len()-f.limit} else {0}
     let out=std.bytes.Bytes.new()
+    if !is_tail {
+        // Merge indexed local cache (PLG2) + rolling feed (PLG1)
+        let qr=query_cached_logs(f,now)
+        let cutoff=if f.since_sec==0 || now<=f.since_sec {0} else {now-f.since_sec}
+        if qr.rows.is_empty() && !f.dedup && f.kind.is_empty() && f.run_id.is_empty() {
+            let from_i=if f.limit>0 && rows.len()>f.limit {rows.len()-f.limit} else {0}
+            for i in from_i..rows.len() {
+                let (_,_,lr)=rows[i]
+                out.push_str(format_log_row(lr))
+            }
+        } else {
+            for row in rows {
+                let (_,_,lr)=row
+                let lvl=log_level_to_code(lr.level)
+                let cl=CachedLog {
+                    first_ts:lr.ts,last_ts:lr.ts,repeat_count:1,
+                    template_hash:compute_template_hash(lr.app,lvl,lr.msg),
+                    level:lvl,kind:classify_log_kind(lvl,lr.msg),
+                    host:lr.host.clone(),app:lr.app.clone(),run_id:"",msg:lr.msg.clone()
+                }
+                if cached_log_matches(cl,f,cutoff) {qr.rows.push(cl)}
+            }
+            let merged=if f.dedup {dedup_cached_logs(qr.rows)} else {qr.rows}
+            merged.sort_by { (x:CachedLog,y:CachedLog) -> Ordering =>
+                if x.last_ts!=y.last_ts {x.last_ts.cmp(y.last_ts)}
+                else {std.text.cmp(x.host,y.host)}
+            }
+            let from_i=if f.limit>0 && merged.len()>f.limit {merged.len()-f.limit} else {0}
+            for i in from_i..merged.len() {out.push_str(format_cached_log_row(merged[i]))}
+        }
+        if !out.is_empty() {std.sys.Stdio.write_out(out)?}
+        return
+    }
+    let from_i=if f.limit>0 && rows.len()>f.limit {rows.len()-f.limit} else {0}
     for i in 0..rows.len() {
         let (w,seq,lr)=rows[i]
         let prev=seen.lookup(w) ?? 0
@@ -477,7 +791,6 @@ priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys
         if i>=from_i {out.push_str(format_log_row(lr))}
     }
     if !out.is_empty() {std.sys.Stdio.write_out(out)?}
-    if !is_tail {return}
 
     let end_ts=if f.timeout_sec>0 {wall_now_sec()+f.timeout_sec} else {0}
     while true {

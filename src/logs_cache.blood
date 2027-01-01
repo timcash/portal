@@ -1,0 +1,1000 @@
+namespace portal
+
+// Indexed Binary Agent-Log Cache & Pushdown Mesh Queries (`PLG2`/`LIX1`/`LSEG`/`LBM1`/`LQ1`/`LR1`).
+// Pure Blood, zero JSON, zero extra native dependencies:
+//   - Template-hash burst deduplication (collapses repeated stack-trace storms into 1 PLG2 record)
+//   - 64-byte skip-index headers (LIX1) with time bounds, host hash, app/level/kind bitmasks,
+//     and 64-bit trigram Bloom filter so queries skip non-matching chunks in microseconds
+//   - Incremental file offset bookmarks (LBM1) so local agent logs are never re-read
+//   - Ephemeral binary pushdown mesh queries (LQ1/LR1 over `logs-q`, 0 Autobase KV writes)
+//   - Read-through local caching of remote query replies
+
+priv const LOGS_CACHE_DIR:str=".portal/logs-cache"
+priv const LOGS_CACHE_CHUNKS:str=".portal/logs-cache/chunks"
+priv const LOGS_CACHE_INDEX:str=".portal/logs-cache/index.bin"
+priv const LOGS_CACHE_BOOKMARKS:str=".portal/logs-cache/bookmarks.bin"
+priv const LOGS_Q_FEED:str="logs-q"
+priv const LOGS_Q_RETAIN_SEC:u64=60
+
+priv const PLG2_MAGIC:u32=0x504C4732 // PLG2
+priv const LIX1_MAGIC:u32=0x4C495831 // LIX1
+priv const LSEG_MAGIC:u32=0x4C534547 // LSEG
+priv const LBM1_MAGIC:u32=0x4C424D31 // LBM1
+priv const LQ1_MAGIC:u32=0x4C513100  // LQ1\0
+priv const LR1_MAGIC:u32=0x4C523100  // LR1\0
+
+priv const LIX1_HDR_BYTES:u64=64
+priv const LOG_CACHE_CHUNK_MAX_RECS:u64=128
+priv const LOG_CACHE_MAX_CHUNKS:u64=256
+priv const LOG_INGEST_MAX_BYTES:u64=524288
+priv const LOG_Q_POLL_NS:u64=250000000
+priv const LR1_MAX_PAYLOAD_BYTES:u64=3200
+
+@derive(std.Eq)
+priv struct CachedLog {
+    first_ts:u64,
+    last_ts:u64,
+    repeat_count:u64,
+    template_hash:u64,
+    level:u8,
+    kind:u8,
+    host:str,
+    app:str,
+    run_id:str,
+    msg:str
+}
+
+@derive(Copy,std.Eq)
+priv struct LogChunkHeader {
+    chunk_id:u64,
+    ts_min:u64,
+    ts_max:u64,
+    host_hash:u64,
+    app_mask:u32,
+    level_mask:u8,
+    kind_mask:u8,
+    rec_count:u32,
+    raw_count:u32,
+    bloom:u64,
+    chunk_bytes:u32
+}
+
+@derive(std.Eq)
+priv struct LogBookmark {
+    path:str,
+    offset:u64,
+    last_size:u64,
+    last_ts:u64
+}
+
+priv struct LogQueryResult {
+    rows:Vec<CachedLog>,
+    chunks_scanned:u64,
+    chunks_skipped:u64,
+    raw_matched:u64
+}
+
+@derive(std.Eq)
+priv struct LogTemplateStat {
+    template_hash:u64,
+    count:u64,
+    level:u8,
+    app:str,
+    sample:str
+}
+
+@derive(std.Eq)
+priv struct LogSummary {
+    host:str,
+    chunks_scanned:u64,
+    chunks_skipped:u64,
+    raw_total:u64,
+    unique_count:u64,
+    err_cnt:u64,
+    warn_cnt:u64,
+    info_cnt:u64,
+    debug_cnt:u64,
+    tool_cnt:u64,
+    api_cnt:u64,
+    lifecycle_cnt:u64,
+    top:Vec<LogTemplateStat>
+}
+
+@derive(std.Eq)
+priv struct LogMeshQuery {
+    qid:u64,
+    since_ts:u64,
+    ignore_case:bool,
+    summary_mode:bool,
+    dedup:bool,
+    level:u8,
+    kind:u8,
+    limit:u64,
+    target_host:str,
+    app:str,
+    run_id:str,
+    grep:str
+}
+
+priv struct LogMeshReply {
+    qid:u64,
+    summary_mode:bool,
+    chunks_scanned:u64,
+    chunks_skipped:u64,
+    raw_matched:u64,
+    dedup_matched:u64,
+    host:str,
+    rows:Vec<CachedLog>,
+    summary:LogSummary
+}
+
+priv struct LogQueryDaemon {
+    next_poll:u64=0,
+    answered:Set<u64>
+}
+
+priv fn log_query_daemon_new() -> LogQueryDaemon {
+    LogQueryDaemon {next_poll:0,answered:Set.new<u64>()}
+}
+
+priv fn clone_cached_log(r:CachedLog) -> CachedLog {
+    CachedLog {
+        first_ts:r.first_ts,last_ts:r.last_ts,repeat_count:r.repeat_count,
+        template_hash:r.template_hash,level:r.level,kind:r.kind,
+        host:r.host.clone(),app:r.app.clone(),run_id:r.run_id.clone(),msg:r.msg.clone()
+    }
+}
+
+priv fn empty_log_summary(host:str) -> LogSummary {
+    LogSummary {
+        host:host.clone(),chunks_scanned:0,chunks_skipped:0,raw_total:0,unique_count:0,
+        err_cnt:0,warn_cnt:0,info_cnt:0,debug_cnt:0,tool_cnt:0,api_cnt:0,lifecycle_cnt:0,
+        top:Vec.new<LogTemplateStat>()
+    }
+}
+
+// --- FNV-1a 64-bit hashing, template normalization, kind classification & Bloom filter ---
+
+priv fn log_fnv64_bytes(bs:[u8]) -> u64 {
+    let h:u64=14695981039346656037
+    for b in bs {
+        h=(h^b.to_u64()).wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn log_fnv64(s:str) -> u64 {
+    log_fnv64_bytes(std.bytes.of_str(s))
+}
+
+priv fn log_app_bit(app:str) -> u32 {
+    if app.is_empty() {return 0}
+    let sh=(log_fnv64(to_ascii_lower(app))%32).to_u32()
+    (1u32)<<sh
+}
+
+priv fn log_kind_code(name:str) -> u8 {
+    let lo=to_ascii_lower(name.trim())
+    if lo=="error" || lo=="err" {return 1}
+    if lo=="tool" {return 2}
+    if lo=="api" || lo=="http" {return 3}
+    if lo=="prompt" {return 4}
+    if lo=="lifecycle" || lo=="life" {return 5}
+    if lo=="general" {return 0}
+    255
+}
+
+priv fn log_kind_name(code:u8) -> str {
+    if code==1 {"error"}
+    else if code==2 {"tool"}
+    else if code==3 {"api"}
+    else if code==4 {"prompt"}
+    else if code==5 {"lifecycle"}
+    else {"general"}
+}
+
+priv fn is_hex_byte(b:u8) -> bool {
+    (b>=48 && b<=57) || (b>=97 && b<=102) || (b>=65 && b<=70)
+}
+
+// Normalize volatile numbers, hex IDs, UUIDs, timestamps, and IPs to '#' so burst storms
+// (like 5,387 SSH reconnect traces with incrementing attempt/delay numbers) hash identically.
+priv fn normalize_log_template(raw:str) -> str {
+    let lo=to_ascii_lower(raw)
+    let bs=std.bytes.of_str(lo)
+    let out=std.bytes.Bytes.with_capacity(bs.len())
+    let i:u64=0
+    let prev_hash=false
+    let prev_sp=true
+    while i<bs.len() {
+        let ch=bs[i]
+        // 0x... hex literal
+        if ch==48 && i+2<bs.len() && bs[i+1]==120 && is_hex_byte(bs[i+2]) {
+            i+=2
+            while i<bs.len() && is_hex_byte(bs[i]) {i+=1}
+            if !prev_hash {out.push_byte(35); prev_hash=true}
+            prev_sp=false
+            continue
+        }
+        // Long hex / UUID token (>= 8 hex/dash chars with at least one digit)
+        if is_hex_byte(ch) {
+            let j=i
+            let has_digit=false
+            let hex_len:u64=0
+            while j<bs.len() && (is_hex_byte(bs[j]) || bs[j]==45) {
+                if bs[j]>=48 && bs[j]<=57 {has_digit=true}
+                if is_hex_byte(bs[j]) {hex_len+=1}
+                j+=1
+            }
+            if has_digit && hex_len>=8 {
+                if !prev_hash {out.push_byte(35); prev_hash=true}
+                prev_sp=false
+                i=j
+                continue
+            }
+        }
+        // Digits (including decimals/colons/slashes in timestamps & IPs like 14:39:22.297 or 100.87.0.37)
+        if ch>=48 && ch<=57 {
+            while i<bs.len() && ((bs[i]>=48 && bs[i]<=57) || bs[i]==46 || bs[i]==58) {i+=1}
+            if !prev_hash {out.push_byte(35); prev_hash=true}
+            prev_sp=false
+            continue
+        }
+        if ch<=32 {
+            if !prev_sp {out.push_byte(32); prev_sp=true}
+            prev_hash=false
+            i+=1
+            continue
+        }
+        out.push_byte(ch)
+        prev_hash=false
+        prev_sp=false
+        i+=1
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn compute_template_hash(app:str,level:u8,msg:str) -> u64 {
+    let norm=normalize_log_template(msg)
+    log_fnv64("${to_ascii_lower(app)}:$level:$norm")
+}
+
+priv fn classify_log_kind(level:u8,msg:str) -> u8 {
+    let lo=to_ascii_lower(msg)
+    if level==4 || lo.contains("error") || lo.contains("fail") || lo.contains("timeout") ||
+        lo.contains("exception") || lo.contains("panic") || lo.contains("crash") {return 1}
+    if lo.contains("tool_use") || lo.contains("tool_result") || lo.contains("tool confirmation") {return 2}
+    if lo.contains("api-request") || lo.contains("http") || lo.contains("streamgeneratecontent") ||
+        lo.contains("fetchavailable") || lo.contains("status=") {return 3}
+    if lo.contains("[user]") || lo.contains("prompt") {return 4}
+    if lo.contains("started") || lo.contains("promoted") || lo.contains("rolled-back") ||
+        lo.contains("exited") || lo.contains("completed") || lo.contains("connected") || lo.contains("done ") {return 5}
+    0
+}
+
+// 64-bit case-insensitive trigram Bloom filter: zero false negatives for any grep >= 3 bytes!
+priv fn log_bloom_add(init_mask:u64,s:str) -> u64 {
+    let mask=init_mask
+    let lo=to_ascii_lower(s)
+    let bs=std.bytes.of_str(lo)
+    if bs.len()<3 {return mask}
+    for i in 0..(bs.len()-2) {
+        let h:u64=14695981039346656037
+        h=(h^bs[i].to_u64()).wrapping_mul(1099511628211)
+        h=(h^bs[i+1].to_u64()).wrapping_mul(1099511628211)
+        h=(h^bs[i+2].to_u64()).wrapping_mul(1099511628211)
+        mask=mask | (1u64<<(h&63)) | (1u64<<((h>>8)&63))
+    }
+    mask
+}
+
+priv fn log_bloom_for_record(r:CachedLog) -> u64 {
+    let m:u64=0
+    m=log_bloom_add(m,r.host)
+    m=log_bloom_add(m,r.app)
+    m=log_bloom_add(m,r.run_id)
+    m=log_bloom_add(m,r.msg)
+    m
+}
+
+// --- Binary codecs: PLG2, LSEG1, LIX1, LBM1, LQ1, LR1 ---
+
+priv fn encode_plg2(r:CachedLog) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(44+r.host.len()+r.app.len()+r.run_id.len()+r.msg.len())
+    b.push_u32_be(PLG2_MAGIC)
+    b.push_u64_be(r.first_ts)
+    b.push_u64_be(r.last_ts)
+    b.push_u32_be(pkt_u32(r.repeat_count))
+    b.push_u64_be(r.template_hash)
+    b.push_byte(r.level)
+    b.push_byte(r.kind)
+    pkt_push_str8(mut b,r.host)
+    pkt_push_str8(mut b,r.app)
+    pkt_push_str8(mut b,r.run_id)
+    pkt_push_str16(mut b,r.msg)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_plg2(data:[u8]) -> std.Option<CachedLog> {
+    if data.len()<39 || std.bytes.load_u32_be(data,0)!=PLG2_MAGIC {return .None}
+    let first_ts=std.bytes.load_u64_be(data,4)
+    let last_ts=std.bytes.load_u64_be(data,12)
+    let repeat_count=std.bytes.load_u32_be(data,20).to_u64()
+    let template_hash=std.bytes.load_u64_be(data,24)
+    let level=data[32]
+    let kind=data[33]
+    let at:u64=34
+    let host=pkt_read_str8(data,mut at) ?? return .None
+    let app=pkt_read_str8(data,mut at) ?? return .None
+    let run_id=pkt_read_str8(data,mut at) ?? return .None
+    let msg=pkt_read_str16(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(CachedLog {first_ts,last_ts,repeat_count,template_hash,level,kind,host,app,run_id,msg})
+}
+
+priv fn encode_lseg(recs:[CachedLog]) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(8+recs.len()*64)
+    b.push_u32_be(LSEG_MAGIC)
+    b.push_u32_be(pkt_u32(recs.len()))
+    for r in recs {
+        let enc=encode_plg2(r)
+        b.push_u16_be(pkt_u16(enc.len()))
+        b.push_bytes(enc)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_lseg(data:[u8]) -> std.Option<Vec<CachedLog>> {
+    if data.len()<8 || std.bytes.load_u32_be(data,0)!=LSEG_MAGIC {return .None}
+    let n=std.bytes.load_u32_be(data,4).to_u64()
+    let at:u64=8
+    let out=Vec.new<CachedLog>()
+    for _ in 0..n {
+        if at+2>data.len() {return .None}
+        let rlen=std.bytes.load_u16_be(data,at).to_u64()
+        at+=2
+        if at+rlen>data.len() {return .None}
+        let rec=decode_plg2(data[at..at+rlen]) ?? return .None
+        at+=rlen
+        out.push(rec)
+    }
+    .Some(out)
+}
+
+priv fn encode_lix1(hdrs:[LogChunkHeader]) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(8+hdrs.len()*LIX1_HDR_BYTES)
+    b.push_u32_be(LIX1_MAGIC)
+    b.push_u32_be(pkt_u32(hdrs.len()))
+    for h in hdrs {
+        b.push_u64_be(h.chunk_id)
+        b.push_u64_be(h.ts_min)
+        b.push_u64_be(h.ts_max)
+        b.push_u64_be(h.host_hash)
+        b.push_u32_be(h.app_mask)
+        b.push_byte(h.level_mask)
+        b.push_byte(h.kind_mask)
+        b.push_u32_be(h.rec_count)
+        b.push_u32_be(h.raw_count)
+        b.push_u64_be(h.bloom)
+        b.push_u32_be(h.chunk_bytes)
+        for _ in 0..6 {b.push_byte(0)}
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_lix1(data:[u8]) -> std.Option<Vec<LogChunkHeader>> {
+    if data.len()<8 || std.bytes.load_u32_be(data,0)!=LIX1_MAGIC {return .None}
+    let n=std.bytes.load_u32_be(data,4).to_u64()
+    if data.len()!=8+n*LIX1_HDR_BYTES {return .None}
+    let out=Vec.new<LogChunkHeader>()
+    for i in 0..n {
+        let off=8+i*LIX1_HDR_BYTES
+        out.push(LogChunkHeader {
+            chunk_id:std.bytes.load_u64_be(data,off),
+            ts_min:std.bytes.load_u64_be(data,off+8),
+            ts_max:std.bytes.load_u64_be(data,off+16),
+            host_hash:std.bytes.load_u64_be(data,off+24),
+            app_mask:std.bytes.load_u32_be(data,off+32),
+            level_mask:data[off+36],
+            kind_mask:data[off+37],
+            rec_count:std.bytes.load_u32_be(data,off+38),
+            raw_count:std.bytes.load_u32_be(data,off+42),
+            bloom:std.bytes.load_u64_be(data,off+46),
+            chunk_bytes:std.bytes.load_u32_be(data,off+54)
+        })
+    }
+    .Some(out)
+}
+
+priv fn encode_lbm1(bms:[LogBookmark]) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(8+bms.len()*64)
+    b.push_u32_be(LBM1_MAGIC)
+    b.push_u32_be(pkt_u32(bms.len()))
+    for bm in bms {
+        pkt_push_str16(mut b,bm.path)
+        b.push_u64_be(bm.offset)
+        b.push_u64_be(bm.last_size)
+        b.push_u64_be(bm.last_ts)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_lbm1(data:[u8]) -> std.Option<Vec<LogBookmark>> {
+    if data.len()<8 || std.bytes.load_u32_be(data,0)!=LBM1_MAGIC {return .None}
+    let n=std.bytes.load_u32_be(data,4).to_u64()
+    let at:u64=8
+    let out=Vec.new<LogBookmark>()
+    for _ in 0..n {
+        let p=pkt_read_str16(data,mut at) ?? return .None
+        if at+24>data.len() {return .None}
+        let offset=std.bytes.load_u64_be(data,at)
+        let last_size=std.bytes.load_u64_be(data,at+8)
+        let last_ts=std.bytes.load_u64_be(data,at+16)
+        at+=24
+        out.push(LogBookmark {path:p,offset,last_size,last_ts})
+    }
+    if at!=data.len() {return .None}
+    .Some(out)
+}
+
+priv fn encode_lq1(q:LogMeshQuery) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(48+q.target_host.len()+q.app.len()+q.run_id.len()+q.grep.len())
+    b.push_u32_be(LQ1_MAGIC)
+    b.push_u64_be(q.qid)
+    b.push_u64_be(q.since_ts)
+    let flags:u8=(if q.ignore_case {1} else {0}) | (if q.summary_mode {2} else {0}) | (if q.dedup {4} else {0})
+    b.push_byte(flags)
+    b.push_byte(q.level)
+    b.push_byte(q.kind)
+    b.push_u16_be(pkt_u16(q.limit))
+    pkt_push_str8(mut b,q.target_host)
+    pkt_push_str8(mut b,q.app)
+    pkt_push_str8(mut b,q.run_id)
+    pkt_push_str8(mut b,q.grep)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_lq1(data:[u8]) -> std.Option<LogMeshQuery> {
+    if data.len()<29 || std.bytes.load_u32_be(data,0)!=LQ1_MAGIC {return .None}
+    let qid=std.bytes.load_u64_be(data,4)
+    let since_ts=std.bytes.load_u64_be(data,12)
+    let flags=data[20]
+    let level=data[21]
+    let kind=data[22]
+    let limit=std.bytes.load_u16_be(data,23).to_u64()
+    let at:u64=25
+    let target_host=pkt_read_str8(data,mut at) ?? return .None
+    let app=pkt_read_str8(data,mut at) ?? return .None
+    let run_id=pkt_read_str8(data,mut at) ?? return .None
+    let grep=pkt_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(LogMeshQuery {
+        qid,since_ts,ignore_case:(flags&1)!=0,summary_mode:(flags&2)!=0,dedup:(flags&4)!=0,
+        level,kind,limit,target_host,app,run_id,grep
+    })
+}
+
+priv fn encode_lr1(r:LogMeshReply) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(256)
+    b.push_u32_be(LR1_MAGIC)
+    b.push_u64_be(r.qid)
+    b.push_byte(if r.summary_mode {1} else {0})
+    b.push_u32_be(pkt_u32(r.chunks_scanned))
+    b.push_u32_be(pkt_u32(r.chunks_skipped))
+    b.push_u32_be(pkt_u32(r.raw_matched))
+    b.push_u32_be(pkt_u32(r.dedup_matched))
+    pkt_push_str8(mut b,r.host)
+    if r.summary_mode {
+        b.push_u32_be(pkt_u32(r.summary.err_cnt))
+        b.push_u32_be(pkt_u32(r.summary.warn_cnt))
+        b.push_u32_be(pkt_u32(r.summary.info_cnt))
+        b.push_u32_be(pkt_u32(r.summary.debug_cnt))
+        b.push_u32_be(pkt_u32(r.summary.tool_cnt))
+        b.push_u32_be(pkt_u32(r.summary.api_cnt))
+        b.push_u32_be(pkt_u32(r.summary.lifecycle_cnt))
+        let top_n=std.num.min(r.summary.top.len(),8)
+        b.push_u16_be(pkt_u16(top_n))
+        for i in 0..top_n {
+            let t=r.summary.top[i]
+            let s_short=if t.sample.len()>120 {t.sample[0..t.sample.floor_char_boundary(120)].clone()} else {t.sample.clone()}
+            b.push_u64_be(t.template_hash)
+            b.push_u32_be(pkt_u32(t.count))
+            b.push_byte(t.level)
+            pkt_push_str8(mut b,t.app)
+            pkt_push_str16(mut b,s_short)
+        }
+    } else {
+        // Pack as many PLG2 rows as fit cleanly under LR1_MAX_PAYLOAD_BYTES
+        let packed=Vec.new<Vec<u8>>()
+        let used=b.len()+2
+        for row in r.rows {
+            let enc=encode_plg2(row)
+            if used+2+enc.len()>LR1_MAX_PAYLOAD_BYTES {break}
+            used+=2+enc.len()
+            packed.push(enc)
+        }
+        b.push_u16_be(pkt_u16(packed.len()))
+        for enc in packed {
+            b.push_u16_be(pkt_u16(enc.len()))
+            b.push_bytes(enc)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_lr1(data:[u8]) -> std.Option<LogMeshReply> {
+    if data.len()<30 || std.bytes.load_u32_be(data,0)!=LR1_MAGIC {return .None}
+    let qid=std.bytes.load_u64_be(data,4)
+    let summary_mode=data[12]!=0
+    let chunks_scanned=std.bytes.load_u32_be(data,13).to_u64()
+    let chunks_skipped=std.bytes.load_u32_be(data,17).to_u64()
+    let raw_matched=std.bytes.load_u32_be(data,21).to_u64()
+    let dedup_matched=std.bytes.load_u32_be(data,25).to_u64()
+    let at:u64=29
+    let host=pkt_read_str8(data,mut at) ?? return .None
+    let rows=Vec.new<CachedLog>()
+    let summary=empty_log_summary(host)
+    summary.chunks_scanned=chunks_scanned
+    summary.chunks_skipped=chunks_skipped
+    summary.raw_total=raw_matched
+    summary.unique_count=dedup_matched
+    if summary_mode {
+        if at+30>data.len() {return .None}
+        summary.err_cnt=std.bytes.load_u32_be(data,at).to_u64()
+        summary.warn_cnt=std.bytes.load_u32_be(data,at+4).to_u64()
+        summary.info_cnt=std.bytes.load_u32_be(data,at+8).to_u64()
+        summary.debug_cnt=std.bytes.load_u32_be(data,at+12).to_u64()
+        summary.tool_cnt=std.bytes.load_u32_be(data,at+16).to_u64()
+        summary.api_cnt=std.bytes.load_u32_be(data,at+20).to_u64()
+        summary.lifecycle_cnt=std.bytes.load_u32_be(data,at+24).to_u64()
+        let nt=std.bytes.load_u16_be(data,at+28).to_u64()
+        at+=30
+        for _ in 0..nt {
+            if at+13>data.len() {return .None}
+            let th=std.bytes.load_u64_be(data,at)
+            let cnt=std.bytes.load_u32_be(data,at+8).to_u64()
+            let lvl=data[at+12]
+            at+=13
+            let app=pkt_read_str8(data,mut at) ?? return .None
+            let sample=pkt_read_str16(data,mut at) ?? return .None
+            summary.top.push(LogTemplateStat {template_hash:th,count:cnt,level:lvl,app,sample})
+        }
+    } else {
+        if at+2>data.len() {return .None}
+        let nr=std.bytes.load_u16_be(data,at).to_u64()
+        at+=2
+        for _ in 0..nr {
+            if at+2>data.len() {return .None}
+            let rlen=std.bytes.load_u16_be(data,at).to_u64()
+            at+=2
+            if at+rlen>data.len() {return .None}
+            let rec=decode_plg2(data[at..at+rlen]) ?? return .None
+            at+=rlen
+            rows.push(rec)
+        }
+    }
+    if at!=data.len() {return .None}
+    .Some(LogMeshReply {
+        qid,summary_mode,chunks_scanned,chunks_skipped,raw_matched,dedup_matched,host,rows,summary
+    })
+}
+
+// --- Deduplication & Disk Cache Operations ---
+
+priv fn dedup_cached_logs(recs:[CachedLog]) -> Vec<CachedLog> {
+    let out=Vec.new<CachedLog>()
+    let by_key=Map.new<str,u64>()
+    for r in recs {
+        let key="${r.host}|${r.app}|${r.run_id}|${r.level}|${r.template_hash}"
+        match by_key.lookup(key) {
+            .Some(idx)=>{
+                if r.first_ts<out[idx].first_ts {out[idx].first_ts=r.first_ts}
+                if r.last_ts>=out[idx].last_ts {
+                    out[idx].last_ts=r.last_ts
+                    out[idx].msg=r.msg.clone()
+                }
+                out[idx].repeat_count+=r.repeat_count
+            },
+            .None=>{
+                by_key.insert(key,out.len())
+                out.push(clone_cached_log(r))
+            }
+        }
+    }
+    out
+}
+
+priv fn log_chunk_path(chunk_id:u64) -> str {
+    "$LOGS_CACHE_CHUNKS/$chunk_id.lseg"
+}
+
+priv fn load_log_index() -> Vec<LogChunkHeader> needs {std.sys.Fs} {
+    if !(std.sys.Fs.exists(LOGS_CACHE_INDEX) ?? false) {return Vec.new<LogChunkHeader>()}
+    let raw=try {std.sys.Fs.read(LOGS_CACHE_INDEX)?} catch {std.sys.IoError {..}=>return Vec.new<LogChunkHeader>()}
+    decode_lix1(raw) ?? Vec.new<LogChunkHeader>()
+}
+
+priv fn save_log_index(hdrs:[LogChunkHeader]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(LOGS_CACHE_CHUNKS)?
+    publish(LOGS_CACHE_INDEX,encode_lix1(hdrs))?
+}
+
+priv fn load_log_bookmarks() -> Vec<LogBookmark> needs {std.sys.Fs} {
+    if !(std.sys.Fs.exists(LOGS_CACHE_BOOKMARKS) ?? false) {return Vec.new<LogBookmark>()}
+    let raw=try {std.sys.Fs.read(LOGS_CACHE_BOOKMARKS)?} catch {std.sys.IoError {..}=>return Vec.new<LogBookmark>()}
+    decode_lbm1(raw) ?? Vec.new<LogBookmark>()
+}
+
+priv fn save_log_bookmarks(bms:[LogBookmark]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(LOGS_CACHE_DIR)?
+    publish(LOGS_CACHE_BOOKMARKS,encode_lbm1(bms))?
+}
+
+priv fn build_chunk_header(chunk_id:u64,recs:[CachedLog],chunk_bytes:u64) -> LogChunkHeader {
+    let ts_min:u64=if recs.is_empty() {0} else {recs[0].first_ts}
+    let ts_max:u64=0
+    let single_host=if recs.is_empty() {""} else {recs[0].host.clone()}
+    let mixed_host=false
+    let app_mask:u32=0
+    let level_mask:u8=0
+    let kind_mask:u8=0
+    let raw_count:u64=0
+    let bloom:u64=0
+    for r in recs {
+        if r.first_ts<ts_min {ts_min=r.first_ts}
+        if r.last_ts>ts_max {ts_max=r.last_ts}
+        if r.host!=single_host {mixed_host=true}
+        app_mask=app_mask | log_app_bit(r.app)
+        if r.level<8 {level_mask=level_mask | (1u8<<r.level)}
+        if r.kind<8 {kind_mask=kind_mask | (1u8<<r.kind)}
+        raw_count+=r.repeat_count
+        bloom=bloom | log_bloom_for_record(r)
+    }
+    let host_hash=if mixed_host || single_host.is_empty() {0} else {log_fnv64(single_host)}
+    LogChunkHeader {
+        chunk_id,ts_min,ts_max,host_hash,app_mask,level_mask,kind_mask,
+        rec_count:pkt_u32(recs.len()),raw_count:pkt_u32(raw_count),
+        bloom,chunk_bytes:pkt_u32(chunk_bytes)
+    }
+}
+
+// Store deduplicated PLG2 records into indexed 64KB-ish chunks, enforcing rolling cap.
+priv fn cache_append_logs(raw_recs:[CachedLog]) -> (u64,u64,u64) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if raw_recs.is_empty() {return (0,0,0)}
+    let total_raw:u64=0
+    for r in raw_recs {total_raw+=r.repeat_count}
+    let deduped=dedup_cached_logs(raw_recs)
+    let hdrs=load_log_index()
+    let next_id:u64=1
+    for h in hdrs {if h.chunk_id>=next_id {next_id=h.chunk_id+1}}
+    std.sys.Fs.make_dir_all(LOGS_CACHE_CHUNKS)?
+
+    let written:u64=0
+    let pos:u64=0
+    while pos<deduped.len() {
+        let end=std.num.min(pos+LOG_CACHE_CHUNK_MAX_RECS,deduped.len())
+        let batch=Vec.new<CachedLog>()
+        for i in pos..end {batch.push(clone_cached_log(deduped[i]))}
+        let seg=encode_lseg(batch)
+        let cid=next_id
+        next_id+=1
+        publish(log_chunk_path(cid),seg)?
+        hdrs.push(build_chunk_header(cid,batch,seg.len()))
+        written+=1
+        pos=end
+    }
+
+    // Rolling retention cap: remove oldest chunks if we exceed LOG_CACHE_MAX_CHUNKS
+    if hdrs.len()>LOG_CACHE_MAX_CHUNKS {
+        let drop_n=hdrs.len()-LOG_CACHE_MAX_CHUNKS
+        for i in 0..drop_n {
+            let _=remove_quiet(log_chunk_path(hdrs[i].chunk_id))
+        }
+        let kept=Vec.new<LogChunkHeader>()
+        for i in drop_n..hdrs.len() {kept.push(hdrs[i])}
+        hdrs=kept
+    }
+    save_log_index(hdrs)?
+    (written,total_raw,deduped.len())
+}
+
+// --- Skip-Index Filtering & Query Execution ---
+
+priv fn chunk_may_match(h:LogChunkHeader,f:LogFilter,cutoff:u64) -> bool {
+    if cutoff>0 && h.ts_max<cutoff {return false}
+    if !f.host.is_empty() && h.host_hash!=0 && h.host_hash!=log_fnv64(f.host) {return false}
+    if !f.app.is_empty() {
+        let ab=log_app_bit(f.app)
+        if ab!=0 && (h.app_mask & ab)==0 {return false}
+    }
+    if !f.level.is_empty() {
+        let lc=log_level_to_code(f.level)
+        if lc<8 && (h.level_mask & (1u8<<lc))==0 {return false}
+    }
+    if !f.kind.is_empty() {
+        let kc=log_kind_code(f.kind)
+        if kc<8 && (h.kind_mask & (1u8<<kc))==0 {return false}
+    }
+    if f.grep.len()>=3 {
+        let gb=log_bloom_add(0,f.grep)
+        if (h.bloom & gb)!=gb {return false}
+    }
+    if f.run_id.len()>=3 {
+        let rb=log_bloom_add(0,f.run_id)
+        if (h.bloom & rb)!=rb {return false}
+    }
+    true
+}
+
+priv fn cached_log_matches(r:CachedLog,f:LogFilter,cutoff:u64) -> bool {
+    if cutoff>0 && r.last_ts<cutoff {return false}
+    if !f.host.is_empty() && r.host!=f.host {return false}
+    if !f.app.is_empty() && r.app!=f.app {return false}
+    if !f.level.is_empty() && r.level!=log_level_to_code(f.level) {return false}
+    if !f.kind.is_empty() && r.kind!=log_kind_code(f.kind) {return false}
+    if !f.run_id.is_empty() && r.run_id!=f.run_id && !r.run_id.starts_with(f.run_id) {return false}
+    if !f.grep.is_empty() {
+        if f.ignore_case {
+            let g=to_ascii_lower(f.grep)
+            if !to_ascii_lower(r.msg).contains(g) &&
+                !to_ascii_lower(r.app).contains(g) &&
+                !to_ascii_lower(r.host).contains(g) &&
+                !to_ascii_lower(r.run_id).contains(g) {return false}
+        } else {
+            if !r.msg.contains(f.grep) && !r.app.contains(f.grep) &&
+                !r.host.contains(f.grep) && !r.run_id.contains(f.grep) {return false}
+        }
+    }
+    true
+}
+
+priv fn query_cached_logs(f:LogFilter,now:u64) -> LogQueryResult needs {std.sys.Fs} {
+    let cutoff=if f.since_sec==0 || now<=f.since_sec {0} else {now-f.since_sec}
+    let hdrs=load_log_index()
+    let matched=Vec.new<CachedLog>()
+    let scanned:u64=0
+    let skipped:u64=0
+    let raw_matched:u64=0
+    for h in hdrs {
+        if !chunk_may_match(h,f,cutoff) {
+            skipped+=1
+            continue
+        }
+        scanned+=1
+        let raw=try {std.sys.Fs.read(log_chunk_path(h.chunk_id))?} catch {std.sys.IoError {..}=>continue}
+        let recs=decode_lseg(raw) ?? continue
+        for r in recs {
+            if cached_log_matches(r,f,cutoff) {
+                raw_matched+=r.repeat_count
+                matched.push(clone_cached_log(r))
+            }
+        }
+    }
+    let final_rows=if f.dedup {dedup_cached_logs(matched)} else {matched}
+    final_rows.sort_by { (a:CachedLog,b:CachedLog) -> Ordering =>
+        if a.last_ts!=b.last_ts {a.last_ts.cmp(b.last_ts)}
+        else if a.host!=b.host {std.text.cmp(a.host,b.host)}
+        else {a.template_hash.cmp(b.template_hash)}
+    }
+    LogQueryResult {rows:final_rows,chunks_scanned:scanned,chunks_skipped:skipped,raw_matched}
+}
+
+priv fn summarize_cached_logs(host:str,qr:LogQueryResult) -> LogSummary {
+    let s=empty_log_summary(host)
+    s.chunks_scanned=qr.chunks_scanned
+    s.chunks_skipped=qr.chunks_skipped
+    let deduped=dedup_cached_logs(qr.rows)
+    s.unique_count=deduped.len()
+    for r in deduped {
+        s.raw_total+=r.repeat_count
+        if r.level==4 {s.err_cnt+=r.repeat_count}
+        else if r.level==3 {s.warn_cnt+=r.repeat_count}
+        else if r.level==1 {s.debug_cnt+=r.repeat_count}
+        else {s.info_cnt+=r.repeat_count}
+        if r.kind==2 {s.tool_cnt+=r.repeat_count}
+        else if r.kind==3 {s.api_cnt+=r.repeat_count}
+        else if r.kind==5 {s.lifecycle_cnt+=r.repeat_count}
+        s.top.push(LogTemplateStat {
+            template_hash:r.template_hash,count:r.repeat_count,level:r.level,
+            app:r.app.clone(),sample:r.msg.clone()
+        })
+    }
+    s.top.sort_by { (a:LogTemplateStat,b:LogTemplateStat) -> Ordering =>
+        if a.count!=b.count {b.count.cmp(a.count)}
+        else {a.template_hash.cmp(b.template_hash)}
+    }
+    while s.top.len()>10 {let _=s.top.pop() ?? break}
+    s
+}
+
+// --- Incremental Local File Ingestion (with Secret Redaction + Rotation Support) ---
+
+priv fn infer_line_level(line:str) -> u8 {
+    let lo=to_ascii_lower(line)
+    if lo.contains("error") || lo.contains("fatal") || lo.contains("panic") || lo.contains("exception") || lo.contains("err ") {return 4}
+    if lo.contains("warn") || lo.contains("reconnect") || lo.contains("retry") || lo.contains("timed out") {return 3}
+    if lo.contains("debug") || lo.contains("trace") {return 1}
+    2
+}
+
+priv struct IngestTarget {
+    path:str,
+    host:str,
+    app:str,
+    run_id:str
+}
+
+priv fn ingest_log_file(tgt:IngestTarget,now:u64) -> (u64,u64,Vec<CachedLog>)
+    needs {std.sys.Fs} fails {std.sys.IoError} {
+    let path=tgt.path
+    let host=tgt.host
+    let app=tgt.app
+    let run_id=tgt.run_id
+    if !(std.sys.Fs.exists(path) ?? false) {return (0,0,Vec.new<CachedLog>())}
+    let meta=std.sys.Fs.stat(path)?
+    let bms=load_log_bookmarks()
+    let bm_idx:u64=bms.len()
+    for i in 0..bms.len() {
+        if bms[i].path==path {bm_idx=i; break}
+    }
+    let start_off:u64=if bm_idx<bms.len() {
+        if meta.len<bms[bm_idx].offset {0} else {bms[bm_idx].offset}
+    } else {0}
+    if meta.len<=start_off {return (0,0,Vec.new<CachedLog>())}
+
+    let raw=std.sys.Fs.read(path)?
+    let slice_start=if raw.len()>start_off && raw.len()-start_off>LOG_INGEST_MAX_BYTES {
+        raw.len()-LOG_INGEST_MAX_BYTES
+    } else {start_off}
+    let text=std.text.from_utf8_slice(raw[slice_start..raw.len()]) ?? ""
+    let clean_host=sanitize_host_label(host)
+    let clean_app=if valid_topic(app) {app.clone()} else {"agent"}
+    let recs=Vec.new<CachedLog>()
+    for line in text.lines() {
+        let msg=redact_log_msg(line)
+        if msg.is_empty() {continue}
+        let lvl=infer_line_level(msg)
+        let kind=classify_log_kind(lvl,msg)
+        let th=compute_template_hash(clean_app,lvl,msg)
+        recs.push(CachedLog {
+            first_ts:now,last_ts:now,repeat_count:1,template_hash:th,
+            level:lvl,kind,host:clean_host.clone(),app:clean_app.clone(),
+            run_id:run_id.clone(),msg
+        })
+    }
+    let (_,raw_cnt,dedup_cnt)=cache_append_logs(recs)?
+    let new_bm=LogBookmark {path:path.clone(),offset:raw.len(),last_size:raw.len(),last_ts:now}
+    if bm_idx<bms.len() {bms[bm_idx]=new_bm} else {bms.push(new_bm)}
+    save_log_bookmarks(bms)?
+    let deduped=dedup_cached_logs(recs)
+    (raw_cnt,dedup_cnt,deduped)
+}
+
+priv fn auto_discover_log_files() -> Vec<(str,str,str)> needs {std.sys.Fs} {
+    let found=Vec.new<(str,str,str)>()
+    // 1. Portal supervised plugin logs (`.portal/plugins/<name>/plugin.log`)
+    let p_entries=try {std.sys.Fs.list(PLUGINS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+    for e in p_entries {
+        let p=plugin_log_path(e.name)
+        if std.sys.Fs.exists(p) ?? false {
+            found.push((p,e.name.clone(),""))
+        }
+    }
+    // 2. Portal agent session logs (`.portal/agent/logs/<run_id>.log`)
+    let a_dir=".portal/agent/logs"
+    let a_entries=try {std.sys.Fs.list(a_dir)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+    for e in a_entries {
+        if e.name.ends_with(".log") {
+            let rid=e.name[0..e.name.len()-4].clone()
+            found.push(("$a_dir/${e.name}","agent",rid))
+        }
+    }
+    found
+}
+
+// --- Pushdown Binary Mesh Log Query Responder (runs inside `portal watch run`) ---
+
+priv fn evaluate_local_lq1(room:Room,host:str,q:LogMeshQuery,now:u64) -> LogMeshReply needs {Box,std.sys.Fs} {
+    let since_sec=if q.since_ts==0 || now<=q.since_ts {0} else {now-q.since_ts}
+    let f=LogFilter {
+        host:host.clone(),
+        app:q.app.clone(),
+        level:if q.level==0 {""} else {log_code_to_level(q.level)},
+        kind:if q.kind==0 {""} else {log_kind_name(q.kind)},
+        run_id:q.run_id.clone(),
+        grep:q.grep.clone(),
+        ignore_case:q.ignore_case,
+        dedup:q.dedup || q.summary_mode,
+        mesh:false,
+        since_sec,
+        limit:if q.limit==0 {50} else {q.limit},
+        timeout_sec:0
+    }
+    let qr=query_cached_logs(f,now)
+
+    // Also merge local `logs` rolling feed PLG1 records for this host so emitted mesh logs appear seamlessly
+    let feed_rows=try {load_mesh_logs(room,f,now)?} catch {
+        SyncError {..}=>Vec.new<(str,u64,LogRecord)>(),
+        std.sys.IoError {..}=>Vec.new<(str,u64,LogRecord)>()
+    }
+    for row in feed_rows {
+        let (_,_,lr)=row
+        let lvl=log_level_to_code(lr.level)
+        let kind=classify_log_kind(lvl,lr.msg)
+        let cl=CachedLog {
+            first_ts:lr.ts,last_ts:lr.ts,repeat_count:1,
+            template_hash:compute_template_hash(lr.app,lvl,lr.msg),
+            level:lvl,kind,host:lr.host.clone(),app:lr.app.clone(),run_id:"",msg:lr.msg.clone()
+        }
+        if cached_log_matches(cl,f,q.since_ts) {
+            qr.raw_matched+=1
+            qr.rows.push(cl)
+        }
+    }
+    if f.dedup {qr.rows=dedup_cached_logs(qr.rows)}
+    qr.rows.sort_by { (a:CachedLog,b:CachedLog) -> Ordering =>
+        if a.last_ts!=b.last_ts {a.last_ts.cmp(b.last_ts)}
+        else {a.template_hash.cmp(b.template_hash)}
+    }
+
+    if q.summary_mode {
+        let sum=summarize_cached_logs(host,qr)
+        return LogMeshReply {
+            qid:q.qid,summary_mode:true,
+            chunks_scanned:sum.chunks_scanned,chunks_skipped:sum.chunks_skipped,
+            raw_matched:sum.raw_total,dedup_matched:sum.unique_count,
+            host:host.clone(),rows:Vec.new<CachedLog>(),summary:sum
+        }
+    }
+    let total_dedup=qr.rows.len()
+    let capped=Vec.new<CachedLog>()
+    let from_i=if f.limit>0 && qr.rows.len()>f.limit {qr.rows.len()-f.limit} else {0}
+    for i in from_i..qr.rows.len() {capped.push(clone_cached_log(qr.rows[i]))}
+    LogMeshReply {
+        qid:q.qid,summary_mode:false,
+        chunks_scanned:qr.chunks_scanned,chunks_skipped:qr.chunks_skipped,
+        raw_matched:qr.raw_matched,dedup_matched:total_dedup,
+        host:host.clone(),rows:capped,summary:empty_log_summary(host)
+    }
+}
+
+priv fn tick_log_queries(mut st:LogQueryDaemon,room:Room,pair:[u8],host:str,now_mono:u64)
+    needs {Box,std.sys.Fs,std.sys.Clock} {
+    if now_mono<st.next_poll {return}
+    st.next_poll=now_mono+LOG_Q_POLL_NS
+    let ws=list_feed_writers(LOGS_Q_FEED)
+    if ws.is_empty() {return}
+    let now_wall=wall_now_sec()
+    let cutoff=if now_wall>LOGS_Q_RETAIN_SEC {now_wall-LOGS_Q_RETAIN_SEC} else {0}
+    for w in ws {
+        if !room.writers.contains(w) {continue}
+        let recs=try {read_writer_feed(LOGS_Q_FEED,w,room.owner,cutoff,0)?} catch {
+            SyncError {..}=>continue,
+            std.sys.IoError {..}=>continue
+        }
+        for r in recs {
+            let q=decode_lq1(r.payload_bytes) ?? continue
+            if st.answered.contains(q.qid) {continue}
+            st.answered.insert(q.qid)
+            if !q.target_host.is_empty() && q.target_host!=host {continue}
+            let rep=evaluate_local_lq1(room,host,q,now_wall)
+            // Silent pruning: in row mode, transmit 0 bytes if this host had 0 matches!
+            if !rep.summary_mode && rep.rows.is_empty() {continue}
+            let _=try {
+                let _=append_local_feed_bytes(room,pair,LOGS_Q_FEED,encode_lr1(rep),LOGS_Q_RETAIN_SEC,now_wall)?
+                true
+            } catch {
+                SyncError {..}=>false,
+                std.sys.IoError {..}=>false
+            }
+        }
+    }
+    if st.answered.len()>512 {st.answered.clear()}
+}
+
+priv fn format_cached_log_row(r:CachedLog) -> str {
+    let lvl=if r.level==4 {"ERROR"} else if r.level==3 {"WARN "} else if r.level==1 {"DEBUG"} else {"INFO "}
+    let rep=if r.repeat_count>1 {" [x${r.repeat_count}]"} else {""}
+    let rid=if r.run_id.is_empty() {""} else {" (${r.run_id})"}
+    "${r.last_ts}  $lvl  ${r.host}/${r.app}$rid  [${log_kind_name(r.kind)}]$rep  ${r.msg}\n"
+}

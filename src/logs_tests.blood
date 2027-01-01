@@ -39,3 +39,97 @@ test "logs: duration parsing, secret redaction, and query filtering" {
     f.host="vm-eu"
     assert !log_matches_filter(r1,f)
 }
+
+test "logs cache: template normalization, 500x burst dedup, LIX1 skip-index pruning, and LQ1/LR1 binary codecs" {
+    // 1. Dynamic numbers, timestamps, IPs and hex IDs collapse to identical template hashes
+    let a="2027-01-01 14:39:22.296 reconnectAttempt=5386 delayMs=19504 host=100.87.0.37 trace=0x81f6ab9741c745f4"
+    let b="2027-01-01 14:39:42.811 reconnectAttempt=5387 delayMs=19505 host=100.87.0.37 trace=0x90a735b7993650b8"
+    assert normalize_log_template(a)==normalize_log_template(b)
+    let h1=compute_template_hash("chatgpt",3,a)
+    let h2=compute_template_hash("chatgpt",3,b)
+    assert h1==h2
+    assert classify_log_kind(2,"[assistant] tool_use(Bash)")==2
+    assert classify_log_kind(2,"URL: https://api.example.com/v1 streamGenerateContent")==3
+    assert classify_log_kind(4,"handshake timeout")==1
+
+    // 2. Binary roundtrips for PLG2, LQ1, and LR1 (both rows and summary modes)
+    let sample=CachedLog {
+        first_ts:1000,last_ts:1500,repeat_count:500,template_hash:h1,
+        level:3,kind:1,host:"rosie",app:"chatgpt",run_id:"run-42",msg:a.clone()
+    }
+    let dec_plg2=decode_plg2(encode_plg2(sample)) ?? {assert false; clone_cached_log(sample)}
+    assert dec_plg2==sample
+
+    let lq=LogMeshQuery {
+        qid:777,since_ts:900,ignore_case:true,summary_mode:false,dedup:true,
+        level:3,kind:1,limit:25,target_host:"rosie",app:"chatgpt",run_id:"run-42",grep:"reconnect"
+    }
+    let lq_raw=encode_lq1(lq)
+    assert lq_raw.len()<70
+    let dec_lq=decode_lq1(lq_raw) ?? {assert false; lq}
+    assert dec_lq==lq
+
+    // 3. MemFs chunked cache: 500 repeated storm lines collapse into 1 PLG2 record + LIX1 skips 9/10 non-matching chunks
+    provide {std.sys.MemFs} {
+        let storm=Vec.new<CachedLog>()
+        for i in 0..500 {
+            let line="reconnectAttempt=${5000+i} delayMs=${19000+i} failed on 100.87.0.37"
+            storm.push(CachedLog {
+                first_ts:1000+i,last_ts:1000+i,repeat_count:1,
+                template_hash:compute_template_hash("chatgpt",3,line),
+                level:3,kind:1,host:"rosie",app:"chatgpt",run_id:"",msg:line
+            })
+        }
+        let (cw,raw_c,ded_c)=cache_append_logs(storm)?
+        assert cw==1 && raw_c==500 && ded_c==1
+
+        // Add 9 unrelated noise chunks on other apps/hosts
+        for k in 0..9 {
+            let noise=[CachedLog {
+                first_ts:1000+k,last_ts:1000+k,repeat_count:1,
+                template_hash:compute_template_hash("telemetry",2,"nominal frame $k"),
+                level:2,kind:0,host:"vm-us",app:"telemetry",run_id:"",msg:"nominal frame $k"
+            }]
+            let _=cache_append_logs(noise)?
+        }
+
+        // Query for chatgpt reconnect on rosie -> LIX1 MUST skip all 9 unrelated chunks!
+        let f=default_log_filter()
+        f.host="rosie"
+        f.app="chatgpt"
+        f.grep="reconnect"
+        f.dedup=true
+        f.since_sec=3600
+        let qr=query_cached_logs(f,2000)
+        assert qr.chunks_skipped==9
+        assert qr.chunks_scanned==1
+        assert qr.raw_matched==500
+        assert qr.rows.len()==1
+        assert qr.rows[0].repeat_count==500
+
+        // Summary mode + LR1 roundtrip
+        let sum=summarize_cached_logs("rosie",qr)
+        assert sum.raw_total==500 && sum.warn_cnt==500 && sum.unique_count==1 && sum.top.len()==1
+        let lr=LogMeshReply {
+            qid:777,summary_mode:true,chunks_scanned:1,chunks_skipped:9,
+            raw_matched:500,dedup_matched:1,host:"rosie",
+            rows:Vec.new<CachedLog>(),summary:sum
+        }
+        let lr_dec=decode_lr1(encode_lr1(lr)) ?? {assert false; lr}
+        assert lr_dec.summary.raw_total==500 && lr_dec.summary.top[0].count==500
+
+        // Incremental file ingestion + secret redaction + zero re-read on second pass
+        publish("agent.log","INFO started claude-code run\nERROR Bearer topsecret999 timeout attempt 1\nERROR Bearer topsecret999 timeout attempt 2\n")?
+        let (r1,d1,_)=ingest_log_file(IngestTarget {path:"agent.log",host:"build-1",app:"claude-code",run_id:"run-9"},2000)?
+        assert r1==3 && d1==2
+        let (r2,d2,_)=ingest_log_file(IngestTarget {path:"agent.log",host:"build-1",app:"claude-code",run_id:"run-9"},2005)?
+        assert r2==0 && d2==0 // bookmark skips already-ingested bytes!
+        let f2=default_log_filter()
+        f2.host="build-1"
+        f2.app="claude-code"
+        f2.level="error"
+        let q2=query_cached_logs(f2,2010)
+        assert q2.rows.len()==1 && q2.rows[0].repeat_count==2
+        assert q2.rows[0].msg.contains("[REDACTED]") && !q2.rows[0].msg.contains("topsecret999")
+    }
+}

@@ -356,6 +356,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
     let peers=Vec.new<Neighbor>()
     let sup=supervisor_new()
     defer close_supervisor(move sup)
+    let log_q=log_query_daemon_new()
     put(root,NODE,d)
     put(root,STREAM,1)
     enroll(root,journal.room,me,mut peers)?
@@ -411,6 +412,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             poll=now+if now<active_until {10000000} else {100000000}
         }
         supervise_plugins(mut sup,journal.room,pair,local_host,now)
+        tick_log_queries(mut log_q,journal.room,pair,local_host,now)
         let before=journal.room.events.len()
         let online:u64=0
         let lan:u64=0

@@ -110,7 +110,50 @@ async function main() {
         assert.equal(exitCode, 0, `tail failed: ${tailErr}`);
         assert(tailOut.includes('LIVE_TAIL_MARKER_42'), `Expected live marker in tail output:\n${tailOut}`);
         console.log('PASS Act 2: live `portal logs tail` streamed remote event in real time');
-        console.log('PASS logs-test (all 2 acts)');
+
+        // Act 3: Incremental local agent-log ingestion + 500x template-hash burst deduplication + LIX1 skip-index
+        const stormFile = path.join(peerB, 'chatgpt-agent.log');
+        const stormLines = [];
+        for (let i = 0; i < 500; i++) {
+            stormLines.push(`2027-01-01 14:39:22.${String(i % 1000).padStart(3, '0')} WARN reconnectAttempt=${5000 + i} delayMs=${19000 + i} host=100.87.0.37 Bearer stormsecret${i}`);
+        }
+        fs.writeFileSync(stormFile, stormLines.join('\n') + '\n');
+
+        const ing1 = await runPortal(peerB, ['logs', 'ingest', '--file', stormFile, '--app', 'chatgpt', '--run', 'run-storm'], envB);
+        assert(ing1.includes('raw=500 dedup=1'), `Expected 500->1 template dedup, got: ${ing1}`);
+
+        // Second ingest with unchanged file must read 0 new bytes via LBM1 bookmark
+        const ing2 = await runPortal(peerB, ['logs', 'ingest', '--file', stormFile, '--app', 'chatgpt', '--run', 'run-storm'], envB);
+        assert(ing2.includes('raw=0 dedup=0'), `Expected 0 new bytes on repeat ingest, got: ${ing2}`);
+
+        // Add 5 unrelated noise chunks on peerB to verify LIX1 chunk skipping
+        for (let k = 0; k < 5; k++) {
+            const nf = path.join(peerB, `noise-${k}.log`);
+            fs.writeFileSync(nf, `INFO telemetry tick ${k} nominal\n`);
+            await runPortal(peerB, ['logs', 'ingest', '--file', nf, '--app', 'telemetry'], envB);
+        }
+        const cacheStats = await runPortal(peerB, ['logs', 'cache', 'stats'], envB);
+        assert(cacheStats.includes('chunks=6') && cacheStats.includes('raw_lines=505') && cacheStats.includes('dedup_recs=6'), cacheStats);
+        console.log(`PASS Act 3: incremental bookmark ingest collapsed 500 storm lines -> 1 PLG2 record (${cacheStats.trim()})`);
+
+        // Act 4: Pushdown binary LQ1/LR1 mesh summary & query + read-through local cache on peerA (0 KV growth!)
+        const sumOut = await waitUntil('peerA receives binary LR1 pushdown summary from node-b', async () => {
+            const out = await runPortal(peerA, ['logs', 'summary', '--host', 'node-b', '--app', 'chatgpt', '--mesh', '--timeout', '3s'], envA);
+            return out.includes('SUMMARY host=node-b raw=500 unique=1') && out.includes('chunks_skipped=5') ? out : null;
+        }, 15000);
+        assert(sumOut.includes('[x500]') && sumOut.includes('[REDACTED]') && !sumOut.includes('stormsecret'), sumOut);
+
+        const meshQ = await runPortal(peerA, ['logs', 'query', '--host', 'node-b', '--app', 'chatgpt', '--grep', 'reconnect', '--dedup', '--mesh', '--timeout', '3s'], envA);
+        assert(meshQ.includes('[x500]') && meshQ.includes('cached_remote=1') && meshQ.includes('chunks_skipped=5'), meshQ);
+
+        // Read-through local cache hit on peerA (NO --mesh, 0 network RTT!)
+        const localHit = await runPortal(peerA, ['logs', 'query', '--host', 'node-b', '--app', 'chatgpt', '--grep', 'reconnect'], envA);
+        assert(localHit.includes('node-b/chatgpt') && localHit.includes('[x500]'), `Expected local read-through cache hit:\n${localHit}`);
+
+        const eventsFinalA = await getEvents(peerA, envA);
+        assert.equal(eventsFinalA, eventsBeforeA, `Autobase events must remain unchanged (before=${eventsBeforeA}, after=${eventsFinalA})`);
+        console.log('PASS Act 4: pushdown LQ1/LR1 mesh summary & query skipped 5/6 chunks, cached remote PLG2 locally (0 RTT hit, 0 KV growth)');
+        console.log('PASS logs-test (all 4 acts)');
     } finally {
         try { await runPortal(peerA, ['watch', 'stop'], envA); } catch {}
         try { await runPortal(peerB, ['watch', 'stop'], envB); } catch {}

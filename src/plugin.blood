@@ -728,7 +728,32 @@ priv fn plugin_sign_cmd(index_path:str) needs {Dht,Box,std.sys.Fs,std.sys.Random
     std.sys.Stdio.write_out("signed index=$index_path sig=$sig_path key=$pk\n")?
 }
 
-priv fn plugin_run_cmd(a:[str]) -> u8 needs {std.sys.Fs,std.sys.Process}
+priv fn plugin_child_env() -> std.Option<Vec<str>> needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return .None}},
+        .None=>{}
+    }
+    let exe_opt:std.Option<str>=try {std.Option.Some(std.sys.Process.self_path()?)} catch {
+        std.sys.IoError {..}=>.None
+    }
+    let exe=match exe_opt {
+        .Some(p)=>p,
+        .None=>return .None
+    }
+    if exe.is_empty() {return .None}
+    let entries=Vec.new<str>()
+    for e in std.sys.Env.vars_bytes() {
+        let k=e.key.to_str() ?? continue
+        let v=e.value.to_str() ?? continue
+        if k.is_empty() || k=="PORTAL_BIN" || k=="BLOOD_PROFILE_STATS_FD" ||
+            k=="BLOOD_PROFILE_ALLOC_SITES" || k=="BLOOD_PROFILE_STATS_PPID" {continue}
+        entries.push("$k=$v")
+    }
+    entries.push("PORTAL_BIN=$exe")
+    .Some(entries)
+}
+
+priv fn plugin_run_cmd(a:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process}
     fails {SyncError,std.sys.IoError} {
     let name=a[2]
     let st=load_slot_state(name)?
@@ -740,6 +765,7 @@ priv fn plugin_run_cmd(a:[str]) -> u8 needs {std.sys.Fs,std.sys.Process}
         fail SyncError {message:"Plugin binary missing at $bin"}
     }
     let cmd=std.sys.command(bin)
+    cmd.env=plugin_child_env()
     for i in 3..a.len() {cmd.args.push(a[i].clone())}
     let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
         stdin:.Inherit,stdout:.Inherit,stderr:.Inherit,
@@ -1001,7 +1027,7 @@ priv fn close_supervisor(move sup:PluginSupervisor) needs {std.sys.Process} {
 }
 
 priv fn spawn_managed(name:str,st:SlotState,args:[str],now:u64) -> std.Option<std.sys.IoChild>
-    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
     let bin=plugin_bin_path(name,st.active,st.active_exe)
     if !(std.sys.Fs.exists(bin) ?? false) {
         std.sys.Stdio.eprintln("Plugin $name: missing binary $bin")
@@ -1009,6 +1035,7 @@ priv fn spawn_managed(name:str,st:SlotState,args:[str],now:u64) -> std.Option<st
     }
     let log=plugin_log_path(name)
     let cmd=std.sys.command(bin)
+    cmd.env=plugin_child_env()
     for arg in args {cmd.args.push(arg.clone())}
     let spawned=try {
         std.sys.spawn_io(cmd,std.sys.SpawnOptions {

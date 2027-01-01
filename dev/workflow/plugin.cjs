@@ -70,10 +70,14 @@ if [ "\${1:-}" = "--self-check" ]; then
     echo "OK worker ${version} self-check"
     exit 0
 fi
+if [ "\${1:-}" = "--print-portal-bin" ]; then
+    echo "PORTAL_BIN=\${PORTAL_BIN:-}"
+    exit 0
+fi
 MARKER="\${1:-/dev/null}"
 trap 'exit 0' TERM INT
 while true; do
-    echo "${version}:$$" > "$MARKER"
+    echo "${version}:$$:\${PORTAL_BIN:-}" > "$MARKER"
     sleep 0.2
 done
 `;
@@ -186,13 +190,22 @@ async function main() {
         assert(enOut.includes('enabled name=worker'), enOut);
 
         await runPortal(nodeDir, ['watch', 'start']);
-        const seenV1 = await waitUntil('worker 1.0.0 running', () => {
+        const seenV1 = await waitUntil('worker 1.0.0 running with PORTAL_BIN injected', () => {
             if (!fs.existsSync(marker)) return null;
             const s = fs.readFileSync(marker, 'utf8').trim();
             return s.startsWith('1.0.0:') ? s : null;
         });
-        const pidV1 = Number(seenV1.split(':')[1]);
+        const partsV1 = seenV1.split(':');
+        const pidV1 = Number(partsV1[1]);
+        const injectedBin = partsV1.slice(2).join(':');
         assert(pidV1 > 0);
+        assert.equal(fs.realpathSync(injectedBin), fs.realpathSync(PORTAL), `Expected PORTAL_BIN=${PORTAL} in supervised child, got: ${injectedBin}`);
+
+        // Also verify `portal plugin run` injects PORTAL_BIN even with minimal PATH and unset PORTAL_BIN
+        const strippedEnv = { PATH: '/usr/bin:/bin', PORTAL_BIN: '' };
+        const runBinOut = await runPortal(nodeDir, ['plugin', 'run', 'worker', '--print-portal-bin'], false, strippedEnv);
+        const runBinVal = runBinOut.trim().replace(/^PORTAL_BIN=/, '');
+        assert.equal(fs.realpathSync(runBinVal), fs.realpathSync(PORTAL), `Expected PORTAL_BIN=${PORTAL} in plugin run, got: ${runBinOut}`);
 
         await waitUntil('worker 1.0.0 promoted (pending=false)', async () => {
             const st = await runPortal(nodeDir, ['plugin', 'status']);
@@ -232,7 +245,7 @@ async function main() {
         // Wait past one more auto-update interval (2.5s) to prove failed_sha256 prevents oscillation
         await new Promise((r) => setTimeout(r, 2500));
         const afterWait = fs.readFileSync(marker, 'utf8').trim();
-        assert.equal(afterWait, `1.1.0:${pidBack}`, `Expected stable 1.1.0 PID after rollback, got ${afterWait}`);
+        assert(afterWait.startsWith(`1.1.0:${pidBack}:`), `Expected stable 1.1.0 PID after rollback, got ${afterWait}`);
         console.log(`PASS Act 4: broken v1.2.0-broken auto-rolled back to slot b (1.1.0, pid=${pidBack}) without crash-loop`);
 
         // Act 5: Security gates — tampered signature & bad SHA-256 rejected without touching active slot

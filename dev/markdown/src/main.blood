@@ -7,7 +7,7 @@ namespace markdown
 
 priv const DOC_TOPIC_PREFIX:str="md-"
 priv const DOC_META_PREFIX:str="md/docs/"
-priv const CMD_TIMEOUT_NS:u64=15000000000
+priv const CMD_TIMEOUT_NS:u64=30000000000
 
 @derive(std.Json,std.Eq)
 priv struct DocMeta {

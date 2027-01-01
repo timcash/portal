@@ -13,6 +13,7 @@ namespace portal
 //     without broadcasting history to the whole mesh.
 
 priv const FEED_MAGIC:u32=0x50464431
+priv const FEED_PULL_MAGIC:u32=0x50465131
 priv const FEED_TAIL:u32=0x50574631
 priv const FEED_PULL_REQ:u32=0x50574632
 priv const FEED_PULL_RES:u32=0x50574633
@@ -49,6 +50,7 @@ priv struct FeedRecord {
     prev_hash:str,
     name:str,
     payload:str,
+    payload_bytes:Vec<u8>,
     hash:str,
     raw:Vec<u8>
 }
@@ -121,20 +123,19 @@ priv fn save_feed_head(h:FeedHead) needs {std.sys.Fs} fails {std.sys.IoError} {
 }
 
 // PFD1 | owner(32) | writer(32) | seq(u64) | ts(u64) | prev_hash(32)
-//      | name_len(u8) | payload_len(u16) | name | payload | sig(64)
-priv fn sign_feed_record(
-    owner:str,pair:[u8],seq:u64,ts:u64,prev_hash:str,name:str,payload:str
+//      | name_len(u8) | payload_len(u16) | name | payload(raw bytes) | sig(64)
+priv fn sign_feed_record_bytes(
+    owner:str,pair:[u8],seq:u64,ts:u64,prev_hash:str,name:str,payload_bytes:[u8]
 ) -> FeedRecord needs {Box} fails {SyncError} {
     if pair.len()!=96 {fail SyncError {message:"Invalid signing identity"}}
     if !valid_topic(name) {fail SyncError {message:"Feed name must be 1-32 lowercase [a-z0-9_-]"}}
-    if payload.is_empty() || payload.len()>FEED_MAX_PAYLOAD {
+    if payload_bytes.is_empty() || payload_bytes.len()>FEED_MAX_PAYLOAD {
         fail SyncError {message:"Feed payload must be 1-4096 bytes"}
     }
-    check_text(payload)?
     if seq==0 {fail SyncError {message:"Feed sequence must start at 1"}}
     let prev=if seq==1 || prev_hash.is_empty() {zero_hash()} else {prev_hash.clone()}
     let writer=hex(pair[0..32])
-    let b=std.bytes.Bytes.with_capacity(180+name.len()+payload.len())
+    let b=std.bytes.Bytes.with_capacity(180+name.len()+payload_bytes.len())
     b.push_u32_be(FEED_MAGIC)
     put_key(mut b,owner)?
     b.push_bytes(pair[0..32])
@@ -142,18 +143,26 @@ priv fn sign_feed_record(
     b.push_u64_be(ts)
     put_key(mut b,prev)?
     b.push_byte(name.len().to_u8())
-    b.push_u16_be(payload.len().to_u16())
+    b.push_u16_be(payload_bytes.len().to_u16())
     b.push_str(name)
-    b.push_str(payload)
+    b.push_bytes(payload_bytes)
     let sig:[u8;64]=[0;64]
     if Box.sign(mut sig,0,b,b.len(),pair[32..96])!=0 {fail SyncError {message:"Feed signing failed"}}
     b.push_bytes(sig)
     let raw=std.bytes.Bytes.into_vec(move b)
     let h=fingerprint(raw)?
+    let ptext=std.text.from_utf8_slice(payload_bytes) ?? ""
     FeedRecord {
         owner:owner.clone(),writer,seq,ts,prev_hash:prev,
-        name:name.clone(),payload:payload.clone(),hash:h,raw
+        name:name.clone(),payload:ptext,payload_bytes:payload_bytes.to_vec(),hash:h,raw
     }
+}
+
+priv fn sign_feed_record(
+    owner:str,pair:[u8],seq:u64,ts:u64,prev_hash:str,name:str,payload:str
+) -> FeedRecord needs {Box} fails {SyncError} {
+    check_text(payload)?
+    sign_feed_record_bytes(owner,pair,seq,ts,prev_hash,name,std.bytes.of_str(payload))?
 }
 
 priv fn verify_feed_record(raw:[u8],expected_owner:str) -> FeedRecord needs {Box} fails {SyncError} {
@@ -179,10 +188,10 @@ priv fn verify_feed_record(raw:[u8],expected_owner:str) -> FeedRecord needs {Box
     }
     let name=std.text.from_utf8_slice(raw[119..119+nlen]) ?? fail SyncError {message:"Invalid feed name"}
     if !valid_topic(name) {fail SyncError {message:"Invalid feed name"}}
-    let payload=std.text.from_utf8_slice(raw[119+nlen..end]) ?? fail SyncError {message:"Invalid feed payload"}
-    check_text(payload)?
+    let pslice=raw[119+nlen..end]
+    let payload=std.text.from_utf8_slice(pslice) ?? ""
     let hash=fingerprint(raw)?
-    FeedRecord {owner,writer,seq,ts,prev_hash,name,payload,hash,raw:raw.to_vec()}
+    FeedRecord {owner,writer,seq,ts,prev_hash,name,payload,payload_bytes:pslice.to_vec(),hash,raw:raw.to_vec()}
 }
 
 priv fn append_chunk_record(name:str,writer:str,seq:u64,raw:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
@@ -313,7 +322,7 @@ priv fn ingest_feed_record(rec:FeedRecord,retain_sec:u64,now_sec:u64) -> bool
     true
 }
 
-priv fn append_local_feed(room:Room,pair:[u8],name:str,payload:str,retain_sec:u64,now_sec:u64) -> FeedRecord
+priv fn append_local_feed_bytes(room:Room,pair:[u8],name:str,payload_bytes:[u8],retain_sec:u64,now_sec:u64) -> FeedRecord
     needs {Box,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
     let me=hex(pair[0..32])
     if !room.writers.contains(me) {fail SyncError {message:"Writer not authorized in this room"}}
@@ -326,13 +335,19 @@ priv fn append_local_feed(room:Room,pair:[u8],name:str,payload:str,retain_sec:u6
         .Some(h)=>{next_seq=h.seq+1; prev_hash=h.hash},
         .None=>{}
     }
-    let rec=sign_feed_record(room.owner,pair,next_seq,now_sec,prev_hash,name,payload)?
+    let rec=sign_feed_record_bytes(room.owner,pair,next_seq,now_sec,prev_hash,name,payload_bytes)?
     let _=ingest_feed_record(FeedRecord {
         owner:rec.owner.clone(),writer:rec.writer.clone(),seq:rec.seq,ts:rec.ts,
         prev_hash:rec.prev_hash.clone(),name:rec.name.clone(),payload:rec.payload.clone(),
-        hash:rec.hash.clone(),raw:rec.raw.clone()
+        payload_bytes:rec.payload_bytes.clone(),hash:rec.hash.clone(),raw:rec.raw.clone()
     },retain_sec,now_sec)?
     rec
+}
+
+priv fn append_local_feed(room:Room,pair:[u8],name:str,payload:str,retain_sec:u64,now_sec:u64) -> FeedRecord
+    needs {Box,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
+    check_text(payload)?
+    append_local_feed_bytes(room,pair,name,std.bytes.of_str(payload),retain_sec,now_sec)?
 }
 
 priv fn read_writer_feed(name:str,writer:str,expected_owner:str,since_ts:u64,after_seq:u64) -> Vec<FeedRecord>
@@ -346,7 +361,7 @@ priv fn read_writer_feed(name:str,writer:str,expected_owner:str,since_ts:u64,aft
                 out.push(FeedRecord {
                     owner:r.owner.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
                     prev_hash:r.prev_hash.clone(),name:r.name.clone(),payload:r.payload.clone(),
-                    hash:r.hash.clone(),raw:r.raw.clone()
+                    payload_bytes:r.payload_bytes.clone(),hash:r.hash.clone(),raw:r.raw.clone()
                 })
             }
         }
@@ -447,17 +462,37 @@ priv fn collect_hot_feed_batch(room:Room,now_sec:u64,mut peer_seen:Map<str,u64>)
     out
 }
 
+// Compact binary FeedPullRequest (`PFQ1`): 62 + name_len bytes (zero JSON on wire)
+// PFQ1(4) | id(8) | since_ts(8) | after_seq(8) | hops(1) | name_len(1) | writer(32) | name
 priv fn encode_pull_req(req:FeedPullRequest) -> std.bytes.Bytes {
-    let b=std.bytes.Bytes.new()
-    b.push_str(std.json.encode(req))
+    let b=std.bytes.Bytes.with_capacity(62+req.name.len())
+    b.push_u32_be(FEED_PULL_MAGIC)
+    b.push_u64_be(req.id)
+    b.push_u64_be(req.since_ts)
+    b.push_u64_be(req.after_seq)
+    b.push_byte(if req.hops>255 {255} else {req.hops.to_u8()})
+    b.push_byte(req.name.len().to_u8())
+    let _=try {b.push_hex_decoded(req.writer)?;true} catch {std.Malformed {..}=>false}
+    b.push_str(req.name)
     b
 }
 
 priv fn decode_pull_req(data:[u8]) -> FeedPullRequest fails {SyncError} {
-    let text=std.text.from_utf8_slice(data) ?? fail SyncError {message:"Invalid feed pull request"}
-    let req=std.json.decode<FeedPullRequest>(text) ?? fail SyncError {message:"Invalid feed pull JSON"}
-    if !valid_topic(req.name) || !valid_key(req.writer) {fail SyncError {message:"Invalid feed pull target"}}
-    req
+    if data.len()<63 || !matches(data,0,FEED_PULL_MAGIC) {
+        fail SyncError {message:"Invalid binary feed pull request"}
+    }
+    let id=std.bytes.load_u64_be(data,4)
+    let since_ts=std.bytes.load_u64_be(data,12)
+    let after_seq=std.bytes.load_u64_be(data,20)
+    let hops=data[28].to_u64()
+    let nlen=data[29].to_u64()
+    if nlen==0 || nlen>32 || 62+nlen!=data.len() {
+        fail SyncError {message:"Invalid binary feed pull request lengths"}
+    }
+    let writer=hex(data[30..62])
+    let name=std.text.from_utf8_slice(data[62..62+nlen]) ?? fail SyncError {message:"Invalid feed pull name"}
+    if !valid_topic(name) || !valid_key(writer) {fail SyncError {message:"Invalid feed pull target"}}
+    FeedPullRequest {id,name,writer,since_ts,after_seq,hops}
 }
 
 priv fn encode_pull_res(id:u64,packed:[u8]) -> std.bytes.Bytes {
@@ -497,11 +532,17 @@ priv fn feed_args(a:[str]) -> bool {
     if sub=="cadence" {return a.len()==2}
     if sub=="heads" {return a.len()==3 && valid_topic(a[2])}
     if sub=="append" {
-        if a.len()==4 {return valid_topic(a[2]) && !a[3].is_empty()}
-        if a.len()==6 && a[4]=="--retain" {
-            return valid_topic(a[2]) && !a[3].is_empty() && parse_u64_strict(a[5]).is_some()
+        if a.len()<4 || !valid_topic(a[2]) || a[3].is_empty() {return false}
+        let i:u64=4
+        while i<a.len() {
+            if a[i]=="--retain" {
+                if i+1>=a.len() || parse_u64_strict(a[i+1]).is_none() {return false}
+                i+=2
+            } else if a[i]=="--hex" {
+                i+=1
+            } else {return false}
         }
-        return false
+        return true
     }
     if sub=="read" {
         if a.len()<3 || !valid_topic(a[2]) {return false}
@@ -513,6 +554,8 @@ priv fn feed_args(a:[str]) -> bool {
             } else if a[i]=="--since" || a[i]=="--limit" {
                 if i+1>=a.len() || parse_u64_strict(a[i+1]).is_none() {return false}
                 i+=2
+            } else if a[i]=="--hex" {
+                i+=1
             } else {return false}
         }
         return true
@@ -549,7 +592,14 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
     if sub=="append" {
         let name=a[2]
         let payload=a[3]
-        let retain=if a.len()==6 {parse_u64_strict(a[5]) ?? FEED_DEFAULT_RETAIN_SEC} else {FEED_DEFAULT_RETAIN_SEC}
+        let retain:u64=FEED_DEFAULT_RETAIN_SEC
+        let hex_mode=false
+        let i:u64=4
+        while i<a.len() {
+            if a[i]=="--retain" {retain=parse_u64_strict(a[i+1]) ?? FEED_DEFAULT_RETAIN_SEC; i+=2}
+            else if a[i]=="--hex" {hex_mode=true; i+=1}
+            else {i+=1}
+        }
         let seed=std.sys.Fs.read_regular_bounded_nofollow(".peer-seed",32)?
         if seed.len()!=32 {fail SyncError {message:"Invalid identity"}}
         let opts=Options {bootstrap:0}
@@ -565,8 +615,15 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
         let pair:[u8;96]=[0;96]
         Dht.keys(d,mut pair)
         defer Dht.wipe(mut pair)
-        let rec=append_local_feed(room,pair,name,payload,retain,wall_now_sec())?
-        std.sys.Stdio.write_out("APPEND $name seq=${rec.seq} ts=${rec.ts} hash=${rec.hash[0..12]}\n")?
+        let rec=if hex_mode {
+            let b=std.bytes.Bytes.new()
+            let _=b.push_hex_decoded(payload) ?? fail SyncError {message:"Invalid hex payload"}
+            let raw_p=std.bytes.Bytes.into_vec(move b)
+            append_local_feed_bytes(room,pair,name,raw_p,retain,wall_now_sec())?
+        } else {
+            append_local_feed(room,pair,name,payload,retain,wall_now_sec())?
+        }
+        std.sys.Stdio.write_out("APPEND $name seq=${rec.seq} ts=${rec.ts} bytes=${rec.payload_bytes.len()} hash=${rec.hash[0..12]}\n")?
         return
     }
     if sub=="read" {
@@ -574,11 +631,13 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
         let filter_writer=""
         let since_sec:u64=FEED_DEFAULT_RETAIN_SEC
         let limit:u64=0
+        let hex_mode=false
         let i:u64=3
         while i<a.len() {
             if a[i]=="--writer" {filter_writer=a[i+1].clone(); i+=2}
             else if a[i]=="--since" {since_sec=parse_u64_strict(a[i+1]) ?? FEED_DEFAULT_RETAIN_SEC; i+=2}
             else if a[i]=="--limit" {limit=parse_u64_strict(a[i+1]) ?? 0; i+=2}
+            else if a[i]=="--hex" {hex_mode=true; i+=1}
             else {i+=1}
         }
         let now=wall_now_sec()
@@ -596,7 +655,7 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
                 all.push(FeedRecord {
                     owner:r.owner.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
                     prev_hash:r.prev_hash.clone(),name:r.name.clone(),payload:r.payload.clone(),
-                    hash:r.hash.clone(),raw:r.raw.clone()
+                    payload_bytes:r.payload_bytes.clone(),hash:r.hash.clone(),raw:r.raw.clone()
                 })
             }
         }
@@ -609,7 +668,13 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
         let out=std.bytes.Bytes.new()
         for idx in start..all.len() {
             let r=all[idx]
-            out.push_str("${r.ts}\t${r.writer}\t${r.seq}\t${r.payload}\n")
+            if hex_mode {
+                out.push_str("${r.ts}\t${r.writer}\t${r.seq}\t${hex(r.payload_bytes)}\n")
+            } else if !r.payload.is_empty() {
+                out.push_str("${r.ts}\t${r.writer}\t${r.seq}\t${r.payload}\n")
+            } else {
+                out.push_str("${r.ts}\t${r.writer}\t${r.seq}\thex:${hex(r.payload_bytes)}\n")
+            }
         }
         if !out.is_empty() {std.sys.Stdio.write_out(out)?}
         return

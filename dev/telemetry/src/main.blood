@@ -1,25 +1,25 @@
 namespace telemetry
 
-// Portal Telemetry Plugin (`portal-telemetry`):
-//   Uses Portal's two data planes cleanly:
-//     1. Rolling sparse signed feed (`portal feed append telemetry --retain 3600`):
-//        time-series metrics with dynamic mesh-budgeted cadence, deadband spike
-//        acceleration, eager 30s hot replication, and lazy 1h on-demand backfill
-//        (ZERO growth to the permanent Autobase room log `.portal/cores`).
-//     2. Autobase KV (`telemetry/<host>/hw`):
-//        hardware inventory (CPU, GPUs, disks, NICs, USB & plugged-in devices),
-//        appended ONLY when hardware actually changes.
+// Portal Telemetry Plugin (`portal-telemetry`)
+// 100% compact binary packets (ZERO JSON on disk, feed, KV, or wire):
+//   - TS1  (52 + host_len B)  rolling 1-hour time-series feed (`portal feed append --hex`)
+//   - THW1 (compact binary)   durable hardware inventory in KV (`telemetry/<host>/hw`)
+//   - TQ1 / TR1 (26 B / ~40 B) smart bound-pruned, timer-suppressed mesh summary queries
+//   - TTQ1 / TTR1             lazy on-demand OS/GPU `top` over ephemeral `telemetry-q` feed
 
-priv const FEED_NAME:str="telemetry"
 priv const DEFAULT_RETAIN_SEC:u64=3600
+priv const FEED_NAME:str="telemetry"
 
 priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
     if !explicit.is_empty() {return explicit.clone()}
-    let env_bin=std.os.env("PORTAL_BIN") ?? ""
+    let env_bin=std.sys.Env.var("PORTAL_BIN") ?? ""
     if !env_bin.is_empty() {return env_bin}
-    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
-    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
-    exe
+    if std.os.windows() {
+        if std.sys.Fs.exists(".\\portal.exe") ?? false {return ".\\portal.exe"}
+        return "portal.exe"
+    }
+    if std.sys.Fs.exists("./portal") ?? false {return "./portal"}
+    "portal"
 }
 
 priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
@@ -36,20 +36,18 @@ priv fn query_mesh_cadence(portal_bin:str) -> u64 needs {std.sys.Process} {
 priv fn publish_snapshot(portal_bin:str,snap:Snapshot,retain_sec:u64,mut last_hw_fp:str) -> bool
     needs {std.sys.Process,std.sys.Stdio} {
     let host=snap.hardware.host
-    let sample_json=std.json.encode(snap.sample)
-    // Append time-series sample to Portal's rolling/sparse feed (0 growth to Autobase KV log!).
+    let ts1_hex=bytes_to_hex(encode_ts1(snap.sample))
     let (ok,_)=run_portal(portal_bin,[
-        "feed","append",FEED_NAME,sample_json,"--retain","$retain_sec"
+        "feed","append",FEED_NAME,ts1_hex,"--retain","$retain_sec","--hex"
     ])
     if !ok {
-        std.sys.Stdio.eprintln("telemetry: failed to append rolling feed sample for $host via $portal_bin")
+        std.sys.Stdio.eprintln("telemetry: failed to append binary TS1 sample for $host via $portal_bin")
         return false
     }
-    // Only write hardware inventory to durable Autobase KV when hardware actually changes.
     let fp=hardware_fingerprint(snap.hardware)
     if fp!=last_hw_fp {
-        let hw_json=std.json.encode(snap.hardware)
-        let (hw_ok,_)=run_portal(portal_bin,["put","telemetry/$host/hw",hw_json])
+        let hw_hex=bytes_to_hex(encode_thw1(snap.hardware))
+        let (hw_ok,_)=run_portal(portal_bin,["put","telemetry/$host/hw",hw_hex])
         if hw_ok {last_hw_fp=fp}
     }
     true
@@ -57,17 +55,15 @@ priv fn publish_snapshot(portal_bin:str,snap:Snapshot,retain_sec:u64,mut last_hw
 
 priv fn lazy_pull_all_peers(portal_bin:str,since_sec:u64) needs {std.sys.Process} {
     let (ok_me,me_out)=run_portal(portal_bin,["id"])
-    let me=if ok_me {me_out.trim()} else {""}
-    let (ok,peers_out)=run_portal(portal_bin,["peers"])
-    if !ok {return}
+    let my_key=if ok_me {me_out.trim().clone()} else {""}
+    let (ok_p,peers_out)=run_portal(portal_bin,["peers"])
+    if !ok_p {return}
     for line in split_lines(peers_out) {
-        let cols=split_ws(line)
+        let cols=split_ws(line.trim())
         if cols.is_empty() {continue}
-        // `portal peers` prints lines like `owner <64-hex>` or `writer <64-hex>` or bare `<64-hex>`
-        for col in cols {
-            if col.len()==64 && col!=me {
-                let _=run_portal(portal_bin,["feed","pull",FEED_NAME,col.clone(),"--since","$since_sec"])
-            }
+        let pk=cols[0].clone()
+        if pk.len()==64 && pk!=my_key {
+            let _=run_portal(portal_bin,["feed","pull",FEED_NAME,pk,"--since","$since_sec"])
         }
     }
 }
@@ -76,7 +72,7 @@ priv fn format_snapshot_human(snap:Snapshot) -> str {
     let h=snap.hardware
     let s=snap.sample
     let out=std.bytes.Bytes.new()
-    out.push_str("HOST ${h.host} (${h.os}/${h.arch}) uptime=${s.uptime_sec}s\n")
+    out.push_str("HOST ${h.host} (${h.os}/${h.arch}) uptime=${s.uptime_sec}s  [TS1=${encode_ts1(s).len()}B THW1=${encode_thw1(h).len()}B]\n")
     out.push_str("  CPU:  ${h.cpu_model} (${h.cpu_cores} cores) util=${s.cpu_pct}%\n")
     out.push_str("  MEM:  ${s.mem_used_mb} / ${s.mem_total_mb} MB (${s.mem_pct}%)\n")
     for d in h.disks {
@@ -103,14 +99,13 @@ priv fn format_snapshot_human(snap:Snapshot) -> str {
     out.to_str() ?? ""
 }
 
-// Merge durable hardware inventory from Portal KV (`portal ls telemetry/`) with
-// time-series samples from Portal's rolling signed feed (`portal feed read telemetry`).
-priv fn parse_fleet_combined(kv_ls:str,feed_lines:str,now:u64,window_sec:u64) -> FleetOutput {
+// Merge binary THW1 hardware inventory from Portal KV (`portal ls telemetry/`) with
+// binary TS1 time-series records from Portal's rolling signed feed (`portal feed read --hex`).
+priv fn parse_fleet_binary(kv_ls:str,feed_hex_lines:str,now:u64,window_sec:u64) -> FleetOutput {
     let hosts=Vec.new<str>()
     let hw_map=Map.new<str,HostHardware>()
     let hist_map=Map.new<str,Vec<TelemetrySample>>()
 
-    // 1. Hardware inventory (and legacy KV fallback if present)
     for line in split_lines(kv_ls) {
         let tab=find_substr(line,"\t",0) ?? continue
         let key=line[0..tab]
@@ -118,22 +113,20 @@ priv fn parse_fleet_combined(kv_ls:str,feed_lines:str,now:u64,window_sec:u64) ->
         if !key.starts_with("telemetry/") {continue}
         let rest=key[10..key.len()]
         let parts=split_char(rest,47)
-        if parts.len()<2 {continue}
+        if parts.len()<2 || parts[1]!="hw" {continue}
         let hname=parts[0].clone()
-        if hname=="top_req" || hname=="top_res" {continue}
+        let raw=hex_to_bytes(val) ?? continue
+        let dec=decode_thw1(raw) ?? continue
         let known=for existing in hosts {if existing==hname {break true}} else {false}
         if !known {hosts.push(hname.clone())}
-        if parts[1]=="hw" {
-            let dec=std.json.decode<HostHardware>(val) ?? continue
-            hw_map.insert(hname,dec)
-        }
+        hw_map.insert(hname,dec)
     }
 
-    // 2. Signed rolling feed records: `TS\tWRITER\tSEQ\tPAYLOAD`
-    for line in split_lines(feed_lines) {
+    for line in split_lines(feed_hex_lines) {
         let parts=split_char(line,9)
         if parts.len()<4 {continue}
-        let dec=std.json.decode<TelemetrySample>(parts[3]) ?? continue
+        let raw=hex_to_bytes(parts[3]) ?? continue
+        let dec=decode_ts1(raw) ?? continue
         let hname=if !dec.host.is_empty() {dec.host.clone()} else {parts[1][0..12].clone()}
         let known=for existing in hosts {if existing==hname {break true}} else {false}
         if !known {hosts.push(hname.clone())}
@@ -159,10 +152,10 @@ priv fn parse_fleet_combined(kv_ls:str,feed_lines:str,now:u64,window_sec:u64) ->
 priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) -> str {
     let out=std.bytes.Bytes.new()
     if fleet.hosts.is_empty() {
-        out.push_str("No host telemetry in this Portal room yet. Enable the plugin with: portal plugin enable telemetry\n")
+        out.push_str("No binary telemetry in this Portal room yet. Enable the plugin with: portal plugin enable telemetry\n")
         return out.to_str() ?? ""
     }
-    out.push_str("PORTAL FLEET TELEMETRY (window=${fleet.window_sec}s, hosts=${fleet.hosts.len()})\n")
+    out.push_str("PORTAL FLEET TELEMETRY (binary TS1/THW1, window=${fleet.window_sec}s, hosts=${fleet.hosts.len()})\n")
     for r in fleet.hosts {
         if !filter_host.is_empty() && r.host!=filter_host {continue}
         let s=r.latest
@@ -192,7 +185,7 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
 }
 
 priv fn usage() -> str {
-    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry top [--host NAME | --all] [--limit N] [--sort cpu|mem|gpu] [--timeout SEC] [--json] [--portal BIN]\nportal-telemetry run [--interval auto|SEC] [--retain SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--since SEC] [--pull] [--history] [--portal BIN]\n"
+    "portal-telemetry --self-check\nportal-telemetry snapshot [--host NAME]\nportal-telemetry top [--host NAME | --all] [--limit N] [--sort cpu|mem|gpu] [--timeout SEC] [--portal BIN]\nportal-telemetry query (--top N|--bottom N|--sum|--avg|--min|--max|--count) METRIC [--agg now|min|avg|max|p50|p95] [--window 5m|1h] [--gpu-only] [--os macos|linux|windows] [--timeout SEC] [--portal BIN]\nportal-telemetry run [--interval auto|SEC] [--retain SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--host NAME] [--since SEC] [--pull] [--history] [--portal BIN]\n"
 }
 
 pub fn main() -> u8 {
@@ -207,13 +200,14 @@ pub fn main() -> u8 {
             let state=sampler_new()
             let host=detect_hostname()
             let snap=collect_snapshot(host,mut state,unix_now())
+            let ts1_b=encode_ts1(snap.sample).len()
+            let thw1_b=encode_thw1(snap.hardware).len()
             std.sys.Stdio.write_out(
-                "OK portal-telemetry host=${snap.hardware.host} platform=${snap.hardware.os}-${snap.hardware.arch} cpu=${snap.hardware.cpu_cores} gpus=${snap.hardware.gpus.len()} usb=${snap.sample.usb_count} devs=${snap.sample.dev_count}\n"
+                "OK portal-telemetry host=${snap.hardware.host} platform=${snap.hardware.os}-${snap.hardware.arch} cpu=${snap.hardware.cpu_cores} gpus=${snap.hardware.gpus.len()} usb=${snap.sample.usb_count} devs=${snap.sample.dev_count} ts1=${ts1_b}B thw1=${thw1_b}B\n"
             ) ?? return 8
             return 0
         }
 
-        let json_mode=false
         let all_hosts=false
         let show_history=false
         let do_pull=false
@@ -225,14 +219,54 @@ pub fn main() -> u8 {
         let portal_override=""
         let top_limit:u64=DEFAULT_TOP_LIMIT
         let top_sort="cpu"
-        let top_timeout:u64=15
+        let top_timeout:u64=12
+
+        // Smart binary query parameters
+        let q_op:u8=0
+        let q_k:u8=2
+        let q_metric:u8=0
+        let q_agg:u8=QAGG_AVG
+        let q_window:u64=3600
+        let q_flags:u8=0
+        let q_os:u8=0
+        let q_timeout:u64=3
+
         let i:u64=if a.is_empty() {0} else {1}
         while i<a.len() {
-            if a[i]=="--json" {json_mode=true; i+=1}
-            else if a[i]=="--all" {all_hosts=true; i+=1}
+            if a[i]=="--all" {all_hosts=true; i+=1}
             else if a[i]=="--history" {show_history=true; i+=1}
             else if a[i]=="--pull" {do_pull=true; i+=1}
-            else if a[i]=="--limit" && i+1<a.len() {
+            else if a[i]=="--gpu-only" {q_flags=q_flags|QFLAG_GPU_ONLY; i+=1}
+            else if a[i]=="--top" && i+1<a.len() {
+                q_op=QOP_TOP_K
+                let k=parse_u64_digits(a[i+1])
+                q_k=if k==0 {1} else if k>64 {64} else {k.to_u8()}
+                i+=2
+            } else if a[i]=="--bottom" && i+1<a.len() {
+                q_op=QOP_BOTTOM_K
+                let k=parse_u64_digits(a[i+1])
+                q_k=if k==0 {1} else if k>64 {64} else {k.to_u8()}
+                i+=2
+            } else if a[i]=="--sum" {q_op=QOP_SUM; i+=1}
+            else if a[i]=="--avg" {q_op=QOP_AVG; i+=1}
+            else if a[i]=="--min" {q_op=QOP_MIN; q_k=1; i+=1}
+            else if a[i]=="--max" {q_op=QOP_MAX; q_k=1; i+=1}
+            else if a[i]=="--count" {q_op=QOP_COUNT; i+=1}
+            else if a[i]=="--agg" && i+1<a.len() {
+                let ag=parse_agg_name(a[i+1])
+                if ag==255 {std.sys.Stdio.eprintln("Unknown --agg '${a[i+1]}' (now|min|avg|max|p50|p95)"); return 1}
+                q_agg=ag
+                i+=2
+            } else if a[i]=="--window" && i+1<a.len() {
+                let ws=parse_window_sec(a[i+1])
+                q_window=if ws==0 {3600} else {ws}
+                i+=2
+            } else if a[i]=="--os" && i+1<a.len() {
+                let oc=os_to_code(a[i+1])
+                if oc==0 {std.sys.Stdio.eprintln("Unknown --os '${a[i+1]}' (macos|linux|windows)"); return 1}
+                q_os=oc
+                i+=2
+            } else if a[i]=="--limit" && i+1<a.len() {
                 let v=parse_u64_digits(a[i+1])
                 top_limit=if v==0 {DEFAULT_TOP_LIMIT} else if v>MAX_TOP_LIMIT {MAX_TOP_LIMIT} else {v}
                 i+=2
@@ -242,7 +276,7 @@ pub fn main() -> u8 {
                 i+=2
             } else if a[i]=="--timeout" && i+1<a.len() {
                 let v=parse_u64_digits(a[i+1])
-                top_timeout=if v==0 {15} else {v}
+                if v>0 {top_timeout=v; q_timeout=v}
                 i+=2
             } else if a[i]=="--interval" && i+1<a.len() {
                 if a[i+1]=="auto" {auto_interval=true}
@@ -266,10 +300,35 @@ pub fn main() -> u8 {
             } else if a[i]=="--portal" && i+1<a.len() {
                 portal_override=a[i+1].clone()
                 i+=2
+            } else if sub=="query" && !a[i].starts_with("-") && q_metric==0 {
+                let m=parse_metric_name(a[i])
+                if m==0 {
+                    std.sys.Stdio.eprintln("Unknown metric '${a[i]}' (cpu|mem|mem_used_mb|disk|gpu|vram|vram_free|gpu_temp|net)")
+                    return 1
+                }
+                q_metric=m
+                i+=1
             } else {
                 std.sys.Stdio.eprintln("Unknown option: ${a[i]}")
                 return 1
             }
+        }
+
+        if sub=="query" {
+            if q_op==0 {q_op=QOP_TOP_K; q_k=3}
+            if q_metric==0 {
+                std.sys.Stdio.eprintln("Missing metric. Example: portal query --bottom 2 gpu_pct --window 1h --gpu-only")
+                return 1
+            }
+            let pbin=find_portal_bin(portal_override)
+            let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+            let q=MeshQuery {
+                req_id:0,op:q_op,metric:q_metric,agg:q_agg,k:q_k,
+                flags:q_flags,os_filter:q_os,window_sec:clamp_u32(q_window),bound_val:0
+            }
+            let res=execute_mesh_query(pbin,local_host,q,q_timeout)
+            std.sys.Stdio.write_out(format_query_result_human(res)) ?? return 8
+            return 0
         }
 
         if sub=="top" {
@@ -277,11 +336,7 @@ pub fn main() -> u8 {
             let local_host=detect_hostname()
             if all_hosts {
                 let rep=collect_fleet_top(pbin,local_host,top_limit,top_sort,top_timeout)
-                if json_mode {
-                    std.sys.Stdio.write_out("${std.json.encode(rep)}\n") ?? return 8
-                } else {
-                    std.sys.Stdio.write_out(format_fleet_top_human(rep)) ?? return 8
-                }
+                std.sys.Stdio.write_out(format_fleet_top_human(rep)) ?? return 8
                 return 0
             }
             let target=if host_override.is_empty() {local_host.clone()} else {host_override.clone()}
@@ -292,15 +347,11 @@ pub fn main() -> u8 {
             }
             match res_opt {
                 .Some(top)=>{
-                    if json_mode {
-                        std.sys.Stdio.write_out("${std.json.encode(top)}\n") ?? return 8
-                    } else {
-                        std.sys.Stdio.write_out(format_top_human(top)) ?? return 8
-                    }
+                    std.sys.Stdio.write_out(format_top_human(top)) ?? return 8
                     return 0
                 },
                 .None=>{
-                    std.sys.Stdio.eprintln("Timed out waiting for lazy top response from '$target' (ensure telemetry worker is running on $target)")
+                    std.sys.Stdio.eprintln("Timed out waiting for binary TTR1 top response from '$target'")
                     return 2
                 }
             }
@@ -310,11 +361,7 @@ pub fn main() -> u8 {
             let state=sampler_new()
             let host=if host_override.is_empty() {detect_hostname()} else {host_override}
             let snap=collect_snapshot(host,mut state,unix_now())
-            if json_mode {
-                std.sys.Stdio.write_out("${std.json.encode(snap)}\n") ?? return 8
-            } else {
-                std.sys.Stdio.write_out(format_snapshot_human(snap)) ?? return 8
-            }
+            std.sys.Stdio.write_out(format_snapshot_human(snap)) ?? return 8
             return 0
         }
 
@@ -322,17 +369,13 @@ pub fn main() -> u8 {
             let pbin=find_portal_bin(portal_override)
             if do_pull {lazy_pull_all_peers(pbin,since_sec)}
             let (ok_kv,kv_out)=run_portal(pbin,["ls","telemetry/"])
-            let (ok_fd,feed_out)=run_portal(pbin,["feed","read",FEED_NAME,"--since","$since_sec"])
+            let (ok_fd,feed_out)=run_portal(pbin,["feed","read",FEED_NAME,"--since","$since_sec","--hex"])
             if !ok_kv && !ok_fd {
                 std.sys.Stdio.eprintln("Failed to query Portal room via $pbin (run inside a Portal room directory)")
                 return 2
             }
-            let fleet=parse_fleet_combined(kv_out,feed_out,unix_now(),since_sec)
-            if json_mode {
-                std.sys.Stdio.write_out("${std.json.encode(fleet)}\n") ?? return 8
-            } else {
-                std.sys.Stdio.write_out(format_fleet_human(fleet,host_override,show_history)) ?? return 8
-            }
+            let fleet=parse_fleet_binary(kv_out,feed_out,unix_now(),since_sec)
+            std.sys.Stdio.write_out(format_fleet_human(fleet,host_override,show_history)) ?? return 8
             return 0
         }
 
@@ -344,15 +387,14 @@ pub fn main() -> u8 {
             let last_sample=empty_sample()
             let last_pub:u64=0
             let idle_streak:u64=0
-            let served_top=Set.new<str>()
+            let served_top=Set.new<u32>()
+            let served_q=Set.new<u32>()
             while true {
                 let base_cadence=if auto_interval {query_mesh_cadence(pbin)} else {fixed_interval}
                 let now=unix_now()
                 let snap=collect_snapshot(host,mut state,now)
                 let hw_changed=hardware_fingerprint(snap.hardware)!=last_hw_fp
                 let spike=sample_changed_significantly(last_sample,snap.sample)
-                // Dynamically relax cadence up to 3x (max 30s) when completely idle,
-                // and accelerate immediately back to base_cadence on spike or hardware change.
                 let mult=if spike || hw_changed {1} else if idle_streak>=3 {3} else if idle_streak>=1 {2} else {1}
                 let target_wait=std.num.min(base_cadence*mult,30)
                 if last_pub==0 || hw_changed || spike || (now>=last_pub && now-last_pub>=target_wait) {
@@ -362,9 +404,10 @@ pub fn main() -> u8 {
                         idle_streak=if spike || hw_changed {0} else {idle_streak+1}
                     }
                 }
-                // Check for lazy on-demand `top` requests every 1s between telemetry ticks.
+                // Check for lazy binary TQ1 summary queries & TTQ1 top requests every 1s
                 let secs=if base_cadence<1 {1} else {base_cadence}
                 for _ in 0..secs {
+                    serve_pending_queries(pbin,host,snap,mut served_q)
                     serve_pending_top_requests(pbin,host,mut served_top)
                     std.time.sleep(std.time.seconds(1))
                 }

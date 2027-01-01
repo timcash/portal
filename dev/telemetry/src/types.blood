@@ -43,7 +43,7 @@ priv struct DeviceInfo {
     name:str
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct HostHardware {
     host:str,
     os:str,
@@ -58,7 +58,7 @@ priv struct HostHardware {
     updated_at:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct TelemetrySample {
     host:str="",
     ts:u64,
@@ -80,20 +80,20 @@ priv struct TelemetrySample {
     uptime_sec:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct Snapshot {
     hardware:HostHardware,
     sample:TelemetrySample
 }
 
-@derive(std.Json,std.Eq,Copy)
+@derive(std.Eq,Copy)
 priv struct RangeStat {
     min:u64,
     avg:u64,
     max:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct HostFleetReport {
     host:str,
     age_sec:u64,
@@ -108,7 +108,7 @@ priv struct HostFleetReport {
     history:Vec<TelemetrySample>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FleetOutput {
     generated_at:u64,
     window_sec:u64,
@@ -287,15 +287,15 @@ priv fn ascii_lower(s:str) -> str {
     out.to_str() ?? ""
 }
 
-// Keep encoded HostHardware strictly within Portal's 4096-byte KV transaction limit.
+// Keep encoded binary THW1 strictly within Portal's 4096-byte KV limit (hex = 2x raw bytes).
 priv fn cap_hardware_for_kv(mut hw:HostHardware) {
-    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.devices.len()>4 {
+    while encode_thw1(hw).len()*2>MAX_KV_HW_BYTES && hw.devices.len()>4 {
         let _=hw.devices.pop() ?? break
     }
-    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.net.len()>2 {
+    while encode_thw1(hw).len()*2>MAX_KV_HW_BYTES && hw.net.len()>2 {
         let _=hw.net.pop() ?? break
     }
-    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.disks.len()>2 {
+    while encode_thw1(hw).len()*2>MAX_KV_HW_BYTES && hw.disks.len()>2 {
         let _=hw.disks.pop() ?? break
     }
 }
@@ -303,7 +303,6 @@ priv fn cap_hardware_for_kv(mut hw:HostHardware) {
 priv fn hardware_fingerprint(hw:HostHardware) -> str {
     let copy=clone_hardware(hw)
     copy.updated_at=0
-    // Ignore live rx/tx byte counters and live GPU util/temp when deciding whether hardware changed
     for i in 0..copy.net.len() {
         copy.net[i].rx_bytes=0
         copy.net[i].tx_bytes=0
@@ -317,7 +316,7 @@ priv fn hardware_fingerprint(hw:HostHardware) -> str {
         copy.disks[i].used_gb=0
         copy.disks[i].used_pct=0
     }
-    std.json.encode(copy)
+    bytes_to_hex(encode_thw1(copy))
 }
 
 priv fn filter_window(samples:[TelemetrySample],now:u64,window_sec:u64) -> Vec<TelemetrySample> {

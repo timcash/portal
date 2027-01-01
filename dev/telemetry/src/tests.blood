@@ -87,9 +87,9 @@ test "telemetry: 1-hour rolling feed + KV hardware combine and deadband spike de
     assert !sample_changed_significantly(s1,s1)
 
     let writer="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let kv="telemetry/build-1/hw\t${std.json.encode(hw)}\n"
-    let feed="${s_old.ts}\t$writer\t1\t${std.json.encode(s_old)}\n${s1.ts}\t$writer\t2\t${std.json.encode(s1)}\n${s2.ts}\t$writer\t3\t${std.json.encode(s2)}\n"
-    let fleet=parse_fleet_combined(kv,feed,now,3600)
+    let kv="telemetry/build-1/hw\t${bytes_to_hex(encode_thw1(hw))}\n"
+    let feed="${s_old.ts}\t$writer\t1\t${bytes_to_hex(encode_ts1(s_old))}\n${s1.ts}\t$writer\t2\t${bytes_to_hex(encode_ts1(s1))}\n${s2.ts}\t$writer\t3\t${bytes_to_hex(encode_ts1(s2))}\n"
+    let fleet=parse_fleet_binary(kv,feed,now,3600)
     assert fleet.hosts.len()==1
     let r=fleet.hosts[0]
     assert r.host=="build-1"
@@ -163,7 +163,73 @@ test "telemetry: per-process GPU parsers (macOS AGX, NVIDIA pmon/compute, Window
     assert sorted[1].host=="mac" && sorted[1].pid==101
     assert sorted[2].host=="jetson-9" && sorted[2].pid==9900
 
-    // Verify top_req / top_res KV keys are never misclassified as hosts
-    let fl=parse_fleet_combined("telemetry/top_req/mac/t-1\t{}\ntelemetry/top_res/mac/t-1\t{}\n","",1800000000,3600)
+    // Verify non-hw KV keys are ignored by parse_fleet_binary
+    let fl=parse_fleet_binary("telemetry/other/bad\tdeadbeef\n","",1800000000,3600)
     assert fl.hosts.is_empty()
+}
+
+test "telemetry: compact binary packets (TS1/THW1/TQ1/TR1/TTQ1/TTR1) and smart query pruning" {
+    // 1. TS1 exact byte footprint & lossless round-trip
+    let s=TelemetrySample {
+        host:"build-1",ts:1800000123,cpu_pct:24,mem_used_mb:32800,mem_total_mb:130692,mem_pct:25,
+        disk_used_gb:1108,disk_total_gb:1862,disk_pct:59,gpu_pct:18,gpu_mem_used_mb:2208,
+        gpu_mem_total_mb:32607,gpu_temp_c:36,net_rx_kbps:1200,net_tx_kbps:450,usb_count:3,dev_count:8,uptime_sec:99999
+    }
+    let ts1=encode_ts1(s)
+    assert ts1.len()==59 // 52 header + 7 ("build-1")
+    match decode_ts1(ts1) { .Some(dec_s)=>{assert dec_s==s}, .None=>{assert false} }
+
+    // 2. TQ1 fixed 26-byte query + TR1 reply round-trip
+    let q=MeshQuery {
+        req_id:4242,op:QOP_BOTTOM_K,metric:QM_GPU_PCT,agg:QAGG_AVG,k:2,
+        flags:QFLAG_GPU_ONLY|QFLAG_BOUND_MAX,os_filter:0,window_sec:3600,bound_val:10
+    }
+    let tq1=encode_tq1(q)
+    assert tq1.len()==26
+    match decode_tq1(tq1) { .Some(dec_q)=>{assert dec_q==q}, .None=>{assert false} }
+
+    let rep=MeshQueryReply {
+        req_id:4242,value:3,sample_count:425,aux_a:2208,aux_b:32607,
+        has_gpu:true,host:"build-1",gpu_name:"RTX 5090"
+    }
+    let tr1=encode_tr1(rep)
+    assert tr1.len()==46 // 31 + 7 + 8
+    match decode_tr1(tr1) { .Some(dec_r)=>{assert dec_r==rep}, .None=>{assert false} }
+
+    // 3. TTQ1 + TTR1 binary lazy top round-trip
+    let ttq=encode_ttq1(77,"build-1",10,"gpu",1800000123)
+    assert ttq.len()==26
+    match decode_ttq1(ttq) {
+        .Some((rid,th,lim,sb,rat))=>{assert rid==77 && th=="build-1" && lim==10 && sb=="gpu" && rat==1800000123},
+        .None=>{assert false}
+    }
+
+    let snap=TopSnapshot {
+        host:"build-1",os:"windows",arch:"x64",ts:1800000123,uptime_sec:5000,
+        load_1m:"n/a",load_5m:"n/a",load_15m:"n/a",proc_total:210,
+        cpu_pct:20,cpu_p50:12,cpu_p95:24,mem_used_mb:32000,mem_total_mb:130692,mem_pct:25,
+        mem_p50:25,mem_p95:26,disk_pct:59,gpu_pct:18,gpu_name:"RTX 5090",
+        gpu_mem_used_mb:2208,gpu_mem_total_mb:32607,usb_count:3,samples_1h:425,sort_by:"gpu",
+        procs:[ProcInfo {pid:4420,cpu_x10:120,mem_x10:30,rss_mb:400,gpu_x10:180,gpu_mem_mb:2208,user:"win",name:"render.exe"}]
+    }
+    let ttr=encode_ttr1(77,snap)
+    match decode_ttr1(ttr) {
+        .Some((rid2,dec_top))=>{assert rid2==77 && dec_top==snap},
+        .None=>{assert false}
+    }
+
+    // 4. Smart pruning: non-GPU hosts and hosts exceeding bound_max=10 send 0 bytes!
+    assert query_matches_host(q,"windows",true,3)
+    assert !query_matches_host(q,"linux",false,0)    // pruned: gpu_only
+    assert !query_matches_host(q,"macos",true,18)   // pruned: 18 > bound_max 10
+
+    // 5. Value-proportional timer suppression: lower GPU answers immediately; high GPU cancels if K better seen
+    assert suppression_delay_ms(q,0)==0
+    assert suppression_delay_ms(q,80)==480
+    let seen=[
+        MeshQueryReply {req_id:4242,value:0,sample_count:10,aux_a:0,aux_b:0,has_gpu:true,host:"build-1",gpu_name:"RTX 5090"},
+        MeshQueryReply {req_id:4242,value:2,sample_count:10,aux_a:0,aux_b:0,has_gpu:true,host:"jetson-9",gpu_name:"Orin"}
+    ]
+    assert count_strictly_better(seen,q,18)==2 // >= k=2 -> mac suppresses its own reply!
+    assert count_strictly_better(seen,q,1)==1  // < k=2 -> would still answer
 }

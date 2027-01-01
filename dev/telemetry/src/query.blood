@@ -1,0 +1,496 @@
+namespace telemetry
+
+// Smart communication-efficient mesh summary query engine over compact binary packets:
+//   - Edge push-down aggregation over each node's local 1h binary TS1 feed (now/min/avg/max/p50/p95)
+//   - Local predicate filtering (--gpu-only, --os macos|linux|windows) -> 0 bytes from non-matching nodes
+//   - Pre-seeded bound pruning (bound_min / bound_max in 26-byte TQ1) -> losing nodes stay silent
+//   - Value-proportional timer suppression -> even cold-cache meshes only transmit K winners
+//   - Automatic exact round-2 fallback if a tight bound yields < K replies
+//   - Zero permanent KV growth (ephemeral `telemetry-q` rolling feed with 300 s retention)
+
+priv fn parse_metric_name(s:str) -> u8 {
+    if s=="cpu" || s=="cpu_pct" {QM_CPU_PCT}
+    else if s=="mem" || s=="mem_pct" {QM_MEM_PCT}
+    else if s=="mem_used" || s=="mem_used_mb" {QM_MEM_USED_MB}
+    else if s=="disk" || s=="disk_pct" {QM_DISK_PCT}
+    else if s=="gpu" || s=="gpu_pct" {QM_GPU_PCT}
+    else if s=="vram" || s=="gpu_mem" || s=="gpu_mem_used_mb" {QM_GPU_MEM_USED}
+    else if s=="vram_free" || s=="gpu_mem_free_mb" {QM_GPU_MEM_FREE}
+    else if s=="gpu_temp" || s=="gpu_temp_c" {QM_GPU_TEMP}
+    else if s=="net" || s=="net_kbps" {QM_NET_KBPS}
+    else {0}
+}
+
+priv fn metric_name(m:u8) -> str {
+    if m==QM_CPU_PCT {"cpu_pct"}
+    else if m==QM_MEM_PCT {"mem_pct"}
+    else if m==QM_MEM_USED_MB {"mem_used_mb"}
+    else if m==QM_DISK_PCT {"disk_pct"}
+    else if m==QM_GPU_PCT {"gpu_pct"}
+    else if m==QM_GPU_MEM_USED {"gpu_mem_used_mb"}
+    else if m==QM_GPU_MEM_FREE {"gpu_mem_free_mb"}
+    else if m==QM_GPU_TEMP {"gpu_temp_c"}
+    else if m==QM_NET_KBPS {"net_kbps"}
+    else {"unknown"}
+}
+
+priv fn metric_unit(m:u8) -> str {
+    if m==QM_CPU_PCT || m==QM_MEM_PCT || m==QM_DISK_PCT || m==QM_GPU_PCT {"%"}
+    else if m==QM_MEM_USED_MB || m==QM_GPU_MEM_USED || m==QM_GPU_MEM_FREE {" MB"}
+    else if m==QM_GPU_TEMP {" C"}
+    else if m==QM_NET_KBPS {" KB/s"}
+    else {""}
+}
+
+priv fn parse_agg_name(s:str) -> u8 {
+    if s=="now" {QAGG_NOW}
+    else if s=="min" {QAGG_MIN}
+    else if s=="avg" {QAGG_AVG}
+    else if s=="max" {QAGG_MAX}
+    else if s=="p50" {QAGG_P50}
+    else if s=="p95" {QAGG_P95}
+    else {255}
+}
+
+priv fn agg_name(a:u8) -> str {
+    if a==QAGG_NOW {"now"}
+    else if a==QAGG_MIN {"min"}
+    else if a==QAGG_AVG {"avg"}
+    else if a==QAGG_MAX {"max"}
+    else if a==QAGG_P50 {"p50"}
+    else if a==QAGG_P95 {"p95"}
+    else {"?"}
+}
+
+priv fn op_name(op:u8) -> str {
+    if op==QOP_TOP_K {"top"}
+    else if op==QOP_BOTTOM_K {"bottom"}
+    else if op==QOP_SUM {"sum"}
+    else if op==QOP_AVG {"avg"}
+    else if op==QOP_MIN {"min"}
+    else if op==QOP_MAX {"max"}
+    else if op==QOP_COUNT {"count"}
+    else {"?"}
+}
+
+priv fn parse_window_sec(s:str) -> u64 {
+    let t=s.trim()
+    if t.ends_with("h") {return parse_u64_digits(t)*3600}
+    if t.ends_with("m") {return parse_u64_digits(t)*60}
+    if t.ends_with("s") {return parse_u64_digits(t)}
+    parse_u64_digits(t)
+}
+
+priv fn extract_metric(s:TelemetrySample,metric:u8) -> u64 {
+    if metric==QM_CPU_PCT {s.cpu_pct}
+    else if metric==QM_MEM_PCT {s.mem_pct}
+    else if metric==QM_MEM_USED_MB {s.mem_used_mb}
+    else if metric==QM_DISK_PCT {s.disk_pct}
+    else if metric==QM_GPU_PCT {s.gpu_pct}
+    else if metric==QM_GPU_MEM_USED {s.gpu_mem_used_mb}
+    else if metric==QM_GPU_MEM_FREE {
+        if s.gpu_mem_total_mb>s.gpu_mem_used_mb {s.gpu_mem_total_mb-s.gpu_mem_used_mb} else {0}
+    }
+    else if metric==QM_GPU_TEMP {s.gpu_temp_c}
+    else if metric==QM_NET_KBPS {s.net_rx_kbps+s.net_tx_kbps}
+    else {0}
+}
+
+priv fn aggregate_metric_values(vals:[u64],agg:u8) -> u64 {
+    if vals.is_empty() {return 0}
+    if agg==QAGG_NOW {return vals[vals.len()-1]}
+    if agg==QAGG_MIN {
+        let m=vals[0]
+        for v in vals {if v<m {m=v}}
+        return m
+    }
+    if agg==QAGG_MAX {
+        let m=vals[0]
+        for v in vals {if v>m {m=v}}
+        return m
+    }
+    if agg==QAGG_P50 {return percentile_u64(vals,50)}
+    if agg==QAGG_P95 {return percentile_u64(vals,95)}
+    let sum:u64=0
+    for v in vals {sum+=v}
+    sum/vals.len()
+}
+
+// Local pruning predicate: returns false if this host knows ahead of time it cannot
+// contribute to the query (sends 0 bytes!).
+priv fn query_matches_host(q:MeshQuery,os:str,has_gpu:bool,local_val:u64) -> bool {
+    if (q.flags&QFLAG_GPU_ONLY)!=0 && !has_gpu {return false}
+    if q.os_filter!=0 && os_to_code(os)!=q.os_filter {return false}
+    if (q.flags&QFLAG_BOUND_MAX)!=0 && local_val>q.bound_val {return false}
+    if (q.flags&QFLAG_BOUND_MIN)!=0 && local_val<q.bound_val {return false}
+    true
+}
+
+// Value-proportional suppression delay (0..600 ms): winners answer immediately,
+// worse candidates wait and cancel their packet if K better replies arrive first.
+priv fn suppression_delay_ms(q:MeshQuery,val:u64) -> u64 {
+    let want_low=q.op==QOP_BOTTOM_K || q.op==QOP_MIN
+    let want_high=q.op==QOP_TOP_K || q.op==QOP_MAX
+    if !want_low && !want_high {return 0}
+    let is_pct=q.metric==QM_CPU_PCT || q.metric==QM_MEM_PCT || q.metric==QM_DISK_PCT || q.metric==QM_GPU_PCT || q.metric==QM_GPU_TEMP
+    if is_pct {
+        let c=if val>100 {100} else {val}
+        if want_low {return c*6}
+        return (100-c)*6
+    }
+    // For unbounded MB / KB/s metrics, compress gently into 0..480 ms
+    let scaled=std.num.min(val/64,480)
+    if want_low {scaled} else {480-scaled}
+}
+
+priv fn count_strictly_better(replies:[MeshQueryReply],q:MeshQuery,my_val:u64) -> u64 {
+    let want_low=q.op==QOP_BOTTOM_K || q.op==QOP_MIN
+    let want_high=q.op==QOP_TOP_K || q.op==QOP_MAX
+    let better:u64=0
+    for r in replies {
+        if want_low && r.value<my_val {better+=1}
+        else if want_high && r.value>my_val {better+=1}
+    }
+    better
+}
+
+priv fn new_req_id_u32() -> u32 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.now()
+    let v=((ns/1000)%4294967294)+1
+    v.to_u32()
+}
+
+priv fn read_local_host_samples(portal_bin:str,host:str,window_sec:u64,cur:TelemetrySample) -> Vec<TelemetrySample>
+    needs {std.sys.Process} {
+    let out=Vec.new<TelemetrySample>()
+    let (ok,raw)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$window_sec","--hex"])
+    if ok {
+        for line in split_lines(raw) {
+            let parts=split_char(line,9)
+            if parts.len()<4 {continue}
+            let bytes=hex_to_bytes(parts[3]) ?? continue
+            let s=decode_ts1(bytes) ?? continue
+            if s.host==host {out.push(s)}
+        }
+    }
+    out.push(clone_sample(cur))
+    out
+}
+
+priv fn read_query_feed_replies(portal_bin:str,req_id:u32) -> (Vec<MeshQueryReply>,u64)
+    needs {std.sys.Process} {
+    let replies=Vec.new<MeshQueryReply>()
+    let wire_bytes:u64=0
+    let seen=Set.new<str>()
+    let (ok,raw)=run_portal(portal_bin,["feed","read",QUERY_FEED_NAME,"--since","60","--hex"])
+    if !ok {return (replies,0)}
+    for line in split_lines(raw) {
+        let parts=split_char(line,9)
+        if parts.len()<4 {continue}
+        let bytes=hex_to_bytes(parts[3]) ?? continue
+        match decode_tr1(bytes) {
+            .Some(r)=>{
+                if r.req_id==req_id && !seen.contains(r.host) {
+                    let _=seen.insert(r.host.clone())
+                    wire_bytes+=bytes.len()
+                    replies.push(r)
+                }
+            },
+            .None=>{}
+        }
+    }
+    (replies,wire_bytes)
+}
+
+// Worker responder: checks binary TQ1 queries on `telemetry-q`, applies local edge
+// push-down + predicate/bound pruning + timer suppression, and emits compact TR1 only if needed.
+priv fn serve_pending_queries(
+    portal_bin:str,host:str,snap:Snapshot,mut served_q:Set<u32>
+) needs {std.sys.Clock,std.sys.Process} {
+    let (ok,raw)=run_portal(portal_bin,["feed","read",QUERY_FEED_NAME,"--since","45","--hex"])
+    if !ok || raw.trim().is_empty() {return}
+    let has_gpu=!snap.hardware.gpus.is_empty()
+    let gpu_name=if has_gpu {snap.hardware.gpus[0].name.clone()} else {""}
+    for line in split_lines(raw) {
+        let parts=split_char(line,9)
+        if parts.len()<4 {continue}
+        let bytes=hex_to_bytes(parts[3]) ?? continue
+        let q=decode_tq1(bytes) ?? continue
+        if served_q.contains(q.req_id) {continue}
+        let _=served_q.insert(q.req_id)
+
+        // Predicate check BEFORE reading local history
+        if (q.flags&QFLAG_GPU_ONLY)!=0 && !has_gpu {continue}
+        if q.os_filter!=0 && os_to_code(snap.hardware.os)!=q.os_filter {continue}
+
+        let wsec=if q.window_sec==0 {3600} else {q.window_sec.to_u64()}
+        let samples=read_local_host_samples(portal_bin,host,wsec,clone_sample(snap.sample))
+        let vals=Vec.new<u64>()
+        for s in samples {vals.push(extract_metric(s,q.metric))}
+        let local_val=aggregate_metric_values(vals,q.agg)
+
+        // Pre-seeded bound pruning: stay completely silent (0 bytes) if outside bound!
+        if !query_matches_host(q,snap.hardware.os,has_gpu,local_val) {continue}
+
+        // Value-proportional timer suppression: wait proportionally to rank;
+        // cancel if >= K strictly better replies already appeared on the mesh!
+        let delay=suppression_delay_ms(q,local_val)
+        let k_need:u64=if q.op==QOP_MIN || q.op==QOP_MAX {1} else if q.k==0 {1} else {q.k.to_u64()}
+        let suppressed=false
+        let waited:u64=0
+        while waited<delay {
+            let step=std.num.min(100,delay-waited)
+            std.time.sleep(std.time.millis(step.to_i64()))
+            waited+=step
+            let (seen_replies,_)=read_query_feed_replies(portal_bin,q.req_id)
+            if count_strictly_better(seen_replies,q,local_val)>=k_need {
+                suppressed=true
+                break
+            }
+        }
+        if suppressed {continue}
+
+        let reply=MeshQueryReply {
+            req_id:q.req_id,
+            value:local_val,
+            sample_count:clamp_u32(samples.len()),
+            aux_a:clamp_u32(if has_gpu {snap.sample.gpu_mem_used_mb} else {snap.sample.mem_used_mb}),
+            aux_b:clamp_u32(if has_gpu {snap.sample.gpu_mem_total_mb} else {snap.sample.mem_total_mb}),
+            has_gpu,
+            host:host.clone(),
+            gpu_name:gpu_name.clone()
+        }
+        let pkt=encode_tr1(reply)
+        let _=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt),"--retain","$QUERY_RETAIN_SEC","--hex"])
+    }
+}
+
+// Compute an opportunistic initial bound from local 1h feed + KV hardware cache
+// so worse peers stay completely silent on round 1!
+priv fn estimate_initial_bound(
+    fleet:FleetOutput,q:MeshQuery
+) -> (u8,u64) {
+    let want_low=q.op==QOP_BOTTOM_K || q.op==QOP_MIN
+    let want_high=q.op==QOP_TOP_K || q.op==QOP_MAX
+    if !want_low && !want_high {return (q.flags,0)}
+    let k_need:u64=if q.op==QOP_MIN || q.op==QOP_MAX {1} else if q.k==0 {1} else {q.k.to_u64()}
+    let cand=Vec.new<u64>()
+    for hr in fleet.hosts {
+        let has_gpu=!hr.hardware.gpus.is_empty()
+        if (q.flags&QFLAG_GPU_ONLY)!=0 && !has_gpu {continue}
+        if q.os_filter!=0 && os_to_code(hr.hardware.os)!=q.os_filter {continue}
+        if hr.samples_1h==0 {continue}
+        let vals=Vec.new<u64>()
+        for s in hr.history {vals.push(extract_metric(s,q.metric))}
+        if !vals.is_empty() {cand.push(aggregate_metric_values(vals,q.agg))}
+    }
+    if cand.len()<=k_need {return (q.flags,0)}
+    cand.sort()
+    if want_low {
+        // K-th smallest + small safety cushion (5% or +5)
+        let kth=cand[k_need-1]
+        let margin=if kth/10>5 {kth/10} else {5}
+        return (q.flags|QFLAG_BOUND_MAX,kth+margin)
+    }
+    // K-th largest - small safety cushion
+    let kth=cand[cand.len()-k_need]
+    let margin=if kth/10>5 {kth/10} else {5}
+    let bval=if kth>margin {kth-margin} else {0}
+    (q.flags|QFLAG_BOUND_MIN,bval)
+}
+
+priv fn clone_reply(r:MeshQueryReply) -> MeshQueryReply {
+    MeshQueryReply {
+        req_id:r.req_id,value:r.value,sample_count:r.sample_count,
+        aux_a:r.aux_a,aux_b:r.aux_b,has_gpu:r.has_gpu,
+        host:r.host.clone(),gpu_name:r.gpu_name.clone()
+    }
+}
+
+priv fn sort_query_replies(mut rows:Vec<MeshQueryReply>,op:u8) -> Vec<MeshQueryReply> {
+    let want_low=op==QOP_BOTTOM_K || op==QOP_MIN
+    if want_low {
+        rows.sort_by { (a:MeshQueryReply,b:MeshQueryReply) -> Ordering =>
+            if a.value!=b.value {a.value.cmp(b.value)}
+            else {std.text.cmp(a.host,b.host)}
+        }
+    } else {
+        rows.sort_by { (a:MeshQueryReply,b:MeshQueryReply) -> Ordering =>
+            if a.value!=b.value {b.value.cmp(a.value)}
+            else {std.text.cmp(a.host,b.host)}
+        }
+    }
+    let out=Vec.new<MeshQueryReply>()
+    for r in rows {out.push(clone_reply(r))}
+    out
+}
+
+priv struct MeshQueryResult {
+    query:MeshQuery,
+    replies:Vec<MeshQueryReply>,
+    hosts_known:u64,
+    hosts_replied:u64,
+    rounds:u64,
+    wire_bytes:u64,
+    elapsed_ms:u64
+}
+
+priv fn execute_mesh_query(
+    portal_bin:str,local_host:str,base_q:MeshQuery,timeout_sec:u64
+) -> MeshQueryResult needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let t0_ns=std.sys.Clock.now()
+    let now=unix_now()
+    let wsec=if base_q.window_sec==0 {3600} else {base_q.window_sec.to_u64()}
+
+    // Read local cache for host count + opportunistic bound estimation
+    let (ok_kv,kv_out)=run_portal(portal_bin,["ls","telemetry/"])
+    let (ok_fd,fd_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$wsec","--hex"])
+    let fleet=if ok_kv || ok_fd {parse_fleet_binary(kv_out,fd_out,now,wsec)} else {FleetOutput {generated_at:now,window_sec:wsec,hosts:Vec.new<HostFleetReport>()}}
+    let hosts_known=if fleet.hosts.is_empty() {1} else {fleet.hosts.len()}
+
+    // Compute local host answer directly (0 wire bytes!)
+    let state=sampler_new()
+    let local_snap=collect_snapshot(local_host,mut state,now)
+    let local_has_gpu=!local_snap.hardware.gpus.is_empty()
+    let local_gpu_name=if local_has_gpu {local_snap.hardware.gpus[0].name.clone()} else {""}
+    let local_reply_opt:std.Option<MeshQueryReply>=if ((base_q.flags&QFLAG_GPU_ONLY)==0 || local_has_gpu) && (base_q.os_filter==0 || os_to_code(local_snap.hardware.os)==base_q.os_filter) {
+        let lsamp=read_local_host_samples(portal_bin,local_host,wsec,clone_sample(local_snap.sample))
+        let lvals=Vec.new<u64>()
+        for s in lsamp {lvals.push(extract_metric(s,base_q.metric))}
+        let lval=aggregate_metric_values(lvals,base_q.agg)
+        .Some(MeshQueryReply {
+            req_id:base_q.req_id,value:lval,sample_count:clamp_u32(lsamp.len()),
+            aux_a:clamp_u32(if local_has_gpu {local_snap.sample.gpu_mem_used_mb} else {local_snap.sample.mem_used_mb}),
+            aux_b:clamp_u32(if local_has_gpu {local_snap.sample.gpu_mem_total_mb} else {local_snap.sample.mem_total_mb}),
+            has_gpu:local_has_gpu,host:local_host.clone(),gpu_name:local_gpu_name
+        })
+    } else {.None}
+
+    // Round 1: opportunistic bound-pruned 26-byte TQ1 packet
+    let (bflags,bval)=estimate_initial_bound(fleet,base_q)
+    let r1_id=new_req_id_u32()
+    let q1=MeshQuery {
+        req_id:r1_id,op:base_q.op,metric:base_q.metric,agg:base_q.agg,k:base_q.k,
+        flags:bflags,os_filter:base_q.os_filter,window_sec:base_q.window_sec,bound_val:bval
+    }
+    let pkt1=encode_tq1(q1)
+    let wire_bytes:u64=pkt1.len()
+    let _=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt1),"--retain","$QUERY_RETAIN_SEC","--hex"])
+
+    let wait_s=if timeout_sec==0 {3} else {timeout_sec}
+    let deadline1=unix_now()+wait_s
+    let remote_replies=Vec.new<MeshQueryReply>()
+    let r1_wire:u64=0
+    while unix_now()<deadline1 {
+        std.time.sleep(std.time.millis(250))
+        let (rr,rw)=read_query_feed_replies(portal_bin,r1_id)
+        remote_replies=rr
+        r1_wire=rw
+        if hosts_known>1 && remote_replies.len()+1>=hosts_known {break}
+    }
+    wire_bytes+=r1_wire
+    let rounds:u64=1
+
+    // Merge local + remote replies
+    let merged=Vec.new<MeshQueryReply>()
+    let seen=Set.new<str>()
+    match local_reply_opt {
+        .Some(lr)=>{
+            let _=seen.insert(lr.host.clone())
+            merged.push(clone_reply(lr))
+        },
+        .None=>{}
+    }
+    for r in remote_replies {
+        if !seen.contains(r.host) {
+            let _=seen.insert(r.host.clone())
+            merged.push(clone_reply(r))
+        }
+    }
+
+    // Exact Round-2 fallback: if we used a tight bound AND got fewer than K results,
+    // immediately widen by clearing bound flags!
+    let used_bound=(bflags&(QFLAG_BOUND_MIN|QFLAG_BOUND_MAX))!=0
+    let k_need:u64=if base_q.op==QOP_MIN || base_q.op==QOP_MAX {1} else if base_q.op==QOP_TOP_K || base_q.op==QOP_BOTTOM_K {if base_q.k==0 {1} else {base_q.k.to_u64()}} else {0}
+    if used_bound && k_need>0 && merged.len()<k_need && hosts_known>merged.len() {
+        rounds=2
+        let r2_id=new_req_id_u32()
+        let q2=MeshQuery {
+            req_id:r2_id,op:base_q.op,metric:base_q.metric,agg:base_q.agg,k:base_q.k,
+            flags:base_q.flags,os_filter:base_q.os_filter,window_sec:base_q.window_sec,bound_val:0
+        }
+        let pkt2=encode_tq1(q2)
+        wire_bytes+=pkt2.len()
+        let _=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt2),"--retain","$QUERY_RETAIN_SEC","--hex"])
+        let deadline2=unix_now()+wait_s
+        let rr2=Vec.new<MeshQueryReply>()
+        let rw2:u64=0
+        while unix_now()<deadline2 {
+            std.time.sleep(std.time.millis(250))
+            let (rr,rw)=read_query_feed_replies(portal_bin,r2_id)
+            rr2=rr
+            rw2=rw
+            if rr2.len()+1>=hosts_known {break}
+        }
+        wire_bytes+=rw2
+        for r in rr2 {
+            if !seen.contains(r.host) {
+                let _=seen.insert(r.host.clone())
+                merged.push(clone_reply(r))
+            }
+        }
+    }
+
+    let sorted=sort_query_replies(mut merged,base_q.op)
+    let t1_ns=std.sys.Clock.now()
+    let elapsed_ms=if t1_ns>t0_ns {(t1_ns-t0_ns)/1000000} else {0}
+    MeshQueryResult {
+        query:q1,
+        replies:sorted,
+        hosts_known,
+        hosts_replied:remote_replies.len()+(if local_reply_opt.is_some() {1} else {0}),
+        rounds,
+        wire_bytes,
+        elapsed_ms
+    }
+}
+
+priv fn format_query_result_human(res:MeshQueryResult) -> str {
+    let q=res.query
+    let u=metric_unit(q.metric)
+    let out=std.bytes.Bytes.new()
+    let gpu_s=if (q.flags&QFLAG_GPU_ONLY)!=0 {" gpu_only=true"} else {""}
+    let bnd_s=if (q.flags&QFLAG_BOUND_MAX)!=0 {" bound<=${q.bound_val}$u"} else if (q.flags&QFLAG_BOUND_MIN)!=0 {" bound>=${q.bound_val}$u"} else {""}
+    let k_s=if q.op==QOP_TOP_K || q.op==QOP_BOTTOM_K {" ${q.k}"} else {""}
+    out.push_str("PORTAL QUERY ${op_name(q.op)}$k_s ${metric_name(q.metric)} (agg=${agg_name(q.agg)}, window=${q.window_sec}s$gpu_s$bnd_s)\n")
+
+    if res.replies.is_empty() {
+        out.push_str("  (no matching hosts)\n")
+    } else if q.op==QOP_SUM || q.op==QOP_AVG || q.op==QOP_COUNT {
+        let total:u64=0
+        for r in res.replies {total+=r.value}
+        if q.op==QOP_SUM {
+            out.push_str("  SUM = $total$u  (across ${res.replies.len()} matching hosts)\n")
+        } else if q.op==QOP_AVG {
+            out.push_str("  AVG = ${total/res.replies.len()}$u  (across ${res.replies.len()} matching hosts)\n")
+        } else {
+            out.push_str("  COUNT = ${res.replies.len()} matching hosts\n")
+        }
+        for r in res.replies {
+            let extra=if r.has_gpu && !r.gpu_name.is_empty() {"  (${r.gpu_name}, ${r.aux_a}/${r.aux_b} MB)"} else {""}
+            out.push_str("    ${pad_col(r.host,14)} ${r.value}$u  samples=${r.sample_count}$extra\n")
+        }
+    } else {
+        let cap:u64=if q.op==QOP_MIN || q.op==QOP_MAX {1} else if q.k==0 {1} else {q.k.to_u64()}
+        let n=std.num.min(cap,res.replies.len())
+        for i in 0..n {
+            let r=res.replies[i]
+            let extra=if r.has_gpu && !r.gpu_name.is_empty() {"  (${r.gpu_name}, ${r.aux_a}/${r.aux_b} MB)"} else {""}
+            out.push_str("  #${i+1}  ${pad_col(r.host,14)} ${r.value}$u  samples=${r.sample_count}$extra\n")
+        }
+    }
+
+    let pruned=if res.hosts_known>res.hosts_replied {res.hosts_known-res.hosts_replied} else {0}
+    out.push_str("  efficiency: replied=${res.hosts_replied}/${res.hosts_known}  pruned_or_silent=$pruned  wire=${res.wire_bytes}B (binary TQ1/TR1, 0 KV writes)  rounds=${res.rounds}  elapsed=${res.elapsed_ms}ms\n")
+    out.to_str() ?? ""
+}

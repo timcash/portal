@@ -1,16 +1,15 @@
 namespace telemetry
 
 // Lazy on-demand OS state & process list ("top") with per-process CPU, RAM & GPU stats
-// plus room-wide aggregation (`portal top --all --sort gpu`).
-// Never broadcasts process tables in the background — only collects & publishes
-// when a peer writes a signed request to `telemetry/top_req/<host>/<req_id>`.
+// plus room-wide aggregation (`portal top --all --sort gpu`), transported purely as
+// compact binary TTQ1/TTR1 packets over the rolling `telemetry-q` feed (0 JSON, 0 KV growth).
 // Security: collects ONLY process executable names (`comm`), never full argv.
 
-priv const MAX_TOP_KV_BYTES:u64=3600
+priv const MAX_TOP_WIRE_BYTES:u64=3600
 priv const DEFAULT_TOP_LIMIT:u64=15
 priv const MAX_TOP_LIMIT:u64=25
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct ProcInfo {
     pid:u64,
     cpu_x10:u64,
@@ -22,26 +21,7 @@ priv struct ProcInfo {
     name:str
 }
 
-@derive(std.Json,std.Eq)
-priv struct LegacyProcInfo {
-    pid:u64,
-    cpu_x10:u64,
-    mem_x10:u64,
-    rss_mb:u64,
-    user:str,
-    name:str
-}
-
-@derive(std.Json,std.Eq)
-priv struct TopRequest {
-    req_id:str,
-    host:str,
-    limit:u64,
-    sort_by:str,
-    requested_at:u64
-}
-
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct TopSnapshot {
     host:str,
     os:str,
@@ -71,34 +51,7 @@ priv struct TopSnapshot {
     procs:Vec<ProcInfo>
 }
 
-@derive(std.Json,std.Eq)
-priv struct LegacyTopSnapshot {
-    host:str,
-    os:str,
-    arch:str,
-    ts:u64,
-    uptime_sec:u64,
-    load_1m:str,
-    load_5m:str,
-    load_15m:str,
-    proc_total:u64,
-    cpu_pct:u64,
-    cpu_p50:u64,
-    cpu_p95:u64,
-    mem_used_mb:u64,
-    mem_total_mb:u64,
-    mem_pct:u64,
-    mem_p50:u64,
-    mem_p95:u64,
-    disk_pct:u64,
-    gpu_pct:u64,
-    usb_count:u64,
-    samples_1h:u64,
-    sort_by:str,
-    procs:Vec<LegacyProcInfo>
-}
-
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FleetTopHost {
     host:str,
     os:str,
@@ -113,7 +66,7 @@ priv struct FleetTopHost {
     proc_total:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FleetProcRow {
     host:str,
     gpu_name:str,
@@ -127,7 +80,7 @@ priv struct FleetProcRow {
     name:str
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FleetTopReport {
     generated_at:u64,
     sort_by:str,
@@ -135,40 +88,6 @@ priv struct FleetTopReport {
     hosts_responded:u64,
     hosts:Vec<FleetTopHost>,
     procs:Vec<FleetProcRow>
-}
-
-priv fn decode_top_snapshot(raw:str) -> std.Option<TopSnapshot> {
-    let cur:std.Option<TopSnapshot>=try {std.Option.Some(std.json.decode<TopSnapshot>(raw)?)} catch {
-        std.json.Bad {..}=>std.Option.None
-    }
-    if cur.is_some() {return cur}
-    let leg:std.Option<LegacyTopSnapshot>=try {std.Option.Some(std.json.decode<LegacyTopSnapshot>(raw)?)} catch {
-        std.json.Bad {..}=>std.Option.None
-    }
-    match leg {
-        .Some(l)=>{
-            let procs=Vec.new<ProcInfo>()
-            for p in l.procs {
-                procs.push(ProcInfo {
-                    pid:p.pid,cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
-                    gpu_x10:0,gpu_mem_mb:0,user:p.user.clone(),name:p.name.clone()
-                })
-            }
-            .Some(TopSnapshot {
-                host:l.host.clone(),os:l.os.clone(),arch:l.arch.clone(),ts:l.ts,
-                uptime_sec:l.uptime_sec,load_1m:l.load_1m.clone(),load_5m:l.load_5m.clone(),
-                load_15m:l.load_15m.clone(),proc_total:l.proc_total,
-                cpu_pct:l.cpu_pct,cpu_p50:l.cpu_p50,cpu_p95:l.cpu_p95,
-                mem_used_mb:l.mem_used_mb,mem_total_mb:l.mem_total_mb,
-                mem_pct:l.mem_pct,mem_p50:l.mem_p50,mem_p95:l.mem_p95,
-                disk_pct:l.disk_pct,gpu_pct:l.gpu_pct,
-                gpu_name:"",gpu_mem_used_mb:0,gpu_mem_total_mb:0,
-                usb_count:l.usb_count,samples_1h:l.samples_1h,
-                sort_by:l.sort_by.clone(),procs
-            })
-        },
-        .None=>.None
-    }
 }
 
 priv fn percentile_u64(vals:[u64],pct:u64) -> u64 {
@@ -515,38 +434,16 @@ priv fn compute_host_percentiles(portal_bin:str,host:str,cur:TelemetrySample) ->
     cpus.push(cur.cpu_pct)
     mems.push(cur.mem_pct)
 
-    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$DEFAULT_RETAIN_SEC"])
+    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$DEFAULT_RETAIN_SEC","--hex"])
     if ok_fd {
         for line in split_lines(feed_out) {
             let parts=split_char(line,9)
             if parts.len()<4 {continue}
-            let s_opt:std.Option<TelemetrySample>=try {std.Option.Some(std.json.decode<TelemetrySample>(parts[3])?)} catch {
-                std.json.Bad {..}=>std.Option.None
-            }
-            match s_opt {
-                .Some(s)=>{
-                    if s.host==host {
-                        cpus.push(s.cpu_pct)
-                        mems.push(s.mem_pct)
-                    }
-                },
-                .None=>{}
-            }
-        }
-    }
-    let (ok_kv,kv_out)=run_portal(portal_bin,["ls","telemetry/$host/h/"])
-    if ok_kv {
-        for line in split_lines(kv_out) {
-            let tab=find_substr(line,"\t",0) ?? continue
-            let s_opt:std.Option<TelemetrySample>=try {std.Option.Some(std.json.decode<TelemetrySample>(line[tab+1..line.len()])?)} catch {
-                std.json.Bad {..}=>std.Option.None
-            }
-            match s_opt {
-                .Some(s)=>{
-                    cpus.push(s.cpu_pct)
-                    mems.push(s.mem_pct)
-                },
-                .None=>{}
+            let raw=hex_to_bytes(parts[3]) ?? continue
+            let s=decode_ts1(raw) ?? continue
+            if s.host==host {
+                cpus.push(s.cpu_pct)
+                mems.push(s.mem_pct)
             }
         }
     }
@@ -559,8 +456,8 @@ priv fn compute_host_percentiles(portal_bin:str,host:str,cur:TelemetrySample) ->
     )
 }
 
-priv fn compact_top_for_kv(mut top:TopSnapshot) {
-    while std.json.encode(top).len()>MAX_TOP_KV_BYTES && top.procs.len()>3 {
+priv fn compact_top_for_wire(mut top:TopSnapshot) {
+    while encode_ttr1(0,top).len()>MAX_TOP_WIRE_BYTES && top.procs.len()>3 {
         let _=top.procs.pop() ?? break
     }
 }
@@ -595,7 +492,7 @@ priv fn collect_top_snapshot(portal_bin:str,host:str,limit:u64,sort_by:str) -> T
         sort_by:if sort_by=="gpu" {"gpu"} else if sort_by=="mem" {"mem"} else {"cpu"},
         procs:trimmed
     }
-    compact_top_for_kv(mut top)
+    compact_top_for_wire(mut top)
     top
 }
 
@@ -623,65 +520,53 @@ priv fn format_top_human(t:TopSnapshot) -> str {
     out.to_str() ?? ""
 }
 
-// Responder: called lazily inside `portal-telemetry run` to answer on-demand
-// `telemetry/top_req/<host>/<req_id>` requests with zero idle mesh traffic.
-priv fn serve_pending_top_requests(portal_bin:str,host:str,mut served:Set<str>)
+// Responder: called lazily inside `portal-telemetry run` to answer binary TTQ1
+// requests on the ephemeral `telemetry-q` feed with binary TTR1 packets (0 KV writes!).
+priv fn serve_pending_top_requests(portal_bin:str,host:str,mut served:Set<u32>)
     needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
-    let prefix="telemetry/top_req/$host/"
-    let (ok,ls_out)=run_portal(portal_bin,["ls",prefix.clone()])
-    if !ok || ls_out.trim().is_empty() {return}
+    let (ok,raw)=run_portal(portal_bin,["feed","read",QUERY_FEED_NAME,"--since","45","--hex"])
+    if !ok || raw.trim().is_empty() {return}
     let now=unix_now()
-    for line in split_lines(ls_out) {
-        let tab=find_substr(line,"\t",0) ?? continue
-        let val=line[tab+1..line.len()]
-        let req_opt:std.Option<TopRequest>=try {std.Option.Some(std.json.decode<TopRequest>(val)?)} catch {
-            std.json.Bad {..}=>std.Option.None
+    for line in split_lines(raw) {
+        let parts=split_char(line,9)
+        if parts.len()<4 {continue}
+        let bytes=hex_to_bytes(parts[3]) ?? continue
+        let (req_id,target,limit,sort_by,req_at)=decode_ttq1(bytes) ?? continue
+        if served.contains(req_id) {continue}
+        if !target.is_empty() && target!="*" && target!=host {continue}
+        if req_at>0 && now>req_at+120 {
+            let _=served.insert(req_id)
+            continue
         }
-        match req_opt {
-            .Some(req)=>{
-                if req.req_id.is_empty() || served.contains(req.req_id) {continue}
-                if req.requested_at>0 && now>req.requested_at+180 {
-                    let _=served.insert(req.req_id.clone())
-                    continue
-                }
-                let res_key="telemetry/top_res/$host/${req.req_id}"
-                let (has_res,_)=run_portal(portal_bin,["get",res_key.clone()])
-                if has_res {
-                    let _=served.insert(req.req_id.clone())
-                    continue
-                }
-                let snap=collect_top_snapshot(portal_bin,host,req.limit,req.sort_by)
-                let (pub_ok,_)=run_portal(portal_bin,["put",res_key,std.json.encode(snap)])
-                if pub_ok {let _=served.insert(req.req_id.clone())}
-            },
-            .None=>{}
-        }
+        let _=served.insert(req_id)
+        let snap=collect_top_snapshot(portal_bin,host,limit,sort_by)
+        let pkt=encode_ttr1(req_id,snap)
+        let _=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt),"--retain","$QUERY_RETAIN_SEC","--hex"])
     }
-}
-
-priv fn new_top_req_id() -> str needs {std.sys.Clock} {
-    let ns=std.sys.Clock.now()
-    "t-${unix_now()}-${ns%1000000}"
 }
 
 priv fn request_remote_top(
     portal_bin:str,target_host:str,limit:u64,sort_by:str,timeout_sec:u64
 ) -> std.Option<TopSnapshot> needs {std.sys.Clock,std.sys.Process} {
-    let req_id=new_top_req_id()
-    let req=TopRequest {
-        req_id:req_id.clone(),host:target_host.clone(),
-        limit,sort_by:sort_by.clone(),requested_at:unix_now()
-    }
-    let req_key="telemetry/top_req/$target_host/$req_id"
-    let (ok,_)=run_portal(portal_bin,["put",req_key,std.json.encode(req)])
+    let req_id=new_req_id_u32()
+    let pkt=encode_ttq1(req_id,target_host,limit,sort_by,unix_now())
+    let (ok,_)=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt),"--retain","$QUERY_RETAIN_SEC","--hex"])
     if !ok {return .None}
-    let res_key="telemetry/top_res/$target_host/$req_id"
-    let deadline=unix_now()+if timeout_sec==0 {15} else {timeout_sec}
+    let deadline=unix_now()+if timeout_sec==0 {12} else {timeout_sec}
     while true {
-        let (got,out)=run_portal(portal_bin,["get",res_key.clone()])
+        let (got,out)=run_portal(portal_bin,["feed","read",QUERY_FEED_NAME,"--since","60","--hex"])
         if got && !out.trim().is_empty() {
-            let parsed=decode_top_snapshot(out.trim())
-            if parsed.is_some() {return parsed}
+            for line in split_lines(out) {
+                let parts=split_char(line,9)
+                if parts.len()<4 {continue}
+                let bytes=hex_to_bytes(parts[3]) ?? continue
+                match decode_ttr1(bytes) {
+                    .Some((rid,snap))=>{
+                        if rid==req_id && snap.host==target_host {return .Some(snap)}
+                    },
+                    .None=>{}
+                }
+            }
         }
         if unix_now()>=deadline {break}
         std.time.sleep(std.time.millis(250))
@@ -733,10 +618,9 @@ priv fn collect_fleet_top(
 ) -> FleetTopReport needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
     let now=unix_now()
     let (ok_kv,kv_out)=run_portal(portal_bin,["ls","telemetry/"])
-    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","3600"])
-    let fleet=if ok_kv || ok_fd {parse_fleet_combined(kv_out,feed_out,now,3600)} else {FleetOutput {generated_at:now,window_sec:3600,hosts:Vec.new<HostFleetReport>()}}
+    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","3600","--hex"])
+    let fleet=if ok_kv || ok_fd {parse_fleet_binary(kv_out,feed_out,now,3600)} else {FleetOutput {generated_at:now,window_sec:3600,hosts:Vec.new<HostFleetReport>()}}
 
-    // Build target host list (all known hosts + local_host)
     let known_hosts=Vec.new<str>()
     let hw_info=Map.new<str,FleetTopHost>()
     for hr in fleet.hosts {
@@ -754,54 +638,44 @@ priv fn collect_fleet_top(
     if !has_local {known_hosts.push(local_host.clone())}
     known_hosts.sort()
 
-    // Dispatch lazy top requests to ALL remote hosts in parallel in a single batch
-    let req_id=new_top_req_id()
-    let pending=Vec.new<str>()
-    let batch_args=Vec.new<str>()
-    batch_args.push("batch")
-    for h in known_hosts {
-        if h==local_host {continue}
-        let req=TopRequest {
-            req_id:req_id.clone(),host:h.clone(),limit:15,sort_by:sort_by.clone(),requested_at:now
-        }
-        batch_args.push("put")
-        batch_args.push("telemetry/top_req/$h/$req_id")
-        batch_args.push(std.json.encode(req))
-        pending.push(h.clone())
-    }
-    if pending.len()>0 {
-        let _=run_portal(portal_bin,batch_args)
+    // Broadcast ONE 20-byte binary TTQ1 ("*") to all peers over `telemetry-q` (0 KV writes!)
+    let req_id=new_req_id_u32()
+    let remote_count=if known_hosts.len()>1 {known_hosts.len()-1} else {0}
+    if remote_count>0 {
+        let pkt=encode_ttq1(req_id,"*",15,sort_by,now)
+        let _=run_portal(portal_bin,["feed","append",QUERY_FEED_NAME,bytes_to_hex(pkt),"--retain","$QUERY_RETAIN_SEC","--hex"])
     }
 
-    // Collect local host snapshot while remote peers process our broadcast request
     let snaps=Map.new<str,TopSnapshot>()
     let local_snap=collect_top_snapshot(portal_bin,local_host,15,sort_by)
     snaps.insert(local_host.clone(),local_snap)
 
-    // Poll for remote responses until all arrive or timeout expires
-    if pending.len()>0 {
-        let deadline=unix_now()+if timeout_sec==0 {12} else {timeout_sec}
-        let remaining=Vec.new<str>()
-        for h in pending {remaining.push(h.clone())}
-        while !remaining.is_empty() && unix_now()<deadline {
-            let next_rem=Vec.new<str>()
-            for h in remaining {
-                let res_key="telemetry/top_res/$h/$req_id"
-                let (got,out)=run_portal(portal_bin,["get",res_key])
-                if got && !out.trim().is_empty() {
-                    match decode_top_snapshot(out.trim()) {
-                        .Some(sn)=>{snaps.insert(h.clone(),sn)},
-                        .None=>{next_rem.push(h.clone())}
+    if remote_count>0 {
+        let deadline=unix_now()+if timeout_sec==0 {10} else {timeout_sec}
+        while unix_now()<deadline {
+            let (got,out)=run_portal(portal_bin,["feed","read",QUERY_FEED_NAME,"--since","60","--hex"])
+            if got && !out.trim().is_empty() {
+                for line in split_lines(out) {
+                    let parts=split_char(line,9)
+                    if parts.len()<4 {continue}
+                    let bytes=hex_to_bytes(parts[3]) ?? continue
+                    match decode_ttr1(bytes) {
+                        .Some((rid,sn))=>{
+                            if rid==req_id {
+                                let h=sn.host.clone()
+                                let seen_k=for kh in known_hosts {if kh==h {break true}} else {false}
+                                if !seen_k {known_hosts.push(h.clone())}
+                                snaps.insert(h,sn)
+                            }
+                        },
+                        .None=>{}
                     }
-                } else {
-                    next_rem.push(h.clone())
                 }
             }
-            remaining=next_rem
-            if !remaining.is_empty() && unix_now()<deadline {
-                std.time.sleep(std.time.millis(300))
-            }
+            if snaps.len()>=known_hosts.len() {break}
+            std.time.sleep(std.time.millis(250))
         }
+        known_hosts.sort()
     }
 
     let host_rows=Vec.new<FleetTopHost>()

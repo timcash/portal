@@ -1,0 +1,516 @@
+namespace telemetry
+
+// Compact binary packet codecs for Portal telemetry (ZERO JSON on disk, feed, KV, or wire).
+//
+// Packet families:
+//   TS1\0  (0x54533100)  TelemetrySample         52 + host_len bytes  (~60 B vs ~260 B JSON)
+//   THW1   (0x54485731)  HostHardware inventory  compact length-prefixed binary
+//   TQ1\0  (0x54513100)  Smart Mesh Query        26 bytes fixed
+//   TR1\0  (0x54523100)  Smart Mesh Query Reply  31 + host_len + gpu_len bytes
+//   TTQ1   (0x54545131)  Lazy Top Request        15 + host_len bytes
+//   TTR1   (0x54545231)  Lazy Top Snapshot       compact binary header + packed ProcInfo rows
+
+priv const MAGIC_TS1:u32=0x54533100
+priv const MAGIC_THW1:u32=0x54485731
+priv const MAGIC_TQ1:u32=0x54513100
+priv const MAGIC_TR1:u32=0x54523100
+priv const MAGIC_TTQ1:u32=0x54545131
+priv const MAGIC_TTR1:u32=0x54545231
+
+priv const QUERY_FEED_NAME:str="telemetry-q"
+priv const QUERY_RETAIN_SEC:u64=300
+
+// ── Hex & Binary Helpers ─────────────────────────────────────────────────────
+
+priv fn bytes_to_hex(data:[u8]) -> str {
+    let digits=std.bytes.of_str("0123456789abcdef")
+    let out=std.bytes.Bytes.with_capacity(data.len()*2)
+    for b in data {
+        out.push_byte(digits[(b>>4).to_u64()])
+        out.push_byte(digits[(b&15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_to_bytes(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn clamp_u8(v:u64) -> u8 { if v>255 {255} else {v.to_u8()} }
+priv fn clamp_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+priv fn clamp_u32(v:u64) -> u32 { if v>4294967295 {4294967295} else {v.to_u32()} }
+
+priv fn push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn read_str8(data:[u8],mut at:u64) -> std.Option<str> {
+    if at>=data.len() {return .None}
+    let n=data[at].to_u64()
+    at+=1
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn os_to_code(os:str) -> u8 {
+    if os=="macos" {1} else if os=="linux" {2} else if os=="windows" {3} else {0}
+}
+
+priv fn code_to_os(c:u8) -> str {
+    if c==1 {"macos"} else if c==2 {"linux"} else if c==3 {"windows"} else {"unknown"}
+}
+
+priv fn arch_to_code(arch:str) -> u8 {
+    if arch=="arm64" {1} else if arch=="x64" {2} else {0}
+}
+
+priv fn code_to_arch(c:u8) -> str {
+    if c==1 {"arm64"} else if c==2 {"x64"} else {"unknown"}
+}
+
+// ── TS1: TelemetrySample (52 + host_len bytes) ───────────────────────────────
+
+priv fn encode_ts1(s:TelemetrySample) -> Vec<u8> {
+    let host_raw=std.bytes.of_str(s.host)
+    let hlen=if host_raw.len()>64 {64} else {host_raw.len()}
+    let b=std.bytes.Bytes.with_capacity(52+hlen)
+    b.push_u32_be(MAGIC_TS1)
+    b.push_u64_be(s.ts)
+    b.push_byte(clamp_u8(s.cpu_pct))
+    b.push_byte(clamp_u8(s.mem_pct))
+    b.push_byte(clamp_u8(s.disk_pct))
+    b.push_byte(clamp_u8(s.gpu_pct))
+    b.push_byte(clamp_u8(s.gpu_temp_c))
+    b.push_byte(clamp_u8(s.usb_count))
+    b.push_byte(clamp_u8(s.dev_count))
+    b.push_byte(hlen.to_u8())
+    b.push_u32_be(clamp_u32(s.mem_used_mb))
+    b.push_u32_be(clamp_u32(s.mem_total_mb))
+    b.push_u16_be(clamp_u16(s.disk_used_gb))
+    b.push_u16_be(clamp_u16(s.disk_total_gb))
+    b.push_u32_be(clamp_u32(s.gpu_mem_used_mb))
+    b.push_u32_be(clamp_u32(s.gpu_mem_total_mb))
+    b.push_u32_be(clamp_u32(s.net_rx_kbps))
+    b.push_u32_be(clamp_u32(s.net_tx_kbps))
+    b.push_u32_be(clamp_u32(s.uptime_sec))
+    if hlen>0 {b.push_bytes(host_raw[0..hlen])}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_ts1(data:[u8]) -> std.Option<TelemetrySample> {
+    if data.len()<52 || std.bytes.load_u32_be(data,0)!=MAGIC_TS1 {return .None}
+    let ts=std.bytes.load_u64_be(data,4)
+    let cpu_pct=data[12].to_u64()
+    let mem_pct=data[13].to_u64()
+    let disk_pct=data[14].to_u64()
+    let gpu_pct=data[15].to_u64()
+    let gpu_temp_c=data[16].to_u64()
+    let usb_count=data[17].to_u64()
+    let dev_count=data[18].to_u64()
+    let hlen=data[19].to_u64()
+    if 52+hlen!=data.len() {return .None}
+    let mem_used_mb=std.bytes.load_u32_be(data,20).to_u64()
+    let mem_total_mb=std.bytes.load_u32_be(data,24).to_u64()
+    let disk_used_gb=std.bytes.load_u16_be(data,28).to_u64()
+    let disk_total_gb=std.bytes.load_u16_be(data,30).to_u64()
+    let gpu_mem_used_mb=std.bytes.load_u32_be(data,32).to_u64()
+    let gpu_mem_total_mb=std.bytes.load_u32_be(data,36).to_u64()
+    let net_rx_kbps=std.bytes.load_u32_be(data,40).to_u64()
+    let net_tx_kbps=std.bytes.load_u32_be(data,44).to_u64()
+    let uptime_sec=std.bytes.load_u32_be(data,48).to_u64()
+    let host=if hlen>0 {std.text.from_utf8_slice(data[52..52+hlen]) ?? return .None} else {""}
+    .Some(TelemetrySample {
+        host,ts,cpu_pct,mem_used_mb,mem_total_mb,mem_pct,
+        disk_used_gb,disk_total_gb,disk_pct,
+        gpu_pct,gpu_mem_used_mb,gpu_mem_total_mb,gpu_temp_c,
+        net_rx_kbps,net_tx_kbps,usb_count,dev_count,uptime_sec
+    })
+}
+
+// ── THW1: HostHardware compact binary inventory ──────────────────────────────
+
+priv fn encode_thw1(hw:HostHardware) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(256)
+    b.push_u32_be(MAGIC_THW1)
+    b.push_byte(os_to_code(hw.os))
+    b.push_byte(arch_to_code(hw.arch))
+    b.push_u16_be(clamp_u16(hw.cpu_cores))
+    b.push_u32_be(clamp_u32(hw.mem_total_mb))
+    b.push_u64_be(hw.updated_at)
+    push_str8(mut b,hw.host)
+    push_str8(mut b,hw.cpu_model)
+
+    let ng=if hw.gpus.len()>16 {16} else {hw.gpus.len()}
+    b.push_byte(ng.to_u8())
+    for i in 0..ng {
+        let g=hw.gpus[i]
+        push_str8(mut b,g.name)
+        b.push_byte(clamp_u8(g.util_pct))
+        b.push_u32_be(clamp_u32(g.mem_used_mb))
+        b.push_u32_be(clamp_u32(g.mem_total_mb))
+        b.push_byte(clamp_u8(g.temp_c))
+        b.push_u16_be(clamp_u16(g.cores))
+    }
+
+    let nd=if hw.disks.len()>16 {16} else {hw.disks.len()}
+    b.push_byte(nd.to_u8())
+    for i in 0..nd {
+        let d=hw.disks[i]
+        push_str8(mut b,d.mount)
+        b.push_u16_be(clamp_u16(d.used_gb))
+        b.push_u16_be(clamp_u16(d.total_gb))
+        b.push_byte(clamp_u8(d.used_pct))
+    }
+
+    let nn=if hw.net.len()>16 {16} else {hw.net.len()}
+    b.push_byte(nn.to_u8())
+    for i in 0..nn {
+        let n=hw.net[i]
+        push_str8(mut b,n.name)
+        push_str8(mut b,n.ipv4)
+        b.push_u64_be(n.rx_bytes)
+        b.push_u64_be(n.tx_bytes)
+    }
+
+    let ndev=if hw.devices.len()>28 {28} else {hw.devices.len()}
+    b.push_byte(ndev.to_u8())
+    for i in 0..ndev {
+        let dv=hw.devices[i]
+        push_str8(mut b,dv.kind)
+        push_str8(mut b,dv.bus)
+        push_str8(mut b,dv.id)
+        push_str8(mut b,dv.name)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_thw1(data:[u8]) -> std.Option<HostHardware> {
+    if data.len()<20 || std.bytes.load_u32_be(data,0)!=MAGIC_THW1 {return .None}
+    let os=code_to_os(data[4])
+    let arch=code_to_arch(data[5])
+    let cpu_cores=std.bytes.load_u16_be(data,6).to_u64()
+    let mem_total_mb=std.bytes.load_u32_be(data,8).to_u64()
+    let updated_at=std.bytes.load_u64_be(data,12)
+    let at:u64=20
+    let host=read_str8(data,mut at) ?? return .None
+    let cpu_model=read_str8(data,mut at) ?? return .None
+
+    if at>=data.len() {return .None}
+    let ng=data[at].to_u64(); at+=1
+    let gpus=Vec.new<GpuInfo>()
+    for _ in 0..ng {
+        let name=read_str8(data,mut at) ?? return .None
+        if at+12>data.len() {return .None}
+        let util_pct=data[at].to_u64()
+        let mem_used_mb=std.bytes.load_u32_be(data,at+1).to_u64()
+        let mem_total_mb=std.bytes.load_u32_be(data,at+5).to_u64()
+        let temp_c=data[at+9].to_u64()
+        let cores=std.bytes.load_u16_be(data,at+10).to_u64()
+        at+=12
+        gpus.push(GpuInfo {name,util_pct,mem_used_mb,mem_total_mb,temp_c,cores})
+    }
+
+    if at>=data.len() {return .None}
+    let nd=data[at].to_u64(); at+=1
+    let disks=Vec.new<DiskInfo>()
+    for _ in 0..nd {
+        let mount=read_str8(data,mut at) ?? return .None
+        if at+5>data.len() {return .None}
+        let used_gb=std.bytes.load_u16_be(data,at).to_u64()
+        let total_gb=std.bytes.load_u16_be(data,at+2).to_u64()
+        let used_pct=data[at+4].to_u64()
+        at+=5
+        disks.push(DiskInfo {mount,used_gb,total_gb,used_pct})
+    }
+
+    if at>=data.len() {return .None}
+    let nn=data[at].to_u64(); at+=1
+    let net=Vec.new<NetIface>()
+    for _ in 0..nn {
+        let name=read_str8(data,mut at) ?? return .None
+        let ipv4=read_str8(data,mut at) ?? return .None
+        if at+16>data.len() {return .None}
+        let rx_bytes=std.bytes.load_u64_be(data,at)
+        let tx_bytes=std.bytes.load_u64_be(data,at+8)
+        at+=16
+        net.push(NetIface {name,ipv4,rx_bytes,tx_bytes})
+    }
+
+    if at>=data.len() {return .None}
+    let ndev=data[at].to_u64(); at+=1
+    let devices=Vec.new<DeviceInfo>()
+    for _ in 0..ndev {
+        let kind=read_str8(data,mut at) ?? return .None
+        let bus=read_str8(data,mut at) ?? return .None
+        let id=read_str8(data,mut at) ?? return .None
+        let name=read_str8(data,mut at) ?? return .None
+        devices.push(DeviceInfo {kind,bus,id,name})
+    }
+    .Some(HostHardware {host,os,arch,cpu_model,cpu_cores,mem_total_mb,gpus,disks,net,devices,updated_at})
+}
+
+// ── TQ1 & TR1: Smart Mesh Summary Query (26 B fixed) & Reply (~35-55 B) ──────
+
+priv const QOP_TOP_K:u8=1
+priv const QOP_BOTTOM_K:u8=2
+priv const QOP_SUM:u8=3
+priv const QOP_AVG:u8=4
+priv const QOP_MIN:u8=5
+priv const QOP_MAX:u8=6
+priv const QOP_COUNT:u8=7
+
+priv const QM_CPU_PCT:u8=1
+priv const QM_MEM_PCT:u8=2
+priv const QM_MEM_USED_MB:u8=3
+priv const QM_DISK_PCT:u8=4
+priv const QM_GPU_PCT:u8=5
+priv const QM_GPU_MEM_USED:u8=6
+priv const QM_GPU_MEM_FREE:u8=7
+priv const QM_GPU_TEMP:u8=8
+priv const QM_NET_KBPS:u8=9
+
+priv const QAGG_NOW:u8=0
+priv const QAGG_MIN:u8=1
+priv const QAGG_AVG:u8=2
+priv const QAGG_MAX:u8=3
+priv const QAGG_P50:u8=4
+priv const QAGG_P95:u8=5
+
+priv const QFLAG_GPU_ONLY:u8=1
+priv const QFLAG_BOUND_MIN:u8=2
+priv const QFLAG_BOUND_MAX:u8=4
+
+@derive(std.Eq,Copy)
+priv struct MeshQuery {
+    req_id:u32,
+    op:u8,
+    metric:u8,
+    agg:u8,
+    k:u8,
+    flags:u8,
+    os_filter:u8,
+    window_sec:u32,
+    bound_val:u64
+}
+
+@derive(std.Eq)
+priv struct MeshQueryReply {
+    req_id:u32,
+    value:u64,
+    sample_count:u32,
+    aux_a:u32,
+    aux_b:u32,
+    has_gpu:bool,
+    host:str,
+    gpu_name:str
+}
+
+priv fn encode_tq1(q:MeshQuery) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(26)
+    b.push_u32_be(MAGIC_TQ1)
+    b.push_u32_be(q.req_id)
+    b.push_byte(q.op)
+    b.push_byte(q.metric)
+    b.push_byte(q.agg)
+    b.push_byte(q.k)
+    b.push_byte(q.flags)
+    b.push_byte(q.os_filter)
+    b.push_u32_be(q.window_sec)
+    b.push_u64_be(q.bound_val)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_tq1(data:[u8]) -> std.Option<MeshQuery> {
+    if data.len()!=26 || std.bytes.load_u32_be(data,0)!=MAGIC_TQ1 {return .None}
+    .Some(MeshQuery {
+        req_id:std.bytes.load_u32_be(data,4),
+        op:data[8],
+        metric:data[9],
+        agg:data[10],
+        k:data[11],
+        flags:data[12],
+        os_filter:data[13],
+        window_sec:std.bytes.load_u32_be(data,14),
+        bound_val:std.bytes.load_u64_be(data,18)
+    })
+}
+
+priv fn encode_tr1(r:MeshQueryReply) -> Vec<u8> {
+    let hb=std.bytes.of_str(r.host)
+    let gb=std.bytes.of_str(r.gpu_name)
+    let hlen=if hb.len()>64 {64} else {hb.len()}
+    let glen=if gb.len()>64 {64} else {gb.len()}
+    let b=std.bytes.Bytes.with_capacity(31+hlen+glen)
+    b.push_u32_be(MAGIC_TR1)
+    b.push_u32_be(r.req_id)
+    b.push_u64_be(r.value)
+    b.push_u32_be(r.sample_count)
+    b.push_u32_be(r.aux_a)
+    b.push_u32_be(r.aux_b)
+    b.push_byte(if r.has_gpu {1} else {0})
+    b.push_byte(hlen.to_u8())
+    b.push_byte(glen.to_u8())
+    if hlen>0 {b.push_bytes(hb[0..hlen])}
+    if glen>0 {b.push_bytes(gb[0..glen])}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_tr1(data:[u8]) -> std.Option<MeshQueryReply> {
+    if data.len()<31 || std.bytes.load_u32_be(data,0)!=MAGIC_TR1 {return .None}
+    let req_id=std.bytes.load_u32_be(data,4)
+    let value=std.bytes.load_u64_be(data,8)
+    let sample_count=std.bytes.load_u32_be(data,16)
+    let aux_a=std.bytes.load_u32_be(data,20)
+    let aux_b=std.bytes.load_u32_be(data,24)
+    let has_gpu=(data[28]&1)!=0
+    let hlen=data[29].to_u64()
+    let glen=data[30].to_u64()
+    if 31+hlen+glen!=data.len() {return .None}
+    let host=if hlen>0 {std.text.from_utf8_slice(data[31..31+hlen]) ?? return .None} else {""}
+    let gpu_name=if glen>0 {std.text.from_utf8_slice(data[31+hlen..31+hlen+glen]) ?? return .None} else {""}
+    .Some(MeshQueryReply {req_id,value,sample_count,aux_a,aux_b,has_gpu,host,gpu_name})
+}
+
+// ── TTQ1 & TTR1: Binary Lazy Top Request (15 + host_len B) & Response ────────
+
+priv fn sort_to_code(s:str) -> u8 {
+    if s=="mem" {1} else if s=="gpu" {2} else {0}
+}
+
+priv fn code_to_sort(c:u8) -> str {
+    if c==1 {"mem"} else if c==2 {"gpu"} else {"cpu"}
+}
+
+priv fn encode_ttq1(req_id:u32,target_host:str,limit:u64,sort_by:str,requested_at:u64) -> Vec<u8> {
+    let hb=std.bytes.of_str(target_host)
+    let hlen=if hb.len()>64 {64} else {hb.len()}
+    let b=std.bytes.Bytes.with_capacity(19+hlen)
+    b.push_u32_be(MAGIC_TTQ1)
+    b.push_u32_be(req_id)
+    b.push_u64_be(requested_at)
+    b.push_byte(clamp_u8(limit))
+    b.push_byte(sort_to_code(sort_by))
+    b.push_byte(hlen.to_u8())
+    if hlen>0 {b.push_bytes(hb[0..hlen])}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_ttq1(data:[u8]) -> std.Option<(u32,str,u64,str,u64)> {
+    if data.len()<19 || std.bytes.load_u32_be(data,0)!=MAGIC_TTQ1 {return .None}
+    let req_id=std.bytes.load_u32_be(data,4)
+    let requested_at=std.bytes.load_u64_be(data,8)
+    let limit=data[16].to_u64()
+    let sort_by=code_to_sort(data[17])
+    let hlen=data[18].to_u64()
+    if 19+hlen!=data.len() {return .None}
+    let host=if hlen>0 {std.text.from_utf8_slice(data[19..19+hlen]) ?? return .None} else {""}
+    .Some((req_id,host,limit,sort_by,requested_at))
+}
+
+priv fn encode_ttr1(req_id:u32,t:TopSnapshot) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(384)
+    b.push_u32_be(MAGIC_TTR1)
+    b.push_u32_be(req_id)
+    b.push_u64_be(t.ts)
+    b.push_u32_be(clamp_u32(t.uptime_sec))
+    b.push_byte(os_to_code(t.os))
+    b.push_byte(arch_to_code(t.arch))
+    b.push_byte(sort_to_code(t.sort_by))
+    b.push_byte(clamp_u8(t.cpu_pct))
+    b.push_byte(clamp_u8(t.cpu_p50))
+    b.push_byte(clamp_u8(t.cpu_p95))
+    b.push_byte(clamp_u8(t.mem_pct))
+    b.push_byte(clamp_u8(t.mem_p50))
+    b.push_byte(clamp_u8(t.mem_p95))
+    b.push_byte(clamp_u8(t.disk_pct))
+    b.push_byte(clamp_u8(t.gpu_pct))
+    b.push_byte(clamp_u8(t.usb_count))
+    b.push_u32_be(clamp_u32(t.proc_total))
+    b.push_u32_be(clamp_u32(t.mem_used_mb))
+    b.push_u32_be(clamp_u32(t.mem_total_mb))
+    b.push_u32_be(clamp_u32(t.gpu_mem_used_mb))
+    b.push_u32_be(clamp_u32(t.gpu_mem_total_mb))
+    b.push_u32_be(clamp_u32(t.samples_1h))
+    push_str8(mut b,t.host)
+    push_str8(mut b,t.gpu_name)
+    push_str8(mut b,t.load_1m)
+    push_str8(mut b,t.load_5m)
+    push_str8(mut b,t.load_15m)
+    let np=if t.procs.len()>25 {25} else {t.procs.len()}
+    b.push_byte(np.to_u8())
+    for i in 0..np {
+        let p=t.procs[i]
+        b.push_u32_be(clamp_u32(p.pid))
+        b.push_u16_be(clamp_u16(p.cpu_x10))
+        b.push_u16_be(clamp_u16(p.mem_x10))
+        b.push_u32_be(clamp_u32(p.rss_mb))
+        b.push_u16_be(clamp_u16(p.gpu_x10))
+        b.push_u32_be(clamp_u32(p.gpu_mem_mb))
+        push_str8(mut b,p.user)
+        push_str8(mut b,p.name)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_ttr1(data:[u8]) -> std.Option<(u32,TopSnapshot)> {
+    if data.len()<56 || std.bytes.load_u32_be(data,0)!=MAGIC_TTR1 {return .None}
+    let req_id=std.bytes.load_u32_be(data,4)
+    let ts=std.bytes.load_u64_be(data,8)
+    let uptime_sec=std.bytes.load_u32_be(data,16).to_u64()
+    let os=code_to_os(data[20])
+    let arch=code_to_arch(data[21])
+    let sort_by=code_to_sort(data[22])
+    let cpu_pct=data[23].to_u64()
+    let cpu_p50=data[24].to_u64()
+    let cpu_p95=data[25].to_u64()
+    let mem_pct=data[26].to_u64()
+    let mem_p50=data[27].to_u64()
+    let mem_p95=data[28].to_u64()
+    let disk_pct=data[29].to_u64()
+    let gpu_pct=data[30].to_u64()
+    let usb_count=data[31].to_u64()
+    let proc_total=std.bytes.load_u32_be(data,32).to_u64()
+    let mem_used_mb=std.bytes.load_u32_be(data,36).to_u64()
+    let mem_total_mb=std.bytes.load_u32_be(data,40).to_u64()
+    let gpu_mem_used_mb=std.bytes.load_u32_be(data,44).to_u64()
+    let gpu_mem_total_mb=std.bytes.load_u32_be(data,48).to_u64()
+    let samples_1h=std.bytes.load_u32_be(data,52).to_u64()
+    let at:u64=56
+    let host=read_str8(data,mut at) ?? return .None
+    let gpu_name=read_str8(data,mut at) ?? return .None
+    let load_1m=read_str8(data,mut at) ?? return .None
+    let load_5m=read_str8(data,mut at) ?? return .None
+    let load_15m=read_str8(data,mut at) ?? return .None
+    if at>=data.len() {return .None}
+    let np=data[at].to_u64(); at+=1
+    let procs=Vec.new<ProcInfo>()
+    for _ in 0..np {
+        if at+18>data.len() {return .None}
+        let pid=std.bytes.load_u32_be(data,at).to_u64()
+        let cpu_x10=std.bytes.load_u16_be(data,at+4).to_u64()
+        let mem_x10=std.bytes.load_u16_be(data,at+6).to_u64()
+        let rss_mb=std.bytes.load_u32_be(data,at+8).to_u64()
+        let gpu_x10=std.bytes.load_u16_be(data,at+12).to_u64()
+        let gpu_mem_mb=std.bytes.load_u32_be(data,at+14).to_u64()
+        at+=18
+        let user=read_str8(data,mut at) ?? return .None
+        let name=read_str8(data,mut at) ?? return .None
+        procs.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,gpu_x10,gpu_mem_mb,user,name})
+    }
+    .Some((req_id,TopSnapshot {
+        host,os,arch,ts,uptime_sec,load_1m,load_5m,load_15m,proc_total,
+        cpu_pct,cpu_p50,cpu_p95,mem_used_mb,mem_total_mb,mem_pct,mem_p50,mem_p95,
+        disk_pct,gpu_pct,gpu_name,gpu_mem_used_mb,gpu_mem_total_mb,
+        usb_count,samples_1h,sort_by,procs
+    }))
+}

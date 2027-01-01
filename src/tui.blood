@@ -411,7 +411,6 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
     let hw_hosts=Map.new<str,str>()
     let hw_platforms=Map.new<str,str>()
     let hw_gpus=Map.new<str,str>()
-    let hw_usbs=Map.new<str,u64>()
     let latest_telem=Map.new<str,TuiTelemetryRow>()
 
     match room_opt {
@@ -464,49 +463,34 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                                 .None=>{}
                             }
                         } else if k.starts_with("telemetry/") && k.ends_with("/hw") {
-                            let h=tui_json_str(v,"host")
-                            if !h.is_empty() {
-                                let plat=tui_json_str(v,"platform")
-                                let gpu=tui_json_str(v,"gpu_name")
-                                let usbs=tui_json_u64(v,"usb_count")
-                                let writer_pk=tui_json_str(v,"writer")
-                                if !writer_pk.is_empty() {hw_hosts.insert(writer_pk,h.clone())}
-                                hw_platforms.insert(h.clone(),plat)
-                                hw_gpus.insert(h.clone(),gpu)
-                                hw_usbs.insert(h,usbs)
-                            }
-                        } else if k.starts_with("telemetry/") && (k.ends_with("/now") || k.ends_with("/latest")) {
-                            let host=tui_json_str(v,"host")
-                            let host_name=if !host.is_empty() {host} else {
-                                let rest=k[10..k.len()]
-                                let slash=rest.find("/") ?? rest.len()
-                                rest[0..slash].clone()
-                            }
-                            if !host_name.is_empty() {
-                                let ts=tui_json_u64(v,"ts")
-                                let disk_p=tui_json_u64(v,"disk_pct")
-                                let disk_final=if disk_p==0 {tui_json_u64(v,"disk_used_pct")} else {disk_p}
-                                let gpu_p=tui_json_u64(v,"gpu_pct")
-                                let gpu_final_pct=if gpu_p==0 {tui_json_u64(v,"gpu_util_pct")} else {gpu_p}
-                                let mem_u=tui_json_u64(v,"mem_used_mb")
-                                let mem_t=tui_json_u64(v,"mem_total_mb")
-                                let mem_p=tui_json_u64(v,"mem_pct")
-                                let mem_pct_final=if mem_p>0 {mem_p} else if mem_t>0 {mem_u*100/mem_t} else {0}
-                                let age=if ts>0 && snap.now_sec>=ts {snap.now_sec-ts} else {0}
-                                latest_telem.insert(host_name.clone(),TuiTelemetryRow {
-                                    host:host_name,
-                                    platform:tui_json_str(v,"platform"),
-                                    cpu_pct:tui_json_u64(v,"cpu_pct"),
-                                    mem_used_mb:mem_u,
-                                    mem_total_mb:mem_t,
-                                    mem_pct:mem_pct_final,
-                                    disk_pct:disk_final,
-                                    gpu_name:tui_json_str(v,"gpu_name"),
-                                    gpu_pct:gpu_final_pct,
-                                    usb_count:tui_json_u64(v,"usb_count"),
-                                    ts,
-                                    age_sec:age
-                                })
+                            // Binary THW1 (0x54485731): os(1) arch(1) cores(2) mem_mb(4) ts(8) host_str8 cpu_str8 ngpus [gpu_name_str8 ...]
+                            let b=std.bytes.Bytes.new()
+                            let hex_ok=try {b.push_hex_decoded(v)?;true} catch {std.Malformed {..}=>false}
+                            if hex_ok {
+                                let d=std.bytes.Bytes.into_vec(move b)
+                                if d.len()>=22 && std.bytes.load_u32_be(d,0)==0x54485731 {
+                                    let os_s=if d[4]==1 {"macos"} else if d[4]==2 {"linux"} else if d[4]==3 {"windows"} else {"?"}
+                                    let ar_s=if d[5]==1 {"arm64"} else if d[5]==2 {"x64"} else {"?"}
+                                    let at:u64=20
+                                    let hlen=d[at].to_u64(); at+=1
+                                    if at+hlen<=d.len() {
+                                        let h=std.text.from_utf8_slice(d[at..at+hlen]) ?? ""
+                                        at+=hlen
+                                        if !h.is_empty() && at<d.len() {
+                                            let clen=d[at].to_u64(); at+=1+clen
+                                            let gpu=""
+                                            if at<d.len() {
+                                                let ng=d[at].to_u64(); at+=1
+                                                if ng>0 && at<d.len() {
+                                                    let glen=d[at].to_u64(); at+=1
+                                                    if at+glen<=d.len() {gpu=std.text.from_utf8_slice(d[at..at+glen]) ?? ""}
+                                                }
+                                            }
+                                            hw_platforms.insert(h.clone(),"$os_s/$ar_s")
+                                            hw_gpus.insert(h,gpu)
+                                        }
+                                    }
+                                }
                             }
                         }
                     })
@@ -568,48 +552,43 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                     let start=if recs.len()>8 {recs.len()-8} else {0}
                     for r_i in start..recs.len() {
                         let r=recs[r_i]
+                        let disp=if !r.payload.is_empty() {r.payload.clone()} else {"bin[${r.payload_bytes.len()}B] ${hex(r.payload_bytes[0..std.num.min(12,r.payload_bytes.len())])}"}
                         snap.feed_recs.push(TuiFeedRecRow {
-                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,payload:r.payload.clone()
+                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,payload:disp
                         })
                     }
                     if topic=="telemetry" && !recs.is_empty() {
                         let last=recs[recs.len()-1]
-                        let host=tui_json_str(last.payload,"host")
-                        let host_name=if host.is_empty() {tui_short_key(last.writer)} else {host}
-                        let existing_ts:u64=match latest_telem.lookup(host_name) {
-                            .Some(old)=>old.ts,
-                            .None=>0
-                        }
-                        if last.ts>=existing_ts {
-                            let plat=tui_json_str(last.payload,"platform")
-                            let plat_final=if plat.is_empty() {hw_platforms.get(host_name) ?? ""} else {plat}
-                            let gpu=tui_json_str(last.payload,"gpu_name")
-                            let gpu_final=if gpu.is_empty() {hw_gpus.get(host_name) ?? ""} else {gpu}
-                            let usb_c=tui_json_u64(last.payload,"usb_count")
-                            let usb_final=if usb_c==0 {hw_usbs.get(host_name) ?? 0} else {usb_c}
-                            let disk_p=tui_json_u64(last.payload,"disk_pct")
-                            let disk_final=if disk_p==0 {tui_json_u64(last.payload,"disk_used_pct")} else {disk_p}
-                            let gpu_p=tui_json_u64(last.payload,"gpu_pct")
-                            let gpu_final_pct=if gpu_p==0 {tui_json_u64(last.payload,"gpu_util_pct")} else {gpu_p}
-                            let mem_u=tui_json_u64(last.payload,"mem_used_mb")
-                            let mem_t=tui_json_u64(last.payload,"mem_total_mb")
-                            let mem_p=tui_json_u64(last.payload,"mem_pct")
-                            let mem_pct_final=if mem_p>0 {mem_p} else if mem_t>0 {mem_u*100/mem_t} else {0}
-                            let age=if snap.now_sec>=last.ts {snap.now_sec-last.ts} else {0}
-                            latest_telem.insert(host_name.clone(),TuiTelemetryRow {
-                                host:host_name,
-                                platform:plat_final,
-                                cpu_pct:tui_json_u64(last.payload,"cpu_pct"),
-                                mem_used_mb:mem_u,
-                                mem_total_mb:mem_t,
-                                mem_pct:mem_pct_final,
-                                disk_pct:disk_final,
-                                gpu_name:gpu_final,
-                                gpu_pct:gpu_final_pct,
-                                usb_count:usb_final,
-                                ts:last.ts,
-                                age_sec:age
-                            })
+                        let pb=last.payload_bytes
+                        if pb.len()>=52 && std.bytes.load_u32_be(pb,0)==0x54533100 {
+                            let hlen=pb[19].to_u64()
+                            let host=if hlen>0 && 52+hlen==pb.len() {std.text.from_utf8_slice(pb[52..52+hlen]) ?? ""} else {""}
+                            let host_name=if host.is_empty() {tui_short_key(last.writer)} else {host}
+                            let existing_ts:u64=match latest_telem.lookup(host_name) {
+                                .Some(old)=>old.ts,
+                                .None=>0
+                            }
+                            if last.ts>=existing_ts {
+                                let plat_final=hw_platforms.get(host_name) ?? ""
+                                let gpu_final=hw_gpus.get(host_name) ?? ""
+                                let mem_u=std.bytes.load_u32_be(pb,20).to_u64()
+                                let mem_t=std.bytes.load_u32_be(pb,24).to_u64()
+                                let age=if snap.now_sec>=last.ts {snap.now_sec-last.ts} else {0}
+                                latest_telem.insert(host_name.clone(),TuiTelemetryRow {
+                                    host:host_name,
+                                    platform:plat_final,
+                                    cpu_pct:pb[12].to_u64(),
+                                    mem_used_mb:mem_u,
+                                    mem_total_mb:mem_t,
+                                    mem_pct:pb[13].to_u64(),
+                                    disk_pct:pb[14].to_u64(),
+                                    gpu_name:gpu_final,
+                                    gpu_pct:pb[15].to_u64(),
+                                    usb_count:pb[17].to_u64(),
+                                    ts:last.ts,
+                                    age_sec:age
+                                })
+                            }
                         }
                     }
                 }

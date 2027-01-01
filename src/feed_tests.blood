@@ -66,10 +66,34 @@ test "feed: PFD1 Ed25519 signing rejects tampering and cross-room replay" {
     }
 }
 
-test "feed: pull request encode/decode and wire packing budget" {
+test "feed: binary PFQ1 pull request and raw binary PFD1 payload" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let req=FeedPullRequest {id:99,name:"telemetry",writer:key,since_ts:1700000000,after_seq:0,hops:2}
     let raw=encode_pull_req(req)
+    assert raw.len()==71 // 62 fixed header + 9 ("telemetry"), zero JSON!
     let dec=decode_pull_req(raw)?
     assert dec==req
+
+    provide {Dht,Box} {
+        let opts=Options {bootstrap:0}
+        opts.seed[0]=88
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,opts)
+        assert d!=0
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let pair:[u8;96]=[0;96]
+        Dht.keys(d,mut pair)
+        defer Dht.wipe(mut pair)
+        let owner=hex(pair[0..32])
+        // Arbitrary non-UTF-8 raw binary bytes (0x00, 0xFF, 0xFE, 0x54)
+        let bin:[u8;6]=[0x54,0x53,0x31,0x00,0xFF,0xFE]
+        let r=sign_feed_record_bytes(owner,pair,1,1800000000,zero_hash(),"telemetry",bin)?
+        let v=verify_feed_record(r.raw,owner)?
+        assert v.payload_bytes.len()==6
+        assert v.payload_bytes[4]==0xFF && v.payload_bytes[5]==0xFE
+    }
 }

@@ -2,28 +2,28 @@
 
 Connect two computers by exchanging public keys. Portal uses HyperDHT to find the other machine and prefers a reachable LAN connection when it detects a shared network. Each machine runs one native executable.
 
-[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v052) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
+[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v053) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
 
 | Choose a build | What you can do |
 |---|---|
-| [Released CLI · v0.5.2](https://github.com/timcash/portal/releases/tag/v0.5.2) | Direct P2P with LAN preference, 64-writer Chord overlay, auto-merging KV (`put`/`get`/`ls`/`range`/`batch`/`--at`), rolling signed feeds (`portal feed`), built-in redacted mesh logs (`portal logs`), interactive 7-tab `portal tui`, lazy host `portal top`, live folder sync, `watch --stdio` agent API, OS boot persistence (`portal service`), and KV-driven signed A/B plugins (`portal plugin`). |
+| [Released CLI · v0.5.3](https://github.com/timcash/portal/releases/tag/v0.5.3) | Direct P2P with LAN preference, 64-writer Chord overlay, auto-merging KV (`put`/`get`/`ls`/`range`/`batch`/`--at`), rolling signed feeds (`portal feed`), built-in redacted mesh logs (`portal logs`), interactive 7-tab `portal tui`, lazy host `portal top`, live folder sync, `watch --stdio` agent API, OS boot persistence (`portal service`), and KV-driven signed A/B plugins (`portal plugin`). |
 | [Source build · main](#build-from-source) | Build directly from Blood 0.0.30 and run the developer test/benchmark/video CLI (`./portal-dev`). |
 | [Signed plugins (`video`, `telemetry`, `agent`, `compute`, `markdown`)](docs/guide.md#run-as-a-boot-service-and-manage-kv-driven-ab-plugins) | End-to-end QUIC live video (`portal-media`), fleet telemetry & lazy `top` (`portal-telemetry`), distributed AI coding agents (`portal-agent`), multi-host compute (`portal-compute`), and async/live Fugue CRDT collaborative Markdown (`portal-markdown`, `arXiv:2305.00583`) — all configured purely in Portal KV with zero local config files. |
 
-## Install v0.5.2
+## Install v0.5.3
 
 Run one command on each machine. The installer checks the archive’s SHA-256, installs the host binary for your account and runs `portal --help`. It updates your PATH for this session and future terminals. No administrator access or developer tools are required.
 
 **Windows 10/11 x64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/timcash/portal/v0.5.2/install.ps1 | iex
+irm https://raw.githubusercontent.com/timcash/portal/v0.5.3/install.ps1 | iex
 ```
 
 **macOS 15+ on Apple silicon or Linux · Bash or Zsh**
 
 ```sh
-source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.5.2/install.sh)"
+source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.5.3/install.sh)"
 ```
 
 **Bootstrap a room with KV-driven default plugins + per-host desired state (zero config files):**
@@ -44,12 +44,12 @@ The installers use built-in PowerShell commands or standard Unix tools (curl, ta
 
 | Manual download | Archive | Executable | Runtime |
 |---|---|---|---|
-| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.5.2/portal-macos-arm64.tar.gz) | 1.1 MB | 2.3 MB | Apple system libraries |
-| [Linux x64](https://github.com/timcash/portal/releases/download/v0.5.2/portal-linux-x64.tar.gz) | 1.5 MB | 3.0 MB | glibc 2.35+, x86-64 |
-| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.5.2/portal-linux-arm64.tar.gz) | 1.3 MB | 2.6 MB | glibc 2.35+, ARM64 |
-| [Windows x64](https://github.com/timcash/portal/releases/download/v0.5.2/portal-windows-x64.zip) | 1.3 MB | 2.7 MB | Windows 10/11 system DLLs, x64 |
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.5.3/portal-macos-arm64.tar.gz) | 965 KB | 2.1 MB | Apple system libraries |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.5.3/portal-linux-x64.tar.gz) | 1.3 MB | 2.7 MB | glibc 2.35+, x86-64 |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.5.3/portal-linux-arm64.tar.gz) | 1.2 MB | 2.4 MB | glibc 2.35+, ARM64 |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.5.3/portal-windows-x64.zip) | 1.1 MB | 2.4 MB | Windows 10/11 system DLLs, x64 |
 
-[Release checksums](https://github.com/timcash/portal/releases/download/v0.5.2/SHA256SUMS) cover all host and signed plugin archives (`video`, `telemetry`, `agent`, `compute`). You only need the matching host archive if you prefer to install manually.
+[Release checksums](https://github.com/timcash/portal/releases/download/v0.5.3/SHA256SUMS) cover all host and signed plugin archives (`video`, `telemetry`, `agent`, `compute`, `markdown`). You only need the matching host archive if you prefer to install manually.
 
 </details>
 
@@ -101,7 +101,7 @@ cd portal
 
 ## Use Portal with agents
 
-Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Install [v0.5.2](#install-v052) or use the [source build](#build-from-source) on both devices.
+Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Install [v0.5.3](#install-v053) or use the [source build](#build-from-source) on both devices.
 
 | Data | Portal commands | What gets shared |
 |---|---|---|

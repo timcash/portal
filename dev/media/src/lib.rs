@@ -10,8 +10,11 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
-    sync::Arc,
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::time::{sleep_until, timeout};
@@ -26,16 +29,72 @@ const PAYLOAD: usize = 6 * PACKET;
 const HEADER: usize = 8;
 pub struct Offer {
     socket: UdpSocket,
+    ext_port: u16,
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
 }
+
+fn stun_mapped_port(socket: &UdpSocket) -> Option<u16> {
+    let server = ("stun.l.google.com", 19302)
+        .to_socket_addrs()
+        .ok()?
+        .find(|a| a.is_ipv4())?;
+    let mut req = [0u8; 20];
+    req[0] = 0x00;
+    req[1] = 0x01; // Binding Request
+    req[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // RFC 5389 magic cookie
+    req[8..20].copy_from_slice(b"PORTALMEDIA1");
+    let _ = socket.set_nonblocking(false);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(350)));
+    let mut mapped = None;
+    let mut buf = [0u8; 256];
+    for _ in 0..2 {
+        if socket.send_to(&req, server).is_err() {
+            break;
+        }
+        let Ok((n, _)) = socket.recv_from(&mut buf) else {
+            continue;
+        };
+        if n < 20 || buf[0] != 0x01 || buf[1] != 0x01 || &buf[8..20] != &req[8..20] {
+            continue;
+        }
+        let mut at = 20usize;
+        while at + 4 <= n {
+            let kind = u16::from_be_bytes([buf[at], buf[at + 1]]);
+            let len = u16::from_be_bytes([buf[at + 2], buf[at + 3]]) as usize;
+            at += 4;
+            if at + len > n {
+                break;
+            }
+            if kind == 0x0020 && len >= 8 && buf[at + 1] == 0x01 {
+                let xport = u16::from_be_bytes([buf[at + 2], buf[at + 3]]);
+                mapped = Some(xport ^ 0x2112);
+                break;
+            }
+            if kind == 0x0001 && len >= 8 && buf[at + 1] == 0x01 {
+                mapped = Some(u16::from_be_bytes([buf[at + 2], buf[at + 3]]));
+            }
+            at += (len + 3) & !3;
+        }
+        if mapped.is_some() {
+            break;
+        }
+    }
+    let _ = socket.set_read_timeout(None);
+    let _ = socket.set_nonblocking(true);
+    mapped
+}
+
 impl Offer {
     fn new() -> Result<Self> {
         let pair = rcgen::generate_simple_self_signed(vec![NAME.to_string()])?;
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let local_port = socket.local_addr()?.port();
+        let ext_port = stun_mapped_port(&socket).unwrap_or(local_port);
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
+            ext_port,
             cert: pair.cert.der().clone(),
             key: pair.signing_key.serialize_der().into(),
         })
@@ -47,6 +106,30 @@ impl Offer {
         addr: SocketAddr,
         checked: bool,
     ) -> Result<(Endpoint, Connection)> {
+        // Punch both NATs on the exact QUIC UDP socket before starting the handshake.
+        let need_punch = !addr.ip().is_loopback();
+        if need_punch {
+            for _ in 0..4 {
+                let _ = self.socket.send_to(b"PNCH", addr);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut drain = [0u8; 64];
+            while self.socket.recv_from(&mut drain).is_ok() {}
+        }
+        let punch_stop = Arc::new(AtomicBool::new(false));
+        let punch_task = if sender && need_punch {
+            self.socket.try_clone().ok().map(|sock| {
+                let stop = punch_stop.clone();
+                tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = sock.send_to(b"PNCH", addr);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                })
+            })
+        } else {
+            None
+        };
         // Keep the portable ring backend explicit for this classical TLS 1.3 preview.
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -93,6 +176,10 @@ impl Offer {
             let c = ep.connect_with(cfg, addr, NAME)?.await?;
             (ep, c)
         };
+        punch_stop.store(true, Ordering::Relaxed);
+        if let Some(t) = punch_task {
+            t.abort();
+        }
         let chain = conn
             .peer_identity()
             .ok_or("no peer")?
@@ -310,7 +397,7 @@ async fn receive(c: &Connection) -> Result<()> {
 
 // Blood owns the opaque offer until either cancel or run consumes it.
 /// # Safety
-/// buf must hold cap writable bytes. meta must hold two writable u64 values.
+/// buf must hold cap writable bytes. meta must hold three writable u64 values.
 #[no_mangle]
 pub unsafe extern "C" fn peer_av_open(buf: *mut u8, cap: usize, meta: *mut u64) -> *mut Offer {
     let Ok(offer) = Offer::new() else {
@@ -325,6 +412,7 @@ pub unsafe extern "C" fn peer_av_open(buf: *mut u8, cap: usize, meta: *mut u64) 
     buf.copy_from_nonoverlapping(offer.cert.as_ptr(), offer.cert.len());
     meta.write(offer.cert.len() as u64);
     meta.add(1).write(addr.port() as u64);
+    meta.add(2).write(offer.ext_port as u64);
     Box::into_raw(Box::new(offer))
 }
 /// # Safety

@@ -1,0 +1,1555 @@
+namespace portal
+
+// Portal TUI (`portal tui`): interactive pure-Blood terminal dashboard using
+// libuv TTY raw mode (`uv_tty_*`) and ANSI box drawing. Works across macOS,
+// Linux, and Windows with zero extra native dependencies.
+
+priv const TTY_HANDLE:i32=14
+priv const TUI_TAB_OVERVIEW:u64=0
+priv const TUI_TAB_PEERS:u64=1
+priv const TUI_TAB_KV:u64=2
+priv const TUI_TAB_CHAT:u64=3
+priv const TUI_TAB_FEEDS:u64=4
+priv const TUI_TAB_PLUGINS:u64=5
+priv const TUI_TAB_COUNT:u64=6
+
+priv const TUI_MODE_NORMAL:u64=0
+priv const TUI_MODE_CHAT:u64=1
+priv const TUI_MODE_KV_PUT:u64=2
+
+priv const TUI_REFRESH_NS:u64=500000000
+
+priv struct TuiPeerRow {
+    key:str,
+    role:str,
+    is_self:bool,
+    entries:u64,
+    host:str
+}
+
+priv struct TuiKvRow {
+    key:str,
+    value:str
+}
+
+priv struct TuiChatRow {
+    writer:str,
+    seq:u64,
+    text:str
+}
+
+priv struct TuiFeedHeadRow {
+    name:str,
+    writer:str,
+    seq:u64,
+    min_seq:u64,
+    last_ts:u64,
+    retain_sec:u64
+}
+
+priv struct TuiFeedRecRow {
+    name:str,
+    writer:str,
+    seq:u64,
+    ts:u64,
+    payload:str
+}
+
+priv struct TuiPluginRow {
+    name:str,
+    enabled:bool,
+    autoupdate:bool,
+    slot:str,
+    version:str,
+    prev_slot:str,
+    prev_version:str,
+    pending:bool,
+    failures:u64,
+    args:str
+}
+
+priv struct TuiTelemetryRow {
+    host:str,
+    platform:str,
+    cpu_pct:u64,
+    mem_used_mb:u64,
+    mem_total_mb:u64,
+    disk_pct:u64,
+    gpu_name:str,
+    gpu_pct:u64,
+    usb_count:u64,
+    age_sec:u64
+}
+
+priv struct TuiSnapshot {
+    has_room:bool,
+    me:str,
+    owner:str,
+    is_writer:bool,
+    writers_count:u64,
+    events_count:u64,
+    room_bytes:u64,
+    cached_cursor:u64,
+    view_hash:str,
+    watch_running:bool,
+    watch_raw:str,
+    watch_connected:u64,
+    watch_peers:u64,
+    watch_lan:u64,
+    watch_host:u64,
+    watch_direct:u64,
+    feed_cadence:u64,
+    plugin_index:str,
+    plugin_signing_key:str,
+    plugin_interval:u64,
+    peers:Vec<TuiPeerRow>,
+    kvs:Vec<TuiKvRow>,
+    chats:Vec<TuiChatRow>,
+    feed_heads:Vec<TuiFeedHeadRow>,
+    feed_recs:Vec<TuiFeedRecRow>,
+    plugins:Vec<TuiPluginRow>,
+    telemetry:Vec<TuiTelemetryRow>,
+    now_sec:u64
+}
+
+priv struct TuiState {
+    tab:u64,
+    sel:[u64;6],
+    mode:u64,
+    input:str,
+    toast:str,
+    toast_is_err:bool,
+    width:u64,
+    height:u64,
+    color:bool,
+    once:bool,
+    quit:bool,
+    dirty:bool,
+    esc_state:u64
+}
+
+priv fn tui_empty_snapshot(me:str) -> TuiSnapshot {
+    TuiSnapshot {
+        has_room:false,
+        me:me.clone(),
+        owner:"",
+        is_writer:false,
+        writers_count:0,
+        events_count:0,
+        room_bytes:0,
+        cached_cursor:0,
+        view_hash:"",
+        watch_running:false,
+        watch_raw:"stopped",
+        watch_connected:0,
+        watch_peers:0,
+        watch_lan:0,
+        watch_host:0,
+        watch_direct:0,
+        feed_cadence:2,
+        plugin_index:"",
+        plugin_signing_key:"",
+        plugin_interval:DEFAULT_CHECK_INTERVAL_SEC,
+        peers:Vec.new<TuiPeerRow>(),
+        kvs:Vec.new<TuiKvRow>(),
+        chats:Vec.new<TuiChatRow>(),
+        feed_heads:Vec.new<TuiFeedHeadRow>(),
+        feed_recs:Vec.new<TuiFeedRecRow>(),
+        plugins:Vec.new<TuiPluginRow>(),
+        telemetry:Vec.new<TuiTelemetryRow>(),
+        now_sec:0
+    }
+}
+
+priv fn tui_tab_from_name(name:str) -> std.Option<u64> {
+    if name=="overview" {return .Some(TUI_TAB_OVERVIEW)}
+    if name=="peers" {return .Some(TUI_TAB_PEERS)}
+    if name=="kv" {return .Some(TUI_TAB_KV)}
+    if name=="chat" {return .Some(TUI_TAB_CHAT)}
+    if name=="feeds" {return .Some(TUI_TAB_FEEDS)}
+    if name=="plugins" {return .Some(TUI_TAB_PLUGINS)}
+    .None
+}
+
+priv fn tui_args(a:[str]) -> bool {
+    if a.len()==0 || a[0]!="tui" {return false}
+    let i:u64=1
+    while i<a.len() {
+        let f=a[i]
+        if f=="--once" || f=="--no-color" {
+            i+=1
+        } else if f=="--tab" {
+            if i+1>=a.len() || tui_tab_from_name(a[i+1]).is_none() {return false}
+            i+=2
+        } else if f=="--width" {
+            if i+1>=a.len() {return false}
+            let v=parse_u64_strict(a[i+1]) ?? return false
+            if v<40 || v>400 {return false}
+            i+=2
+        } else if f=="--height" {
+            if i+1>=a.len() {return false}
+            let v=parse_u64_strict(a[i+1]) ?? return false
+            if v<14 || v>200 {return false}
+            i+=2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tui_csi(mut out:std.bytes.Bytes,seq:str) {
+    out.push_byte(27)
+    out.push_byte(91)
+    out.push_str(seq)
+}
+
+priv fn tui_sgr(mut out:std.bytes.Bytes,color:bool,code:str) {
+    if color {tui_csi(mut out,"${code}m")}
+}
+
+priv fn tui_char_count(s:str) -> u64 {
+    let n:u64=0
+    for _ in s.chars() {n+=1}
+    n
+}
+
+priv fn tui_repeat(unit:str,n:u64) -> str {
+    let b=std.bytes.Bytes.with_capacity(unit.len()*n)
+    for _ in 0..n {b.push_str(unit)}
+    b.to_str() ?? ""
+}
+
+priv fn tui_clean_text(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c==10 || c==13 || c==9 {
+            b.push_byte(32)
+        } else if c>=32 && c!=127 && !(c>=128 && c<=159) {
+            b.push_str(std.text.from_scalar(c))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn tui_trunc(s:str,max_cols:u64) -> str {
+    if max_cols==0 {return ""}
+    let clean=tui_clean_text(s)
+    if tui_char_count(clean)<=max_cols {return clean}
+    let out=std.bytes.Bytes.with_capacity(clean.len())
+    let keep=if max_cols>1 {max_cols-1} else {1}
+    let count:u64=0
+    for c in clean.chars() {
+        if count>=keep {break}
+        out.push_str(std.text.from_scalar(c))
+        count+=1
+    }
+    if max_cols>1 {out.push_str("…")}
+    out.to_str() ?? ""
+}
+
+priv fn tui_fit(s:str,cols:u64) -> str {
+    if cols==0 {return ""}
+    let t=tui_trunc(s,cols)
+    let n=tui_char_count(t)
+    if n>=cols {return t}
+    let b=std.bytes.Bytes.with_capacity(t.len()+(cols-n))
+    b.push_str(t)
+    for _ in 0..(cols-n) {b.push_byte(32)}
+    b.to_str() ?? ""
+}
+
+priv fn tui_short_key(k:str) -> str {
+    if k.len()<=12 {return k.clone()}
+    "${k[0..12]}"
+}
+
+priv fn tui_fmt_bytes(n:u64) -> str {
+    if n>=1048576 {return "${n/1048576}.${(n%1048576)*10/1048576} MB"}
+    if n>=1024 {return "${n/1024}.${(n%1024)*10/1024} KB"}
+    "${n} B"
+}
+
+priv fn tui_fmt_age(now_sec:u64,ts:u64) -> str {
+    if ts==0 || now_sec<ts {return "0s"}
+    let d=now_sec-ts
+    if d<60 {return "${d}s"}
+    if d<3600 {return "${d/60}m${d%60}s"}
+    "${d/3600}h${(d%3600)/60}m"
+}
+
+priv fn tui_bar(pct:u64,width:u64) -> str {
+    if width==0 {return ""}
+    let clamped=if pct>100 {100} else {pct}
+    let filled=(clamped*width+50)/100
+    let fill=if filled>width {width} else {filled}
+    let empty=width-fill
+    "${tui_repeat("█",fill)}${tui_repeat("░",empty)}"
+}
+
+priv fn tui_pct_color(pct:u64) -> str {
+    if pct>=85 {return "1;31"}
+    if pct>=65 {return "1;33"}
+    "1;32"
+}
+
+// Tolerant JSON field helpers so telemetry previews work across evolving payloads.
+priv fn tui_json_str(json:str,field:str) -> str {
+    let needle="\"$field\":"
+    let pos=json.find(needle) ?? return ""
+    let i=pos+needle.len()
+    while i<json.len() && (json.byte(i)==32 || json.byte(i)==9) {i+=1}
+    if i>=json.len() || json.byte(i)!=34 {return ""}
+    i+=1
+    let out=std.bytes.Bytes.new()
+    while i<json.len() {
+        let ch=json.byte(i)
+        if ch==92 && i+1<json.len() {
+            let nxt=json.byte(i+1)
+            if nxt==34 || nxt==92 || nxt==47 {out.push_byte(nxt)}
+            else {out.push_byte(32)}
+            i+=2
+            continue
+        }
+        if ch==34 {break}
+        out.push_byte(ch)
+        i+=1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tui_json_u64(json:str,field:str) -> u64 {
+    let needle="\"$field\":"
+    let pos=json.find(needle) ?? return 0
+    let i=pos+needle.len()
+    while i<json.len() && (json.byte(i)==32 || json.byte(i)==9) {i+=1}
+    let v:u64=0
+    let any=false
+    while i<json.len() {
+        let ch=json.byte(i)
+        if ch>=48 && ch<=57 {
+            v=v*10+(ch-48).to_u64()
+            any=true
+            i+=1
+        } else {
+            break
+        }
+    }
+    if any {v} else {0}
+}
+
+priv fn tui_parse_watch_field(line:str,name:str) -> u64 {
+    let needle="$name="
+    let pos=line.find(needle) ?? return 0
+    let i=pos+needle.len()
+    let v:u64=0
+    while i<line.len() {
+        let ch=line.byte(i)
+        if ch>=48 && ch<=57 {
+            v=v*10+(ch-48).to_u64()
+            i+=1
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn tui_list_feed_topics() -> Vec<str> needs {std.sys.Fs} {
+    let out=Vec.new<str>()
+    let entries=try {std.sys.Fs.list(FEEDS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+    for e in entries {
+        if valid_topic(e.name) {out.push(e.name.clone())}
+    }
+    out.sort()
+    out
+}
+
+priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Fs,std.sys.Clock} {
+    let snap=tui_empty_snapshot(me)
+    snap.now_sec=wall_now_sec()
+
+    // Watcher status
+    let active=try {lease_active()?} catch {std.sys.IoError {..}=>false}
+    snap.watch_running=active
+    if active {
+        let raw=try {std.sys.Fs.read_regular_bounded_nofollow(REPORT,2048)?} catch {
+            std.sys.IoError {..}=>std.bytes.Bytes.new()
+        }
+        let text=(raw.to_str() ?? "starting").trim()
+        snap.watch_raw=if text.is_empty() {"starting"} else {text.clone()}
+        snap.watch_connected=tui_parse_watch_field(snap.watch_raw,"connected")
+        snap.watch_peers=tui_parse_watch_field(snap.watch_raw,"peers")
+        snap.watch_lan=tui_parse_watch_field(snap.watch_raw,"lan")
+        snap.watch_host=tui_parse_watch_field(snap.watch_raw,"host")
+        snap.watch_direct=tui_parse_watch_field(snap.watch_raw,"direct")
+    }
+
+    // Room snapshot (optional — works cleanly even before `portal init`)
+    let room_opt:std.Option<Room>=try {std.Option.Some(load_room()?)} catch {
+        SyncError {..}=>std.Option.None,
+        std.sys.IoError {..}=>std.Option.None
+    }
+    let hw_hosts=Map.new<str,str>()
+    let hw_platforms=Map.new<str,str>()
+    let hw_gpus=Map.new<str,str>()
+    let hw_usbs=Map.new<str,u64>()
+
+    match room_opt {
+        .Some(room)=>{
+            snap.has_room=true
+            snap.owner=room.owner.clone()
+            snap.is_writer=room.writers.contains(me)
+            snap.writers_count=room.writers.len()
+            snap.events_count=room.events.len()
+            snap.room_bytes=room.size
+            snap.cached_cursor=room.cached.cursor
+            snap.view_hash=try {view_hash(room)?} catch {SyncError {..}=>"(unavailable)"}
+            snap.feed_cadence=feed_cadence_sec(room.writers.len())
+
+            // KV rows
+            let idx_res:std.Option<std.BTreeMap<str,str>>=try {std.Option.Some(kv_index(room,"")?)} catch {SyncError {..}=>std.Option.None}
+            match idx_res {
+                .Some(idx)=>{
+                    let lo=std.Bound.Included {value:""}
+                    let hi:std.Bound<str>=std.Bound.Unbounded
+                    idx.for_each_range(lo,hi,|k:str,v:str| {
+                        snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
+                        if k.starts_with("telemetry/") && k.ends_with("/hw") {
+                            let h=tui_json_str(v,"host")
+                            if !h.is_empty() {
+                                let plat=tui_json_str(v,"platform")
+                                let gpu=tui_json_str(v,"gpu_name")
+                                let usbs=tui_json_u64(v,"usb_count")
+                                let writer_pk=tui_json_str(v,"writer")
+                                if !writer_pk.is_empty() {hw_hosts.insert(writer_pk,h.clone())}
+                                hw_platforms.insert(h.clone(),plat)
+                                hw_gpus.insert(h.clone(),gpu)
+                                hw_usbs.insert(h,usbs)
+                            }
+                        }
+                    })
+                },
+                .None=>{}
+            }
+
+            // Peers (owner first, then sorted)
+            let keys=Vec.new<str>()
+            for pk in room.writers.keys_view() {keys.push(pk.clone())}
+            keys.sort()
+            for pk in keys {
+                if pk==room.owner {
+                    let h=hw_hosts.get(pk) ?? ""
+                    snap.peers.push(TuiPeerRow {
+                        key:pk.clone(),role:"owner",is_self:pk==me,entries:length(room,pk),host:h
+                    })
+                }
+            }
+            for pk in keys {
+                if pk!=room.owner {
+                    let h=hw_hosts.get(pk) ?? ""
+                    snap.peers.push(TuiPeerRow {
+                        key:pk.clone(),role:"writer",is_self:pk==me,entries:length(room,pk),host:h
+                    })
+                }
+            }
+
+            // Chat messages
+            for i in order(room) {
+                let e=room.events[i]
+                if e.topic=="messages" {
+                    snap.chats.push(TuiChatRow {writer:e.writer.clone(),seq:e.seq,text:e.text.clone()})
+                }
+            }
+
+            // Rolling signed feeds
+            let topics=tui_list_feed_topics()
+            let latest_telem=Map.new<str,TuiTelemetryRow>()
+            for topic in topics {
+                let ws=list_feed_writers(topic)
+                for w in ws {
+                    let h_opt:std.Option<FeedHead>=try {load_feed_head(topic,w)?} catch {
+                        SyncError {..}=>std.Option.None,
+                        std.sys.IoError {..}=>std.Option.None
+                    }
+                    match h_opt {
+                        .Some(h)=>{
+                            snap.feed_heads.push(TuiFeedHeadRow {
+                                name:h.name.clone(),writer:h.writer.clone(),
+                                seq:h.seq,min_seq:h.min_seq,last_ts:h.last_ts,retain_sec:h.retain_sec
+                            })
+                        },
+                        .None=>{}
+                    }
+                    let recs=try {read_writer_feed(topic,w,room.owner,0,0)?} catch {
+                        SyncError {..}=>Vec.new<FeedRecord>(),
+                        std.sys.IoError {..}=>Vec.new<FeedRecord>()
+                    }
+                    let start=if recs.len()>8 {recs.len()-8} else {0}
+                    for r_i in start..recs.len() {
+                        let r=recs[r_i]
+                        snap.feed_recs.push(TuiFeedRecRow {
+                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,payload:r.payload.clone()
+                        })
+                    }
+                    if topic=="telemetry" && !recs.is_empty() {
+                        let last=recs[recs.len()-1]
+                        let host=tui_json_str(last.payload,"host")
+                        let host_name=if host.is_empty() {tui_short_key(last.writer)} else {host}
+                        let plat=tui_json_str(last.payload,"platform")
+                        let plat_final=if plat.is_empty() {hw_platforms.get(host_name) ?? ""} else {plat}
+                        let gpu=tui_json_str(last.payload,"gpu_name")
+                        let gpu_final=if gpu.is_empty() {hw_gpus.get(host_name) ?? ""} else {gpu}
+                        let usb_c=tui_json_u64(last.payload,"usb_count")
+                        let usb_final=if usb_c==0 {hw_usbs.get(host_name) ?? 0} else {usb_c}
+                        let disk_p=tui_json_u64(last.payload,"disk_pct")
+                        let disk_final=if disk_p==0 {tui_json_u64(last.payload,"disk_used_pct")} else {disk_p}
+                        let gpu_p=tui_json_u64(last.payload,"gpu_pct")
+                        let gpu_final_pct=if gpu_p==0 {tui_json_u64(last.payload,"gpu_util_pct")} else {gpu_p}
+                        let age=if snap.now_sec>=last.ts {snap.now_sec-last.ts} else {0}
+                        latest_telem.insert(host_name.clone(),TuiTelemetryRow {
+                            host:host_name,
+                            platform:plat_final,
+                            cpu_pct:tui_json_u64(last.payload,"cpu_pct"),
+                            mem_used_mb:tui_json_u64(last.payload,"mem_used_mb"),
+                            mem_total_mb:tui_json_u64(last.payload,"mem_total_mb"),
+                            disk_pct:disk_final,
+                            gpu_name:gpu_final,
+                            gpu_pct:gpu_final_pct,
+                            usb_count:usb_final,
+                            age_sec:age
+                        })
+                    }
+                }
+            }
+            snap.feed_recs.sort_by { (x:TuiFeedRecRow,y:TuiFeedRecRow) -> Ordering =>
+                if x.ts!=y.ts {y.ts.cmp(x.ts)}
+                else if x.seq!=y.seq {y.seq.cmp(x.seq)}
+                else {std.text.cmp(x.writer,y.writer)}
+            }
+            let thosts=Vec.new<str>()
+            for k in latest_telem.keys_view() {thosts.push(k.clone())}
+            thosts.sort()
+            for k in thosts {
+                if latest_telem.lookup(k) is .Some(row) {snap.telemetry.push(row)}
+            }
+        },
+        .None=>{}
+    }
+
+    // Plugins config + slot states
+    let cfg_opt:std.Option<PluginsConfig>=if (std.sys.Fs.exists(PLUGINS_CONFIG) ?? false) {
+        try {std.Option.Some(load_plugins_config()?)} catch {
+            SyncError {..}=>std.Option.None,
+            std.sys.IoError {..}=>std.Option.None
+        }
+    } else {.None}
+    match cfg_opt {
+        .Some(cfg)=>{
+            snap.plugin_index=cfg.index.clone()
+            snap.plugin_signing_key=cfg.signing_key.clone()
+            snap.plugin_interval=cfg.check_interval_sec
+            for p in cfg.plugins {
+                let st=try {load_slot_state(p.name)?} catch {
+                    SyncError {..}=>empty_slot_state(),
+                    std.sys.IoError {..}=>empty_slot_state()
+                }
+                let args_str=std.text.join(p.args," ")
+                snap.plugins.push(TuiPluginRow {
+                    name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,
+                    slot:st.active,version:st.active_version,
+                    prev_slot:st.prev_slot,prev_version:st.prev_version,
+                    pending:st.pending,failures:st.failures,args:args_str
+                })
+            }
+        },
+        .None=>{}
+    }
+    snap
+}
+
+priv fn tui_list_len(snap:TuiSnapshot,tab:u64) -> u64 {
+    if tab==TUI_TAB_PEERS {return snap.peers.len()}
+    if tab==TUI_TAB_KV {return snap.kvs.len()}
+    if tab==TUI_TAB_CHAT {return snap.chats.len()}
+    if tab==TUI_TAB_FEEDS {return snap.feed_recs.len()}
+    if tab==TUI_TAB_PLUGINS {return snap.plugins.len()}
+    snap.telemetry.len()
+}
+
+priv fn tui_clamp_selections(mut st:TuiState,snap:TuiSnapshot) {
+    for t in 0..TUI_TAB_COUNT {
+        let n=tui_list_len(snap,t)
+        if n==0 {st.sel[t]=0}
+        else if st.sel[t]>=n {st.sel[t]=n-1}
+    }
+}
+
+priv fn tui_border_top(mut out:std.bytes.Bytes,w:u64,c:bool,title:str,right:str) {
+    let inner=if w>=2 {w-2} else {0}
+    tui_sgr(mut out,c,"90")
+    out.push_str("╭─")
+    tui_sgr(mut out,c,"1;36")
+    out.push_str(" $title ")
+    let used=tui_char_count(title)+3
+    let r_len=tui_char_count(right)
+    let r_need=if r_len>0 {r_len+3} else {0}
+    tui_sgr(mut out,c,"90")
+    if inner>used+r_need {
+        out.push_str(tui_repeat("─",inner-used-r_need))
+    }
+    if r_len>0 && inner>=used+r_need {
+        tui_sgr(mut out,c,"0;37")
+        out.push_str(" $right ")
+        tui_sgr(mut out,c,"90")
+        out.push_str("─")
+    }
+    out.push_str("╮")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+priv fn tui_border_mid(mut out:std.bytes.Bytes,w:u64,c:bool) {
+    let inner=if w>=2 {w-2} else {0}
+    tui_sgr(mut out,c,"90")
+    out.push_str("├")
+    out.push_str(tui_repeat("─",inner))
+    out.push_str("┤")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+priv fn tui_border_bot(mut out:std.bytes.Bytes,w:u64,c:bool) {
+    let inner=if w>=2 {w-2} else {0}
+    tui_sgr(mut out,c,"90")
+    out.push_str("╰")
+    out.push_str(tui_repeat("─",inner))
+    out.push_str("╯")
+    tui_sgr(mut out,c,"0")
+}
+
+priv fn tui_row_plain(mut out:std.bytes.Bytes,w:u64,c:bool,sgr:str,text:str) {
+    let inner=if w>=4 {w-4} else {0}
+    tui_sgr(mut out,c,"90")
+    out.push_str("│ ")
+    if !sgr.is_empty() {tui_sgr(mut out,c,sgr)}
+    else {tui_sgr(mut out,c,"0")}
+    out.push_str(tui_fit(text,inner))
+    tui_sgr(mut out,c,"0")
+    tui_sgr(mut out,c,"90")
+    out.push_str(" │")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+priv fn tui_row_kv(mut out:std.bytes.Bytes,w:u64,c:bool,label:str,val:str,val_sgr:str) {
+    let inner=if w>=4 {w-4} else {0}
+    let lw:u64=if inner>=30 {16} else {inner/3}
+    let vw=if inner>lw {inner-lw} else {0}
+    tui_sgr(mut out,c,"90")
+    out.push_str("│ ")
+    tui_sgr(mut out,c,"1;34")
+    out.push_str(tui_fit(label,lw))
+    if !val_sgr.is_empty() {tui_sgr(mut out,c,val_sgr)}
+    else {tui_sgr(mut out,c,"0")}
+    out.push_str(tui_fit(val,vw))
+    tui_sgr(mut out,c,"0")
+    tui_sgr(mut out,c,"90")
+    out.push_str(" │")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+priv fn tui_render_tabs(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot) {
+    let w=st.width
+    let c=st.color
+    let inner=if w>=4 {w-4} else {0}
+    let labels:[str;6]=[
+        "1 Overview",
+        "2 Peers(${snap.peers.len()})",
+        "3 KV(${snap.kvs.len()})",
+        "4 Chat(${snap.chats.len()})",
+        "5 Feeds(${snap.feed_heads.len()})",
+        "6 Plugins(${snap.plugins.len()})"
+    ]
+    tui_sgr(mut out,c,"90")
+    out.push_str("│ ")
+    let used:u64=0
+    for t in 0..TUI_TAB_COUNT {
+        let lbl=" ${labels[t]} "
+        let need=tui_char_count(lbl)+1
+        if used+need>inner {break}
+        if t==st.tab {
+            tui_sgr(mut out,c,"1;30;46")
+            out.push_str(lbl)
+            tui_sgr(mut out,c,"0")
+        } else {
+            tui_sgr(mut out,c,"0;37")
+            out.push_str(lbl)
+        }
+        out.push_byte(32)
+        used+=need
+    }
+    let badge=if snap.watch_running {"● WATCH ON (${snap.watch_connected}/${snap.watch_peers})"} else {"○ WATCH OFF"}
+    let blen=tui_char_count(badge)
+    if inner>=used+blen {
+        out.push_str(tui_repeat(" ",inner-used-blen))
+        tui_sgr(mut out,c,if snap.watch_running {"1;32"} else {"1;33"})
+        out.push_str(badge)
+    } else if inner>used {
+        out.push_str(tui_repeat(" ",inner-used))
+    }
+    tui_sgr(mut out,c,"0")
+    tui_sgr(mut out,c,"90")
+    out.push_str(" │")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+priv fn tui_render_no_room(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    let drawn:u64=0
+    if drawn<rows {tui_row_plain(mut out,w,c,"1;33","No Portal room initialized in this directory yet."); drawn+=1}
+    if drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Local Identity",snap.me,"1;36"); drawn+=1}
+    if drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if drawn<rows {tui_row_plain(mut out,w,c,"1;32","Quick Start:"); drawn+=1}
+    if drawn<rows {tui_row_plain(mut out,w,c,"0","  Press [i] now to initialize a new room as owner"); drawn+=1}
+    if drawn<rows {tui_row_plain(mut out,w,c,"0","  Or run: portal join <OWNER_PUBLIC_KEY>  to join an existing room"); drawn+=1}
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_overview(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    let inner=if w>=4 {w-4} else {0}
+    let drawn:u64=0
+    if !snap.has_room {
+        tui_render_no_room(mut out,st,snap,rows)
+        return
+    }
+    let role_str=if snap.me==snap.owner {"owner"} else if snap.is_writer {"writer"} else {"guest"}
+    if drawn<rows {tui_row_plain(mut out,w,c,"1;36","ROOM & IDENTITY"); drawn+=1}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Room Owner",snap.owner,"0"); drawn+=1}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Self Key","${snap.me}  [$role_str]",if snap.is_writer {"1;32"} else {"1;33"}); drawn+=1}
+    if drawn<rows {
+        let stats="writers=${snap.writers_count}   events=${snap.events_count}   size=${tui_fmt_bytes(snap.room_bytes)}   cached=${snap.cached_cursor}/${snap.events_count}"
+        tui_row_kv(mut out,w,c,"Journal",stats,"0")
+        drawn+=1
+    }
+    if drawn<rows {
+        let vh=if snap.view_hash.is_empty() {"(empty)"} else {snap.view_hash}
+        tui_row_kv(mut out,w,c,"View Hash",vh,"90")
+        drawn+=1
+    }
+    if drawn<rows {
+        let wline=if snap.watch_running {
+            "ONLINE · connected=${snap.watch_connected}/${snap.watch_peers} (lan=${snap.watch_lan} host=${snap.watch_host} direct=${snap.watch_direct})"
+        } else {
+            "STOPPED · press [w] to launch background replication worker"
+        }
+        tui_row_kv(mut out,w,c,"Replication",wline,if snap.watch_running {"1;32"} else {"1;33"})
+        drawn+=1
+    }
+    if drawn<rows {
+        let summary="KV keys=${snap.kvs.len()}   Chat msgs=${snap.chats.len()}   Feeds=${snap.feed_heads.len()} (cadence ${snap.feed_cadence}s)   Plugins=${snap.plugins.len()}"
+        tui_row_kv(mut out,w,c,"Data Summary",summary,"0;37")
+        drawn+=1
+    }
+    if drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if drawn<rows {
+        let hdr=if snap.telemetry.is_empty() {
+            "RECENT ACTIVITY"
+        } else {
+            let unit=if snap.telemetry.len()==1 {"host"} else {"hosts"}
+            "LIVE FLEET TELEMETRY (${snap.telemetry.len()} $unit · rolling feed)"
+        }
+        tui_row_plain(mut out,w,c,"1;36",hdr)
+        drawn+=1
+    }
+
+    if !snap.telemetry.is_empty() {
+        let bw:u64=if inner>=92 {10} else {6}
+        for i in 0..snap.telemetry.len() {
+            if drawn>=rows {break}
+            let t=snap.telemetry[i]
+            let mem_pct=if t.mem_total_mb>0 {t.mem_used_mb*100/t.mem_total_mb} else {0}
+            tui_sgr(mut out,c,"90")
+            out.push_str("│ ")
+            tui_sgr(mut out,c,"1;37")
+            let hcol=tui_fit(t.host,12)
+            out.push_str(hcol)
+            let used:u64=12
+            tui_sgr(mut out,c,"0")
+            let cpu_lbl=" CPU "
+            out.push_str(cpu_lbl)
+            tui_sgr(mut out,c,tui_pct_color(t.cpu_pct))
+            let cpu_bar=tui_bar(t.cpu_pct,bw)
+            out.push_str(cpu_bar)
+            tui_sgr(mut out,c,"0")
+            let cpu_num=tui_fit(" ${t.cpu_pct}%",5)
+            out.push_str(cpu_num)
+            used+=5+bw+5
+
+            let ram_lbl=" RAM "
+            if used+5+bw+5<=inner {
+                out.push_str(ram_lbl)
+                tui_sgr(mut out,c,tui_pct_color(mem_pct))
+                out.push_str(tui_bar(mem_pct,bw))
+                tui_sgr(mut out,c,"0")
+                out.push_str(tui_fit(" ${mem_pct}%",5))
+                used+=5+bw+5
+            }
+            let extra=" DSK:${t.disk_pct}% GPU:${t.gpu_pct}% USB:${t.usb_count} ${tui_fmt_age(snap.now_sec,snap.now_sec-t.age_sec)}"
+            if inner>used {
+                tui_sgr(mut out,c,"90")
+                out.push_str(tui_fit(extra,inner-used))
+            }
+            tui_sgr(mut out,c,"0")
+            tui_sgr(mut out,c,"90")
+            out.push_str(" │")
+            tui_sgr(mut out,c,"0")
+            out.push_str("\r\n")
+            drawn+=1
+        }
+    } else if !snap.chats.is_empty() {
+        let start=if snap.chats.len()>4 {snap.chats.len()-4} else {0}
+        for i in start..snap.chats.len() {
+            if drawn>=rows {break}
+            let m=snap.chats[i]
+            tui_row_plain(mut out,w,c,"0","  ${tui_short_key(m.writer)}#${m.seq}  ${m.text}")
+            drawn+=1
+        }
+    } else if !snap.kvs.is_empty() {
+        for i in 0..snap.kvs.len() {
+            if drawn>=rows {break}
+            let kv=snap.kvs[i]
+            tui_row_plain(mut out,w,c,"0","  ${kv.key} = ${kv.value}")
+            drawn+=1
+        }
+    } else if drawn<rows {
+        tui_row_plain(mut out,w,c,"90","  No messages, KV keys, or telemetry yet. Press [m] to chat or [a] to put a key.")
+        drawn+=1
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_window(total:u64,selected:u64,visible:u64) -> u64 {
+    if total<=visible || visible==0 {return 0}
+    if selected<visible/2 {return 0}
+    let start=selected-visible/2
+    if start+visible>total {total-visible} else {start}
+}
+
+priv fn tui_render_peers(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
+    let drawn:u64=0
+    let detail_rows:u64=if rows>=9 {3} else {0}
+    let list_rows=if rows>detail_rows+1 {rows-detail_rows-1} else {0}
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  ROLE       PUBLIC KEY                                                        ENTRIES  HOST")
+        drawn+=1
+    }
+    let sel=st.sel[TUI_TAB_PEERS]
+    let start=tui_window(snap.peers.len(),sel,list_rows)
+    for i in start..snap.peers.len() {
+        if drawn>=1+list_rows {break}
+        let p=snap.peers[i]
+        let mark=if i==sel {">"} else {" "}
+        let role_tag=if p.is_self {"${p.role}*"} else {p.role}
+        let line="$mark ${tui_fit(role_tag,10)} ${tui_fit(p.key,65)} ${tui_fit("${p.entries}",8)} ${p.host}"
+        let sgr=if i==sel {"1;30;46"} else if p.is_self {"1;32"} else {"0"}
+        tui_row_plain(mut out,w,c,sgr,line)
+        drawn+=1
+    }
+    while drawn<1+list_rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if detail_rows>0 && drawn<rows {
+        tui_border_mid(mut out,w,c)
+        drawn+=1
+        if !snap.peers.is_empty() && sel<snap.peers.len() {
+            let p=snap.peers[sel]
+            if drawn<rows {tui_row_kv(mut out,w,c,"Selected Key",p.key,"1;36"); drawn+=1}
+            if drawn<rows {
+                let info="role=${p.role}  self=${p.is_self}  signed_entries=${p.entries}  invite cmd: portal invite <KEY>"
+                tui_row_kv(mut out,w,c,"Details",info,"0")
+                drawn+=1
+            }
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_kv(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    let inner=if w>=4 {w-4} else {0}
+    if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
+    let drawn:u64=0
+    let detail_rows:u64=if rows>=9 {3} else {0}
+    let list_rows=if rows>detail_rows+1 {rows-detail_rows-1} else {0}
+    let kw:u64=if inner>=60 {28} else {inner/3}
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  ${tui_fit("KEY",kw)}  VALUE  ([a] put key=val · [d] delete)")
+        drawn+=1
+    }
+    if snap.kvs.is_empty() {
+        if drawn<1+list_rows {tui_row_plain(mut out,w,c,"90","  (empty KV store — press [a] to add a key=value pair)"); drawn+=1}
+    } else {
+        let sel=st.sel[TUI_TAB_KV]
+        let start=tui_window(snap.kvs.len(),sel,list_rows)
+        for i in start..snap.kvs.len() {
+            if drawn>=1+list_rows {break}
+            let kv=snap.kvs[i]
+            let mark=if i==sel {">"} else {" "}
+            let line="$mark ${tui_fit(kv.key,kw)}  ${kv.value}"
+            let sgr=if i==sel {"1;30;46"} else {"0"}
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<1+list_rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if detail_rows>0 && drawn<rows {
+        tui_border_mid(mut out,w,c)
+        drawn+=1
+        let sel=st.sel[TUI_TAB_KV]
+        if !snap.kvs.is_empty() && sel<snap.kvs.len() {
+            let kv=snap.kvs[sel]
+            if drawn<rows {tui_row_kv(mut out,w,c,"Key",kv.key,"1;36"); drawn+=1}
+            if drawn<rows {tui_row_kv(mut out,w,c,"Value",kv.value,"0"); drawn+=1}
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_chat(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
+    let drawn:u64=0
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  WRITER        SEQ   MESSAGE  ([m] send signed chat message)")
+        drawn+=1
+    }
+    let list_rows=if rows>1 {rows-1} else {0}
+    if snap.chats.is_empty() {
+        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no messages yet — press [m] to send a signed message)"); drawn+=1}
+    } else {
+        let sel=st.sel[TUI_TAB_CHAT]
+        let start=tui_window(snap.chats.len(),sel,list_rows)
+        for i in start..snap.chats.len() {
+            if drawn>=rows {break}
+            let m=snap.chats[i]
+            let mark=if i==sel {">"} else {" "}
+            let line="$mark ${tui_short_key(m.writer)}  ${tui_fit("#${m.seq}",5)} ${m.text}"
+            let sgr=if i==sel {"1;30;46"} else if m.writer==snap.me {"0;32"} else {"0"}
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_feeds(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
+    let drawn:u64=0
+    if drawn<rows {
+        let hdr="ROLLING FEEDS · cadence=${snap.feed_cadence}s · budget=${FEED_BUDGET_BPS} B/s · hot=${FEED_HOT_WINDOW_SEC}s · heads=${snap.feed_heads.len()}"
+        tui_row_plain(mut out,w,c,"1;36",hdr)
+        drawn+=1
+    }
+    // Heads summary (up to 4 lines)
+    let max_heads=std.num.min(snap.feed_heads.len(),if rows>=12 {4} else {2})
+    for i in 0..max_heads {
+        if drawn>=rows {break}
+        let h=snap.feed_heads[i]
+        let age=tui_fmt_age(snap.now_sec,h.last_ts)
+        let line="  ● ${tui_fit(h.name,12)} writer=${tui_short_key(h.writer)}  seq=${h.min_seq}..${h.seq}  retain=${h.retain_sec}s  age=$age"
+        tui_row_plain(mut out,w,c,"0;32",line)
+        drawn+=1
+    }
+    if drawn<rows {tui_border_mid(mut out,w,c); drawn+=1}
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  RECENT SIGNED RECORDS (newest first)")
+        drawn+=1
+    }
+    let list_rows=if rows>drawn {rows-drawn} else {0}
+    if snap.feed_recs.is_empty() {
+        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no rolling feed records yet — try: portal feed append telemetry '{\"cpu_pct\":12}')"); drawn+=1}
+    } else {
+        let sel=st.sel[TUI_TAB_FEEDS]
+        let start=tui_window(snap.feed_recs.len(),sel,list_rows)
+        for i in start..snap.feed_recs.len() {
+            if drawn>=rows {break}
+            let r=snap.feed_recs[i]
+            let mark=if i==sel {">"} else {" "}
+            let age=tui_fmt_age(snap.now_sec,r.ts)
+            let line="$mark ${tui_fit(r.name,10)} ${tui_short_key(r.writer)}#${tui_fit("${r.seq}",4)} (${tui_fit(age,5)}) ${r.payload}"
+            let sgr=if i==sel {"1;30;46"} else {"0"}
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_plugins(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    let drawn:u64=0
+    let idx_label=if snap.plugin_index.is_empty() {"(not configured — run: portal plugin init <INDEX_URL>)"} else {snap.plugin_index}
+    let sig_label=if snap.plugin_signing_key.is_empty() {"none"} else {tui_short_key(snap.plugin_signing_key)}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Plugin Index",idx_label,"0"); drawn+=1}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Signing Key","$sig_label   check_interval=${snap.plugin_interval}s","90"); drawn+=1}
+    if drawn<rows {tui_border_mid(mut out,w,c); drawn+=1}
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  NAME          STATE     SLOT  VERSION   PREV      AUTO   ARGS")
+        drawn+=1
+    }
+    let list_rows=if rows>drawn {rows-drawn} else {0}
+    if snap.plugins.is_empty() {
+        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no plugins configured in .portal/plugins.json)"); drawn+=1}
+    } else {
+        let sel=st.sel[TUI_TAB_PLUGINS]
+        let start=tui_window(snap.plugins.len(),sel,list_rows)
+        for i in start..snap.plugins.len() {
+            if drawn>=rows {break}
+            let p=snap.plugins[i]
+            let mark=if i==sel {">"} else {" "}
+            let state=if !p.enabled {"disabled"} else if p.pending {"pending"} else if p.slot.is_empty() {"missing"} else {"enabled"}
+            let slot_lbl=if p.slot.is_empty() {"-"} else {p.slot}
+            let ver_lbl=if p.version.is_empty() {"-"} else {p.version}
+            let prev_lbl=if p.prev_slot.is_empty() {"-"} else {"${p.prev_slot}:${p.prev_version}"}
+            let auto_lbl=if p.autoupdate {"on"} else {"off"}
+            let line="$mark ${tui_fit(p.name,12)}  ${tui_fit(state,8)}  ${tui_fit(slot_lbl,4)}  ${tui_fit(ver_lbl,8)}  ${tui_fit(prev_lbl,8)}  ${tui_fit(auto_lbl,5)}  ${p.args}"
+            let sgr=if i==sel {"1;30;46"} else if p.enabled && !p.slot.is_empty() {"0;32"} else {"90"}
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_frame(st:TuiState,snap:TuiSnapshot) -> std.bytes.Bytes {
+    let w=st.width
+    let h=st.height
+    let c=st.color
+    let out=std.bytes.Bytes.with_capacity(w*h*2+256)
+    if !st.once {
+        tui_csi(mut out,"H")
+    }
+    let room_tag=if snap.has_room {"room:${tui_short_key(snap.owner)}"} else {"no-room"}
+    let right="$room_tag · ${w}x${h}"
+    tui_border_top(mut out,w,c,"PORTAL TUI",right)
+    tui_render_tabs(mut out,st,snap)
+    tui_border_mid(mut out,w,c)
+
+    // Total chrome lines = 6 (top + tabs + mid + mid + status + help + bottom = 7 rows)
+    let body_rows:u64=if h>7 {h-7} else {4}
+    if st.tab==TUI_TAB_OVERVIEW {tui_render_overview(mut out,st,snap,body_rows)}
+    else if st.tab==TUI_TAB_PEERS {tui_render_peers(mut out,st,snap,body_rows)}
+    else if st.tab==TUI_TAB_KV {tui_render_kv(mut out,st,snap,body_rows)}
+    else if st.tab==TUI_TAB_CHAT {tui_render_chat(mut out,st,snap,body_rows)}
+    else if st.tab==TUI_TAB_FEEDS {tui_render_feeds(mut out,st,snap,body_rows)}
+    else {tui_render_plugins(mut out,st,snap,body_rows)}
+
+    tui_border_mid(mut out,w,c)
+    if st.mode==TUI_MODE_CHAT {
+        tui_row_plain(mut out,w,c,"1;33","Chat message > ${st.input}▏   (Enter to send, Esc to cancel)")
+    } else if st.mode==TUI_MODE_KV_PUT {
+        tui_row_plain(mut out,w,c,"1;33","Put KV (key=value) > ${st.input}▏   (Enter to save, Esc to cancel)")
+    } else {
+        let msg=if !st.toast.is_empty() {st.toast} else {"Live snapshot · auto-refresh 500ms · ready"}
+        let sgr=if st.toast_is_err {"1;31"} else if !st.toast.is_empty() {"1;32"} else {"90"}
+        tui_row_plain(mut out,w,c,sgr,msg)
+    }
+    let keys_bar="1-6/Tab tabs · j/k move · w watch · m chat · a put KV · d del · r refresh · q quit"
+    tui_row_plain(mut out,w,c,"0;36",keys_bar)
+    tui_border_bot(mut out,w,c)
+    if st.once {out.push_str("\n")}
+    out
+}
+
+priv fn tui_local_write(a:[str],pair:[u8]) -> str needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let journal=open_journal()?
+    let lock=room_lock(1000)?
+    defer std.sys.close_quiet(move lock)
+    let _=refresh(mut journal)?
+    let topic=append_record(a,pair,mut journal.room)?
+    commit_last(mut journal)?
+    let me=hex(pair[0..32])
+    "Appended $topic #${length(journal.room,me)} (${tui_short_key(tip_id(journal.room,me))})"
+}
+
+priv fn tui_init_room(pair:[u8]) -> str needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
+    let me=hex(pair[0..32])
+    folder(".portal",true)?
+    let lock=room_lock(100)?
+    defer std.sys.close_quiet(move lock)
+    if std.sys.Fs.exists(ROOM_FILE)? {return "Room already initialized"}
+    save_room(empty_room(me))?
+    "Initialized room ${tui_short_key(me)}"
+}
+
+priv fn tui_submit_prompt(mut st:TuiState,pair:[u8]) needs {Box,std.sys.Fs,std.sys.Clock} {
+    let raw=st.input.trim()
+    let mode=st.mode
+    st.mode=TUI_MODE_NORMAL
+    st.input=""
+    if raw.is_empty() {
+        st.toast="Cancelled"
+        st.toast_is_err=false
+        return
+    }
+    if mode==TUI_MODE_CHAT {
+        let res=try {
+            let msg=tui_local_write(["chat",raw],pair)?
+            st.tab=TUI_TAB_CHAT
+            st.toast=msg
+            st.toast_is_err=false
+            true
+        } catch {
+            SyncError {message}=>{st.toast=message; st.toast_is_err=true; false},
+            std.sys.IoError {path,kind}=>{st.toast="I/O error at $path ($kind)"; st.toast_is_err=true; false}
+        }
+        let _=res
+        return
+    }
+    if mode==TUI_MODE_KV_PUT {
+        let eq=raw.find("=") ?? {
+            st.toast="Expected key=value format"
+            st.toast_is_err=true
+            return
+        }
+        let k=raw[0..eq].trim()
+        let v=raw[eq+1..raw.len()].trim()
+        if k.is_empty() {
+            st.toast="Key cannot be empty"
+            st.toast_is_err=true
+            return
+        }
+        let _=try {
+            let msg=tui_local_write(["put",k.clone(),v.clone()],pair)?
+            st.tab=TUI_TAB_KV
+            st.toast="KV put $k=$v ($msg)"
+            st.toast_is_err=false
+            true
+        } catch {
+            SyncError {message}=>{st.toast=message; st.toast_is_err=true; false},
+            std.sys.IoError {path,kind}=>{st.toast="I/O error at $path ($kind)"; st.toast_is_err=true; false}
+        }
+    }
+}
+
+priv fn tui_move_sel(mut st:TuiState,snap:TuiSnapshot,delta:i64) {
+    let n=tui_list_len(snap,st.tab)
+    if n==0 {st.sel[st.tab]=0; return}
+    let cur=st.sel[st.tab]
+    if delta<0 {
+        if cur>0 {st.sel[st.tab]=cur-1}
+    } else if delta>0 {
+        if cur+1<n {st.sel[st.tab]=cur+1}
+    }
+}
+
+priv fn tui_pop_last_char(s:str) -> str {
+    if s.is_empty() {return ""}
+    let end=s.floor_char_boundary(s.len()-1)
+    s[0..end].clone()
+}
+
+// Returns true when an action mutated room/watch state and needs immediate refresh.
+priv fn tui_handle_byte(mut st:TuiState,snap:TuiSnapshot,pair:[u8],b:u8) -> bool
+    needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    // Ctrl+C always exits immediately
+    if b==3 {
+        st.quit=true
+        return false
+    }
+
+    // Handle inline text prompt mode
+    if st.mode!=TUI_MODE_NORMAL {
+        if b==27 {
+            st.mode=TUI_MODE_NORMAL
+            st.input=""
+            st.toast="Cancelled"
+            st.toast_is_err=false
+            st.dirty=true
+            return false
+        }
+        if b==13 || b==10 {
+            tui_submit_prompt(mut st,pair)
+            st.dirty=true
+            return true
+        }
+        if b==127 || b==8 {
+            st.input=tui_pop_last_char(st.input)
+            st.dirty=true
+            return false
+        }
+        if b>=32 && b<127 && st.input.len()<200 {
+            let add=std.bytes.Bytes.with_capacity(1)
+            add.push_byte(b)
+            st.input="${st.input}${add.to_str() ?? ""}"
+            st.dirty=true
+        }
+        return false
+    }
+
+    // CSI escape sequence state machine (arrows & Shift-Tab)
+    if st.esc_state==1 {
+        if b==91 {st.esc_state=2; return false}
+        st.esc_state=0
+    } else if st.esc_state==2 {
+        st.esc_state=0
+        if b==65 {tui_move_sel(mut st,snap,-1); st.dirty=true; return false} // Up
+        if b==66 {tui_move_sel(mut st,snap,1); st.dirty=true; return false}  // Down
+        if b==67 {st.tab=(st.tab+1)%TUI_TAB_COUNT; st.dirty=true; return false} // Right
+        if b==68 || b==90 {st.tab=(st.tab+TUI_TAB_COUNT-1)%TUI_TAB_COUNT; st.dirty=true; return false} // Left / Shift-Tab
+        return false
+    }
+    if b==27 {st.esc_state=1; return false}
+
+    if b==113 || b==81 {st.quit=true; return false} // q / Q
+    if b>=49 && b<=54 { // '1'..'6'
+        st.tab=(b-49).to_u64()
+        st.dirty=true
+        return false
+    }
+    if b==9 || b==108 { // Tab / l
+        st.tab=(st.tab+1)%TUI_TAB_COUNT
+        st.dirty=true
+        return false
+    }
+    if b==104 { // h
+        st.tab=(st.tab+TUI_TAB_COUNT-1)%TUI_TAB_COUNT
+        st.dirty=true
+        return false
+    }
+    if b==106 {tui_move_sel(mut st,snap,1); st.dirty=true; return false}  // j
+    if b==107 {tui_move_sel(mut st,snap,-1); st.dirty=true; return false} // k
+    if b==103 {st.sel[st.tab]=0; st.dirty=true; return false}            // g
+    if b==71 { // G
+        let n=tui_list_len(snap,st.tab)
+        st.sel[st.tab]=if n>0 {n-1} else {0}
+        st.dirty=true
+        return false
+    }
+    if b==114 || b==82 { // r
+        st.toast="Refreshed"
+        st.toast_is_err=false
+        st.dirty=true
+        return true
+    }
+    if b==105 && !snap.has_room { // i -> init room
+        let _=try {
+            let msg=tui_init_room(pair)?
+            st.toast=msg
+            st.toast_is_err=false
+            true
+        } catch {
+            SyncError {message}=>{st.toast=message; st.toast_is_err=true; false},
+            std.sys.IoError {path,kind}=>{st.toast="Init failed at $path ($kind)"; st.toast_is_err=true; false}
+        }
+        st.dirty=true
+        return true
+    }
+    if b==109 && snap.has_room { // m -> send chat
+        st.mode=TUI_MODE_CHAT
+        st.input=""
+        st.dirty=true
+        return false
+    }
+    if b==97 && snap.has_room { // a -> put KV
+        st.mode=TUI_MODE_KV_PUT
+        st.input=""
+        st.dirty=true
+        return false
+    }
+    if b==100 && snap.has_room && st.tab==TUI_TAB_KV && !snap.kvs.is_empty() { // d -> del KV
+        let sel=st.sel[TUI_TAB_KV]
+        if sel<snap.kvs.len() {
+            let k=snap.kvs[sel].key.clone()
+            let _=try {
+                let msg=tui_local_write(["del",k.clone()],pair)?
+                st.toast="Deleted $k ($msg)"
+                st.toast_is_err=false
+                true
+            } catch {
+                SyncError {message}=>{st.toast=message; st.toast_is_err=true; false},
+                std.sys.IoError {path,kind}=>{st.toast="Delete error at $path ($kind)"; st.toast_is_err=true; false}
+            }
+            st.dirty=true
+            return true
+        }
+    }
+    if b==119 && snap.has_room { // w -> toggle watch worker
+        let _=try {
+            if snap.watch_running {
+                stop_worker()?
+                st.toast="Stopped replication worker"
+            } else {
+                launch_worker()?
+                st.toast="Started replication worker"
+            }
+            st.toast_is_err=false
+            true
+        } catch {
+            SyncError {message}=>{st.toast=message; st.toast_is_err=true; false},
+            std.sys.IoError {path,kind}=>{st.toast="Watch error at $path ($kind)"; st.toast_is_err=true; false}
+        }
+        st.dirty=true
+        return true
+    }
+    false
+}
+
+priv fn tui_env_dim(name:str,fallback:u64,min_v:u64,max_v:u64) -> u64 needs {std.sys.Env} {
+    match std.sys.Env.var(name) {
+        .Some(v)=>{
+            let n=parse_u64_strict(v) ?? fallback
+            if n<min_v {min_v} else if n>max_v {max_v} else {n}
+        },
+        .None=>fallback
+    }
+}
+
+priv fn tui_poll_winsize(tty_out:u64,tty_in:u64,mut st:TuiState) needs {Dht} {
+    let h=if tty_out!=0 {tty_out} else {tty_in}
+    if h==0 {return}
+    let cols:[i32;1]=[0]
+    let rows:[i32;1]=[0]
+    if Dht.tty_winsize(h,mut cols,mut rows)==0 && cols[0]>=40 && rows[0]>=12 {
+        let nw=cols[0].to_u64()
+        let nh=rows[0].to_u64()
+        if nw!=st.width || nh!=st.height {
+            st.width=nw
+            st.height=nh
+            st.dirty=true
+        }
+    }
+}
+
+priv fn tui_write_out(out_stream:u64,scratch:u64,data:[u8]) needs {Dht,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    if out_stream==0 || scratch==0 {
+        std.sys.Stdio.write_out(data)?
+        return
+    }
+    // Use libuv uv_try_write so partial writes on non-blocking PTYs advance
+    // by the exact byte count written without ever duplicating bytes.
+    let at:u64=0
+    let tries:u64=0
+    while at<data.len() {
+        let chunk=std.num.min(4096,data.len()-at)
+        let _=Dht.write(scratch+16,data[at..at+chunk],chunk)
+        let ptr=scratch+16
+        put(scratch,0,if std.os.windows() {chunk} else {ptr})
+        put(scratch,8,if std.os.windows() {ptr} else {chunk})
+        let n=Dht.try_write(out_stream,scratch,1)
+        if n>0 {
+            at+=n.to_u64()
+            tries=0
+        } else {
+            tries+=1
+            if tries>=500 {fail std.sys.IoError {path:"<stdout>",kind:.WouldBlock}}
+            std.time.sleep(std.time.millis(2))
+        }
+    }
+}
+
+priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let st=TuiState {
+        tab:TUI_TAB_OVERVIEW,
+        sel:[0;6],
+        mode:TUI_MODE_NORMAL,
+        input:"",
+        toast:"",
+        toast_is_err:false,
+        width:tui_env_dim("COLUMNS",100,40,400),
+        height:tui_env_dim("LINES",28,14,200),
+        color:true,
+        once:false,
+        quit:false,
+        dirty:true,
+        esc_state:0
+    }
+    let custom_w=false
+    let custom_h=false
+    let i:u64=1
+    while i<a.len() {
+        if a[i]=="--once" {st.once=true; i+=1}
+        else if a[i]=="--no-color" {st.color=false; i+=1}
+        else if a[i]=="--tab" {st.tab=tui_tab_from_name(a[i+1]) ?? TUI_TAB_OVERVIEW; i+=2}
+        else if a[i]=="--width" {st.width=parse_u64_strict(a[i+1]) ?? st.width; custom_w=true; i+=2}
+        else if a[i]=="--height" {st.height=parse_u64_strict(a[i+1]) ?? st.height; custom_h=true; i+=2}
+        else {i+=1}
+    }
+    if std.sys.Env.var("NO_COLOR").is_some() {st.color=false}
+
+    let seed=identity()
+    if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
+    let opts=Options {bootstrap:0}
+    for j in 0..32 {opts.seed[j]=seed[j]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Cannot initialize local identity"}}
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    Dht.destroy(d,0,0)
+    let _=Dht.run(ev,0)
+    Dht.release(d)
+    defer Dht.wipe(mut pair)
+    let me=hex(pair[0..32])
+
+    // Single-frame mode (non-interactive snapshot)
+    if st.once {
+        let snap=tui_collect_snapshot(me)
+        tui_clamp_selections(mut st,snap)
+        if st.tab==TUI_TAB_CHAT && !snap.chats.is_empty() {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
+        let frame=tui_render_frame(st,snap)
+        std.sys.Stdio.write_out(frame)?
+        return
+    }
+
+    // Interactive mode using libuv TTY (or pipe fallback) + wake timer
+    let ctx=Dht.alloc(1,DATA+CHUNK_BYTES)
+    let wr_buf=Dht.alloc(1,16+4096)
+    if ctx==0 || wr_buf==0 {
+        if ctx!=0 {Dht.free(ctx)}
+        if wr_buf!=0 {Dht.free(wr_buf)}
+        fail SyncError {message:"Cannot allocate TUI buffers"}
+    }
+    let is_tty_in=Dht.guess_handle(0)==TTY_HANDLE
+    let is_tty_out=Dht.guess_handle(1)==TTY_HANDLE
+    let in_handle:u64=0
+    let out_tty:u64=0
+    let timer:u64=0
+    let alt_active=false
+
+    defer {
+        if alt_active {
+            let bye=std.bytes.Bytes.new()
+            tui_csi(mut bye,"?25h")
+            tui_csi(mut bye,"?1049l")
+            tui_sgr(mut bye,true,"0")
+            let _=try {tui_write_out(out_tty,wr_buf,bye)?;true} catch {std.sys.IoError {..}=>false}
+        }
+        if is_tty_in {let _=Dht.tty_reset_mode()}
+        if in_handle!=0 {
+            let _=Dht.read_stop(in_handle)
+            Dht.close_handle(in_handle,0)
+        }
+        if out_tty!=0 {Dht.close_handle(out_tty,0)}
+        if timer!=0 {Dht.close_handle(timer,0)}
+        let _=Dht.run(ev,0)
+        if in_handle!=0 {Dht.free(in_handle)}
+        if out_tty!=0 {Dht.free(out_tty)}
+        if timer!=0 {Dht.free(timer)}
+        Dht.free(wr_buf)
+        Dht.free(ctx)
+    }
+
+    if is_tty_in {
+        in_handle=Dht.alloc(1,Dht.handle_size(TTY_HANDLE))
+        if in_handle==0 || Dht.tty_init(ev,in_handle,0,1)!=0 {
+            fail SyncError {message:"Cannot initialize TTY input"}
+        }
+        if Dht.tty_set_mode(in_handle,1)!=0 {
+            fail SyncError {message:"Cannot enter raw TTY mode"}
+        }
+    } else {
+        in_handle=Dht.alloc(1,Dht.handle_size(PIPE_HANDLE))
+        if in_handle==0 || Dht.pipe_init(ev,in_handle,0)!=0 || Dht.pipe_open(in_handle,0)!=0 {
+            fail SyncError {message:"Cannot initialize TUI input stream"}
+        }
+    }
+    Dht.set_data(in_handle,ctx)
+    put(ctx,STREAM,in_handle)
+
+    if is_tty_out {
+        out_tty=Dht.alloc(1,Dht.handle_size(TTY_HANDLE))
+        if out_tty!=0 && Dht.tty_init(ev,out_tty,1,0)!=0 {
+            Dht.free(out_tty)
+            out_tty=0
+        }
+    }
+
+    timer=Dht.alloc(1,Dht.handle_size(TIMER_HANDLE))
+    if timer==0 || Dht.timer_init(ev,timer)!=0 {
+        fail SyncError {message:"Cannot initialize TUI timer"}
+    }
+
+    if Dht.read_start(in_handle,Dht.buffer_cb().raw(),Dht.input_cb().raw())!=0 {
+        fail SyncError {message:"Cannot start TUI input reader"}
+    }
+
+    // Enter alternate screen buffer and hide cursor
+    let init_seq=std.bytes.Bytes.new()
+    tui_csi(mut init_seq,"?1049h")
+    tui_csi(mut init_seq,"?25l")
+    tui_csi(mut init_seq,"2J")
+    tui_write_out(out_tty,wr_buf,init_seq)?
+    alt_active=true
+
+    let snap=tui_collect_snapshot(me)
+    tui_clamp_selections(mut st,snap)
+    if !snap.chats.is_empty() {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
+    let last_refresh=std.sys.Clock.now()
+
+    while !st.quit {
+        if !custom_w && !custom_h {tui_poll_winsize(out_tty,if is_tty_in {in_handle} else {0},mut st)}
+        let now=std.sys.Clock.now()
+        if now>=last_refresh+TUI_REFRESH_NS {
+            let prev_chats=snap.chats.len()
+            snap=tui_collect_snapshot(me)
+            if snap.chats.len()>prev_chats && st.sel[TUI_TAB_CHAT]+1>=prev_chats {
+                st.sel[TUI_TAB_CHAT]=snap.chats.len()-1
+            }
+            tui_clamp_selections(mut st,snap)
+            last_refresh=now
+            st.dirty=true
+        }
+        if st.dirty {
+            let frame=tui_render_frame(st,snap)
+            tui_write_out(out_tty,wr_buf,frame)?
+            st.dirty=false
+        }
+        if Dht.timer_start(timer,Dht.wake_cb().raw(),150,0)!=0 {break}
+        let _=Dht.run(ev,1)
+        if get(ctx,CLOSED)!=0 {break}
+        let n=get(ctx,RECEIVED)
+        if n>0 && n<=CHUNK_BYTES {
+            let buf=Vec.filled<u8>(n,0)
+            let _=Dht.read(mut buf,ctx+DATA,n)
+            put(ctx,RECEIVED,0)
+            let need_refresh=false
+            for b in buf {
+                if tui_handle_byte(mut st,snap,pair,b) {need_refresh=true}
+                if st.quit {break}
+            }
+            if !st.quit {
+                if need_refresh {
+                    let prev_chats=snap.chats.len()
+                    snap=tui_collect_snapshot(me)
+                    if snap.chats.len()>prev_chats {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
+                    tui_clamp_selections(mut st,snap)
+                    last_refresh=std.sys.Clock.now()
+                    st.dirty=true
+                }
+                let _=Dht.read_start(in_handle,Dht.buffer_cb().raw(),Dht.input_cb().raw())
+            }
+        }
+    }
+}
+
+priv fn tui_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio} {
+    try {tui_command(a)?;0} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("TUI error at $path ($kind)");41}
+    }
+}

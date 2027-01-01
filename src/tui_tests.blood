@@ -1,0 +1,90 @@
+namespace portal
+
+test "tui: CLI arguments validation" {
+    assert tui_args(["tui"])
+    assert tui_args(["tui","--once"])
+    assert tui_args(["tui","--once","--no-color"])
+    assert tui_args(["tui","--tab","overview"])
+    assert tui_args(["tui","--tab","peers"])
+    assert tui_args(["tui","--tab","kv"])
+    assert tui_args(["tui","--tab","chat"])
+    assert tui_args(["tui","--tab","feeds"])
+    assert tui_args(["tui","--tab","plugins"])
+    assert tui_args(["tui","--once","--tab","kv","--width","100","--height","28","--no-color"])
+    assert request_ok(["tui","--once","--tab","feeds"])
+    assert !tui_args(["tui","--tab","bogus"])
+    assert !tui_args(["tui","--width","10"])
+    assert !tui_args(["tui","--height","999"])
+    assert !tui_args(["tui","--unknown"])
+}
+
+test "tui: text fitting, meters, and tolerant telemetry JSON parsing" {
+    assert tui_char_count("abc")==3
+    assert tui_char_count("╭─╮")==3
+    assert tui_fit("hi",5)=="hi   "
+    assert tui_char_count(tui_fit("abcdefghij",6))==6
+    assert tui_fit("abcdefghij",6)=="abcde…"
+    assert tui_clean_text("a\nb\tc")=="a b c"
+    assert tui_bar(0,10)=="░░░░░░░░░░"
+    assert tui_bar(50,10)=="█████░░░░░"
+    assert tui_bar(100,10)=="██████████"
+    assert tui_fmt_bytes(512)=="512 B"
+    assert tui_fmt_bytes(2048)=="2.0 KB"
+    assert tui_fmt_age(1000,955)=="45s"
+    assert tui_fmt_age(1000,800)=="3m20s"
+
+    let sample="{\"host\":\"build-1\",\"platform\":\"windows-x64\",\"cpu_pct\":37,\"mem_used_mb\":14200,\"mem_total_mb\":65536,\"disk_used_pct\":42,\"gpu_name\":\"RTX 5090\",\"gpu_util_pct\":64,\"usb_count\":5}"
+    assert tui_json_str(sample,"host")=="build-1"
+    assert tui_json_str(sample,"gpu_name")=="RTX 5090"
+    assert tui_json_u64(sample,"cpu_pct")==37
+    assert tui_json_u64(sample,"mem_total_mb")==65536
+    assert tui_json_u64(sample,"gpu_util_pct")==64
+    assert tui_json_u64(sample,"usb_count")==5
+}
+
+test "tui: renders all 6 tabs with exact frame borders and navigation" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let snap=tui_empty_snapshot(key)
+    snap.has_room=true
+    snap.owner=key.clone()
+    snap.is_writer=true
+    snap.writers_count=2
+    snap.events_count=9
+    snap.room_bytes=4096
+    snap.view_hash=key.clone()
+    snap.watch_running=true
+    snap.watch_connected=1
+    snap.watch_peers=1
+    snap.watch_lan=1
+    snap.now_sec=1800000100
+    snap.peers.push(TuiPeerRow {key:key.clone(),role:"owner",is_self:true,entries:5,host:"rosie"})
+    snap.kvs.push(TuiKvRow {key:"demo/status",value:"ready"})
+    snap.chats.push(TuiChatRow {writer:key.clone(),seq:1,text:"hello portal tui"})
+    snap.feed_heads.push(TuiFeedHeadRow {name:"telemetry",writer:key.clone(),seq:3,min_seq:1,last_ts:1800000095,retain_sec:3600})
+    snap.feed_recs.push(TuiFeedRecRow {name:"telemetry",writer:key.clone(),seq:3,ts:1800000095,payload:"{\"host\":\"rosie\",\"cpu_pct\":18}"})
+    snap.plugins.push(TuiPluginRow {
+        name:"telemetry",enabled:true,autoupdate:true,slot:"a",version:"0.5.0",
+        prev_slot:"",prev_version:"",pending:false,failures:0,args:"run"
+    })
+    snap.telemetry.push(TuiTelemetryRow {
+        host:"rosie",platform:"macos-arm64",cpu_pct:18,mem_used_mb:9000,mem_total_mb:24576,
+        disk_pct:67,gpu_name:"Apple M3",gpu_pct:12,usb_count:3,age_sec:5
+    })
+
+    let st=TuiState {
+        tab:TUI_TAB_OVERVIEW,sel:[0;6],mode:TUI_MODE_NORMAL,input:"",toast:"",toast_is_err:false,
+        width:96,height:24,color:false,once:true,quit:false,dirty:true,esc_state:0
+    }
+    for t in 0..TUI_TAB_COUNT {
+        st.tab=t
+        let frame=tui_render_frame(st,snap)
+        let txt=frame.to_str()?
+        assert txt.contains("PORTAL TUI")
+        assert txt.contains("WATCH ON (1/1)")
+        let lines=txt.trim().lines()
+        assert lines.len()==24
+        for line in lines {
+            assert tui_char_count(line)==96
+        }
+    }
+}

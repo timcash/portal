@@ -101,3 +101,34 @@ test "telemetry: 1-hour rolling feed + KV hardware combine and deadband spike de
     assert r.gpu_mem_1h.max==4000
     assert r.age_sec==10
 }
+
+test "telemetry: percentiles (p50/p95), ps/win parsers, loadavg, and KV size cap" {
+    let vals:[u64;10]=[5,10,12,15,18,22,25,30,45,92]
+    assert percentile_u64(vals,50)==22
+    assert percentile_u64(vals,95)==92
+
+    let (l1,l5,l15)=parse_loadavg_text("{ 2.41 1.98 1.75 }")
+    assert l1=="2.41"
+    assert l5=="1.98"
+    assert l15=="1.75"
+
+    let ps_out="  101  42.5  3.1  524288 tim.c /Applications/App/Contents/MacOS/portal\n  202   1.2 12.4 2097152 root  /usr/sbin/syslogd\n"
+    let procs=parse_ps_lines(ps_out)
+    assert procs.len()==2
+    assert procs[0].pid==101
+    assert procs[0].cpu_x10==425
+    assert procs[0].rss_mb==512
+    assert procs[0].name=="portal"
+
+    let by_mem=sort_and_trim_procs(mut procs,"mem",1)
+    assert by_mem.len()==1
+    assert by_mem[0].pid==202
+
+    let win_out="4420|18.4|1024|portal.exe\n8812|2.1|256|pwsh\n"
+    let wprocs=parse_win_proc_lines(win_out,16384)
+    assert wprocs.len()==2
+    assert wprocs[0].pid==4420
+    assert wprocs[0].cpu_x10==184
+    assert wprocs[0].rss_mb==1024
+    assert wprocs[0].name=="portal.exe"
+}

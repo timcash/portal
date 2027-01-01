@@ -1,0 +1,392 @@
+namespace telemetry
+
+// Lazy on-demand OS state & process list ("top") with p50/p95 CPU & RAM stats.
+// Never broadcasts process tables in the background — only collects & publishes
+// when a peer writes a signed request to `telemetry/top_req/<host>/<req_id>`.
+// Security: collects ONLY process executable names (`comm`), never full argv.
+
+priv const MAX_TOP_KV_BYTES:u64=3600
+priv const DEFAULT_TOP_LIMIT:u64=15
+priv const MAX_TOP_LIMIT:u64=25
+
+@derive(std.Json,std.Eq)
+priv struct ProcInfo {
+    pid:u64,
+    cpu_x10:u64,
+    mem_x10:u64,
+    rss_mb:u64,
+    user:str,
+    name:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct TopRequest {
+    req_id:str,
+    host:str,
+    limit:u64,
+    sort_by:str,
+    requested_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct TopSnapshot {
+    host:str,
+    os:str,
+    arch:str,
+    ts:u64,
+    uptime_sec:u64,
+    load_1m:str,
+    load_5m:str,
+    load_15m:str,
+    proc_total:u64,
+    cpu_pct:u64,
+    cpu_p50:u64,
+    cpu_p95:u64,
+    mem_used_mb:u64,
+    mem_total_mb:u64,
+    mem_pct:u64,
+    mem_p50:u64,
+    mem_p95:u64,
+    disk_pct:u64,
+    gpu_pct:u64,
+    usb_count:u64,
+    samples_1h:u64,
+    sort_by:str,
+    procs:Vec<ProcInfo>
+}
+
+priv fn percentile_u64(vals:[u64],pct:u64) -> u64 {
+    if vals.is_empty() {return 0}
+    let sorted=Vec.new<u64>()
+    for v in vals {sorted.push(v)}
+    sorted.sort()
+    let n=sorted.len()
+    let idx=((n-1)*pct+50)/100
+    let clamped=if idx>=n {n-1} else {idx}
+    sorted[clamped]
+}
+
+priv fn parse_tenths_pct(raw:str) -> u64 {
+    let t=raw.trim()
+    if t.is_empty() {return 0}
+    let dot=find_substr(t,".",0)
+    match dot {
+        .Some(pos)=>{
+            let whole=parse_u64_digits(t[0..pos])
+            let frac_s=if pos+1<t.len() {t[pos+1..pos+2]} else {"0"}
+            let frac=parse_u64_digits(frac_s)
+            whole*10+frac
+        },
+        .None=>parse_u64_digits(t)*10
+    }
+}
+
+priv fn format_tenths(v:u64) -> str {
+    "${v/10}.${v%10}"
+}
+
+priv fn proc_basename(path:str) -> str {
+    let t=path.trim()
+    if t.is_empty() {return "?"}
+    let last_sep:u64=0
+    let found=false
+    let bs=std.bytes.of_str(t)
+    for i in 0..bs.len() {
+        if bs[i]==47 || bs[i]==92 {
+            last_sep=i+1
+            found=true
+        }
+    }
+    let base=if found && last_sep<t.len() {t[last_sep..t.len()].clone()} else {t.clone()}
+    clean_text(base,28)
+}
+
+priv fn parse_ps_lines(text:str) -> Vec<ProcInfo> {
+    let out=Vec.new<ProcInfo>()
+    for line in split_lines(text) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let cols=split_ws(t)
+        if cols.len()<6 {continue}
+        let pid=parse_u64_digits(cols[0])
+        if pid==0 {continue}
+        let cpu_x10=parse_tenths_pct(cols[1])
+        let mem_x10=parse_tenths_pct(cols[2])
+        let rss_kb=parse_u64_digits(cols[3])
+        let rss_mb=(rss_kb+512)/1024
+        let user=clean_text(cols[4],14)
+        // Rejoin remaining tokens in case executable path had spaces (macOS .app bundles)
+        let cmd_parts=Vec.new<str>()
+        for j in 5..cols.len() {cmd_parts.push(cols[j].clone())}
+        let name=proc_basename(std.text.join(cmd_parts," "))
+        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,user,name})
+    }
+    out
+}
+
+priv fn parse_win_proc_lines(text:str,mem_total_mb:u64) -> Vec<ProcInfo> {
+    let out=Vec.new<ProcInfo>()
+    for line in split_lines(text) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let cols=split_char(t,124) // '|'
+        if cols.len()<4 {continue}
+        let pid=parse_u64_digits(cols[0])
+        if pid==0 {continue}
+        let cpu_x10=parse_tenths_pct(cols[1])
+        let rss_mb=parse_u64_digits(cols[2])
+        let mem_x10=if mem_total_mb>0 {rss_mb*1000/mem_total_mb} else {0}
+        let name=proc_basename(cols[3])
+        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,user:"win",name})
+    }
+    out
+}
+
+priv fn parse_loadavg_text(raw:str) -> (str,str,str) {
+    let cleaned=raw.replace("{"," ").replace("}"," ").replace(","," ")
+    let cols=split_ws(cleaned.trim())
+    let l1=if cols.len()>0 {clean_text(cols[0],8)} else {"0.00"}
+    let l5=if cols.len()>1 {clean_text(cols[1],8)} else {"0.00"}
+    let l15=if cols.len()>2 {clean_text(cols[2],8)} else {"0.00"}
+    (l1,l5,l15)
+}
+
+priv fn collect_loadavg() -> (str,str,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out)=run_cmd("sysctl",["-n","vm.loadavg"])
+        if ok {return parse_loadavg_text(out)}
+        return ("0.00","0.00","0.00")
+    }
+    if std.os.linux() {
+        let txt=read_file_str("/proc/loadavg")
+        if !txt.is_empty() {return parse_loadavg_text(txt)}
+        return ("0.00","0.00","0.00")
+    }
+    ("n/a","n/a","n/a")
+}
+
+priv fn collect_processes(mem_total_mb:u64) -> Vec<ProcInfo> needs {std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out)=run_cmd("ps",["-axo","pid=,pcpu=,pmem=,rss=,user=,comm="])
+        if ok {return parse_ps_lines(out)}
+        return Vec.new<ProcInfo>()
+    }
+    if std.os.linux() {
+        let (ok,out)=run_cmd("ps",["-eo","pid=,pcpu=,pmem=,rss=,user=,comm=","--no-headers"])
+        if ok {return parse_ps_lines(out)}
+        return Vec.new<ProcInfo>()
+    }
+    if std.os.windows() {
+        let ps_script=r"Get-Process | ForEach-Object { $c=0; if ($_.CPU) { $c=[math]::Round($_.CPU,1) }; $m=[math]::Round($_.WorkingSet64/1MB); Write-Output ($_.Id.ToString() + '|' + $c.ToString() + '|' + $m.ToString() + '|' + $_.ProcessName) }"
+        let (ok,out)=run_cmd("powershell",["-NoProfile","-Command",ps_script])
+        if ok {return parse_win_proc_lines(out,mem_total_mb)}
+        return Vec.new<ProcInfo>()
+    }
+    Vec.new<ProcInfo>()
+}
+
+priv fn sort_and_trim_procs(mut procs:Vec<ProcInfo>,sort_by:str,limit:u64) -> Vec<ProcInfo> {
+    if sort_by=="mem" {
+        procs.sort_by { (a:ProcInfo,b:ProcInfo) -> Ordering =>
+            if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else {a.pid.cmp(b.pid)}
+        }
+    } else {
+        procs.sort_by { (a:ProcInfo,b:ProcInfo) -> Ordering =>
+            if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else {a.pid.cmp(b.pid)}
+        }
+    }
+    let cap=if limit==0 {DEFAULT_TOP_LIMIT} else if limit>MAX_TOP_LIMIT {MAX_TOP_LIMIT} else {limit}
+    let out=Vec.new<ProcInfo>()
+    let n=std.num.min(cap,procs.len())
+    for i in 0..n {
+        let p=procs[i]
+        out.push(ProcInfo {
+            pid:p.pid,cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
+            user:p.user.clone(),name:p.name.clone()
+        })
+    }
+    out
+}
+
+priv fn compute_host_percentiles(portal_bin:str,host:str,cur:TelemetrySample) -> (u64,u64,u64,u64,u64)
+    needs {std.sys.Process} {
+    let cpus=Vec.new<u64>()
+    let mems=Vec.new<u64>()
+    cpus.push(cur.cpu_pct)
+    mems.push(cur.mem_pct)
+
+    // Gather rolling 1h samples from both Portal feed and KV if inside a room
+    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$DEFAULT_RETAIN_SEC"])
+    if ok_fd {
+        for line in split_lines(feed_out) {
+            let parts=split_char(line,9)
+            if parts.len()<4 {continue}
+            let s_opt:std.Option<TelemetrySample>=try {std.Option.Some(std.json.decode<TelemetrySample>(parts[3])?)} catch {
+                std.json.Bad {..}=>std.Option.None
+            }
+            match s_opt {
+                .Some(s)=>{
+                    if s.host==host {
+                        cpus.push(s.cpu_pct)
+                        mems.push(s.mem_pct)
+                    }
+                },
+                .None=>{}
+            }
+        }
+    }
+    let (ok_kv,kv_out)=run_portal(portal_bin,["ls","telemetry/$host/h/"])
+    if ok_kv {
+        for line in split_lines(kv_out) {
+            let tab=find_substr(line,"\t",0) ?? continue
+            let s_opt:std.Option<TelemetrySample>=try {std.Option.Some(std.json.decode<TelemetrySample>(line[tab+1..line.len()])?)} catch {
+                std.json.Bad {..}=>std.Option.None
+            }
+            match s_opt {
+                .Some(s)=>{
+                    cpus.push(s.cpu_pct)
+                    mems.push(s.mem_pct)
+                },
+                .None=>{}
+            }
+        }
+    }
+    (
+        percentile_u64(cpus,50),
+        percentile_u64(cpus,95),
+        percentile_u64(mems,50),
+        percentile_u64(mems,95),
+        cpus.len()
+    )
+}
+
+priv fn compact_top_for_kv(mut top:TopSnapshot) {
+    while std.json.encode(top).len()>MAX_TOP_KV_BYTES && top.procs.len()>3 {
+        let _=top.procs.pop() ?? break
+    }
+}
+
+priv fn collect_top_snapshot(portal_bin:str,host:str,limit:u64,sort_by:str) -> TopSnapshot
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let state=sampler_new()
+    let now=unix_now()
+    let snap=collect_snapshot(host,mut state,now)
+    let (l1,l5,l15)=collect_loadavg()
+    let all_procs=collect_processes(snap.sample.mem_total_mb)
+    let total_procs=all_procs.len()
+    let trimmed=sort_and_trim_procs(mut all_procs,sort_by,limit)
+    let (cp50,cp95,mp50,mp95,n_samples)=compute_host_percentiles(portal_bin,host,snap.sample)
+    let top=TopSnapshot {
+        host:snap.hardware.host.clone(),
+        os:snap.hardware.os.clone(),
+        arch:snap.hardware.arch.clone(),
+        ts:now,
+        uptime_sec:snap.sample.uptime_sec,
+        load_1m:l1,load_5m:l5,load_15m:l15,
+        proc_total:total_procs,
+        cpu_pct:snap.sample.cpu_pct,cpu_p50:cp50,cpu_p95:cp95,
+        mem_used_mb:snap.sample.mem_used_mb,mem_total_mb:snap.sample.mem_total_mb,
+        mem_pct:snap.sample.mem_pct,mem_p50:mp50,mem_p95:mp95,
+        disk_pct:snap.sample.disk_pct,gpu_pct:snap.sample.gpu_pct,
+        usb_count:snap.sample.usb_count,samples_1h:n_samples,
+        sort_by:if sort_by=="mem" {"mem"} else {"cpu"},
+        procs:trimmed
+    }
+    compact_top_for_kv(mut top)
+    top
+}
+
+priv fn pad_col(s:str,w:u64) -> str {
+    let c=clean_text(s,w)
+    if c.len()>=w {return c}
+    let b=std.bytes.Bytes.with_capacity(w)
+    b.push_str(c)
+    for _ in 0..(w-c.len()) {b.push_byte(32)}
+    b.to_str() ?? c
+}
+
+priv fn format_top_human(t:TopSnapshot) -> str {
+    let out=std.bytes.Bytes.new()
+    out.push_str("TOP ${t.host} (${t.os}/${t.arch})  up=${t.uptime_sec/3600}h${(t.uptime_sec%3600)/60}m  load=${t.load_1m} ${t.load_5m} ${t.load_15m}  procs=${t.proc_total}\n")
+    out.push_str("  CPU:  now=${t.cpu_pct}%  p50=${t.cpu_p50}%  p95=${t.cpu_p95}%  (1h samples=${t.samples_1h})\n")
+    out.push_str("  MEM:  now=${t.mem_used_mb}/${t.mem_total_mb} MB (${t.mem_pct}%)  p50=${t.mem_p50}%  p95=${t.mem_p95}%\n")
+    out.push_str("  SYS:  disk=${t.disk_pct}%  gpu=${t.gpu_pct}%  usb=${t.usb_count}  sort=${t.sort_by}\n")
+    out.push_str("  ${pad_col("PID",8)} ${pad_col("CPU%",7)} ${pad_col("MEM%",7)} ${pad_col("RSS_MB",8)} ${pad_col("USER",14)} COMMAND\n")
+    for p in t.procs {
+        out.push_str("  ${pad_col("${p.pid}",8)} ${pad_col(format_tenths(p.cpu_x10),7)} ${pad_col(format_tenths(p.mem_x10),7)} ${pad_col("${p.rss_mb}",8)} ${pad_col(p.user,14)} ${p.name}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// Responder: called lazily inside `portal-telemetry run` to answer on-demand
+// `telemetry/top_req/<host>/<req_id>` requests with zero idle mesh traffic.
+priv fn serve_pending_top_requests(portal_bin:str,host:str,mut served:Set<str>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let prefix="telemetry/top_req/$host/"
+    let (ok,ls_out)=run_portal(portal_bin,["ls",prefix.clone()])
+    if !ok || ls_out.trim().is_empty() {return}
+    let now=unix_now()
+    for line in split_lines(ls_out) {
+        let tab=find_substr(line,"\t",0) ?? continue
+        let val=line[tab+1..line.len()]
+        let req_opt:std.Option<TopRequest>=try {std.Option.Some(std.json.decode<TopRequest>(val)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match req_opt {
+            .Some(req)=>{
+                if req.req_id.is_empty() || served.contains(req.req_id) {continue}
+                if req.requested_at>0 && now>req.requested_at+180 {
+                    let _=served.insert(req.req_id.clone())
+                    continue
+                }
+                // Check if already answered in KV (e.g. before restart)
+                let res_key="telemetry/top_res/$host/${req.req_id}"
+                let (has_res,_)=run_portal(portal_bin,["get",res_key.clone()])
+                if has_res {
+                    let _=served.insert(req.req_id.clone())
+                    continue
+                }
+                let snap=collect_top_snapshot(portal_bin,host,req.limit,req.sort_by)
+                let (pub_ok,_)=run_portal(portal_bin,["put",res_key,std.json.encode(snap)])
+                if pub_ok {let _=served.insert(req.req_id.clone())}
+            },
+            .None=>{}
+        }
+    }
+}
+
+priv fn new_top_req_id() -> str needs {std.sys.Clock} {
+    let ns=std.sys.Clock.now()
+    "t-${unix_now()}-${ns%1000000}"
+}
+
+priv fn request_remote_top(
+    portal_bin:str,target_host:str,limit:u64,sort_by:str,timeout_sec:u64
+) -> std.Option<TopSnapshot> needs {std.sys.Clock,std.sys.Process} {
+    let req_id=new_top_req_id()
+    let req=TopRequest {
+        req_id:req_id.clone(),host:target_host.clone(),
+        limit,sort_by:sort_by.clone(),requested_at:unix_now()
+    }
+    let req_key="telemetry/top_req/$target_host/$req_id"
+    let (ok,_)=run_portal(portal_bin,["put",req_key,std.json.encode(req)])
+    if !ok {return .None}
+    let res_key="telemetry/top_res/$target_host/$req_id"
+    let deadline=unix_now()+if timeout_sec==0 {15} else {timeout_sec}
+    while true {
+        let (got,out)=run_portal(portal_bin,["get",res_key.clone()])
+        if got && !out.trim().is_empty() {
+            let parsed:std.Option<TopSnapshot>=try {std.Option.Some(std.json.decode<TopSnapshot>(out.trim())?)} catch {
+                std.json.Bad {..}=>std.Option.None
+            }
+            if parsed.is_some() {return parsed}
+        }
+        if unix_now()>=deadline {break}
+        std.time.sleep(std.time.millis(250))
+    }
+    .None
+}

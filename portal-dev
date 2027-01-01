@@ -169,6 +169,12 @@ case "${1:-help}" in
         exec node dev/metal/test.cjs "$@" ;;
     media-build) exec sh dev/media/build.sh ;;
     telemetry-build) (cd dev/telemetry && blood build --release -o ../../portal-telemetry) ;;
+    telemetry-test)
+        shift
+        command -v node >/dev/null || fail "The telemetry test requires Node.js 22+."
+        blood build --release -o "$output" >&2
+        (cd dev/telemetry && blood build --release -o ../../portal-telemetry) >&2
+        exec node dev/workflow/telemetry.cjs "$@" ;;
     agent-build) (cd dev/agent && blood build --release -o ../../portal-agent) ;;
     agent-test)
         shift
@@ -252,7 +258,7 @@ case "${1:-help}" in
        ./portal-dev video [wide|square|tall|all] [--still fN] [--sheet] [--json-only] [--out DIR]
        ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only | --require-lan] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
        ./portal-dev media-build | media-test [--node NAME --bin-dir DIR [--require-lan]]
-       ./portal-dev telemetry-build | agent-build | agent-test | compute-build | compute-test
+       ./portal-dev telemetry-build | telemetry-test | agent-build | agent-test | compute-build | compute-test
        ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev workflow-test [--node NAME [--legion-main] [--require-lan] [--bin-dir DIR]] [--json]
        ./portal-dev fleet-test [--owner local|NAME] [--node NAME ...] [--legion-main] [--bin-dir DIR] [--json]

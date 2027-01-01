@@ -204,6 +204,7 @@ priv fn request_ok(a:[str]) -> bool {
     if a.len()>0 && a[0]=="watch" {return watch_args(a)}
     if a.len()>0 && a[0]=="service" {return service_args(a)}
     if a.len()>0 && a[0]=="plugin" {return plugin_args(a)}
+    if a.len()>0 && a[0]=="top" {return true}
     if a.len()>0 && a[0]=="feed" {return feed_args(a)}
     if a.len()>0 && a[0]=="tui" {return tui_args(a)}
     if a.len()>0 && local_command(a[0]) {return local_args(a)}

@@ -1,0 +1,98 @@
+namespace telemetry
+
+test "telemetry: host sanitization, minute ring slot, and text cleaning" {
+    assert sanitize_host("Build-1.local")=="build-1"
+    assert sanitize_host("ROSIE_01")=="rosie_01"
+    assert sanitize_host("   ")=="host"
+    assert minute_slot(0)=="00"
+    assert minute_slot(540)=="09"
+    assert minute_slot(3540)=="59"
+    assert minute_slot(3600)=="00"
+    assert clean_text("  Intel(R)\tCore \"i9\"  ",32)=="Intel(R) Core i9"
+}
+
+test "telemetry: nvidia-smi CSV parser handles RTX 5090 and multi-GPU rows" {
+    let csv="NVIDIA GeForce RTX 5090, 2, 2004, 32607, 35\nNVIDIA RTX A4000, 48, 8192, 16384, 62\n"
+    let gpus=parse_nvidia_smi(csv)
+    assert gpus.len()==2
+    assert gpus[0].name=="NVIDIA GeForce RTX 5090"
+    assert gpus[0].util_pct==2
+    assert gpus[0].mem_used_mb==2004
+    assert gpus[0].mem_total_mb==32607
+    assert gpus[0].temp_c==35
+    assert gpus[1].mem_used_mb==8192
+}
+
+test "telemetry: macOS IOAccelerator, vm_stat, and netstat parsers" {
+    let io="\"PerformanceStatistics\" = {\"Alloc system memory\"=4584701952,\"Device Utilization %\"=33,\"In use system memory\"=512180224}\n\"model\" = \"Apple M3 Pro\"\n\"gpu-core-count\" = 18\n"
+    let gpus=parse_macos_ioaccelerator(io,18432)
+    assert gpus.len()==1
+    assert gpus[0].name=="Apple M3 Pro"
+    assert gpus[0].cores==18
+    assert gpus[0].util_pct==33
+    assert gpus[0].mem_used_mb==488
+    assert gpus[0].mem_total_mb==18432
+
+    let vm="Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active: 200000.\nPages wired down: 100000.\nPages occupied by compressor: 50000.\n"
+    let (used_mb,tot_mb)=parse_macos_vm_stat(vm,19327352832)
+    assert tot_mb==18432
+    assert used_mb>5000 && used_mb<6000
+
+    let ns="Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#14> aa:bb:cc 10 0 10485760 5 0 2097152 0\n"
+    let nets=parse_macos_netstat(ns)
+    assert nets.len()==1
+    assert nets[0].name=="en0"
+    assert nets[0].rx_bytes==10485760
+    assert nets[0].tx_bytes==2097152
+}
+
+test "telemetry: Linux /proc/meminfo, /proc/net/dev, and df -Pk parsers" {
+    let mem="MemTotal:       16384000 kB\nMemFree:         2000000 kB\nMemAvailable:    6144000 kB\n"
+    let (used_mb,tot_mb)=parse_linux_meminfo(mem)
+    assert tot_mb==16000
+    assert used_mb==10000
+
+    let ips=Map.new<str,str>()
+    ips.insert("eth0","192.168.1.50")
+    let nd="Inter-|\n face |bytes\n  lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n  eth0: 5000000 100 0 0 0 0 0 0 2500000 50 0 0 0 0 0 0\n"
+    let nets=parse_linux_net_dev(nd,ips)
+    assert nets.len()==1
+    assert nets[0].name=="eth0"
+    assert nets[0].ipv4=="192.168.1.50"
+    assert nets[0].rx_bytes==5000000
+    assert nets[0].tx_bytes==2500000
+
+    let df="Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/nvme0n1p2 500000000 150000000 350000000 30% /\ntmpfs 4000000 100 3999900 1% /run\n"
+    let disks=parse_df_pk(df)
+    assert disks.len()==1
+    assert disks[0].mount=="/"
+    assert disks[0].used_pct==30
+}
+
+test "telemetry: 1-hour rolling window prunes stale buckets and aggregates fleet KV" {
+    let now:u64=1800000000
+    let hw=HostHardware {
+        host:"build-1",os:"windows",arch:"x64",cpu_model:"AMD Ryzen 9",cpu_cores:32,mem_total_mb:65536,
+        gpus:[GpuInfo {name:"NVIDIA GeForce RTX 5090",util_pct:12,mem_used_mb:2048,mem_total_mb:32607,temp_c:36,cores:0}],
+        disks:[DiskInfo {mount:"C:",used_gb:400,total_gb:1800,used_pct:22}],
+        net:[NetIface {name:"Ethernet",ipv4:"192.168.1.239",rx_bytes:100,tx_bytes:50}],
+        devices:[DeviceInfo {kind:"camera",bus:"usb",id:"04b4:0498",name:"Arducam B0498"}],
+        updated_at:now
+    }
+    let s_old=TelemetrySample {ts:now-4000,cpu_pct:99,mem_used_mb:32000,mem_total_mb:65536,mem_pct:48,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:80,gpu_mem_used_mb:10000,gpu_mem_total_mb:32607,gpu_temp_c:70,net_rx_kbps:0,net_tx_kbps:0,usb_count:3,dev_count:5,uptime_sec:100}
+    let s1=TelemetrySample {ts:now-600,cpu_pct:10,mem_used_mb:16000,mem_total_mb:65536,mem_pct:24,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:10,gpu_mem_used_mb:2000,gpu_mem_total_mb:32607,gpu_temp_c:35,net_rx_kbps:100,net_tx_kbps:50,usb_count:3,dev_count:5,uptime_sec:200}
+    let s2=TelemetrySample {ts:now-60,cpu_pct:30,mem_used_mb:20000,mem_total_mb:65536,mem_pct:30,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:30,gpu_mem_used_mb:4000,gpu_mem_total_mb:32607,gpu_temp_c:40,net_rx_kbps:200,net_tx_kbps:100,usb_count:3,dev_count:5,uptime_sec:740}
+
+    let ls="telemetry/build-1/hw\t${std.json.encode(hw)}\ntelemetry/build-1/now\t${std.json.encode(s2)}\ntelemetry/build-1/h/01\t${std.json.encode(s_old)}\ntelemetry/build-1/h/10\t${std.json.encode(s1)}\ntelemetry/build-1/h/20\t${std.json.encode(s2)}\n"
+    let fleet=parse_fleet_kv(ls,now)
+    assert fleet.hosts.len()==1
+    let r=fleet.hosts[0]
+    assert r.host=="build-1"
+    assert r.samples_1h==2 // s_old (>3600s) pruned!
+    assert r.cpu_1h.min==10
+    assert r.cpu_1h.avg==20
+    assert r.cpu_1h.max==30
+    assert r.gpu_mem_1h.min==2000
+    assert r.gpu_mem_1h.max==4000
+    assert r.age_sec==60
+}

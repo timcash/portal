@@ -1,0 +1,254 @@
+namespace telemetry
+
+// Portal Telemetry Plugin (`portal-telemetry`):
+//   --self-check                        Verify collector + print host summary
+//   snapshot [--json]                   One-shot live hardware + metrics snapshot
+//   run [--interval SEC] [--host NAME] [--portal BIN]
+//                                       Daemon loop: publish metrics + 1-hour ring + hw into Portal KV
+//   fleet [--json] [--host NAME] [--history] [--portal BIN]
+//                                       Read replicated telemetry + 1-hour stats across all hosts in room
+
+priv const DEFAULT_INTERVAL_SEC:u64=30
+
+priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if !explicit.is_empty() {return explicit.clone()}
+    let env_bin=std.os.env("PORTAL_BIN") ?? ""
+    if !env_bin.is_empty() {return env_bin}
+    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    exe
+}
+
+priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    run_cmd(portal_bin,args)
+}
+
+priv fn publish_snapshot(portal_bin:str,snap:Snapshot,mut last_hw_fp:str) -> bool
+    needs {std.sys.Process,std.sys.Stdio} {
+    let host=snap.hardware.host
+    let slot=minute_slot(snap.sample.ts)
+    let sample_json=std.json.encode(snap.sample)
+    let (ok,_) = run_portal(portal_bin,[
+        "batch",
+        "put","telemetry/$host/now",sample_json.clone(),
+        "put","telemetry/$host/h/$slot",sample_json
+    ])
+    if !ok {
+        std.sys.Stdio.eprintln("telemetry: failed to publish sample for $host via $portal_bin")
+        return false
+    }
+    let fp=hardware_fingerprint(snap.hardware)
+    if fp!=last_hw_fp {
+        let hw_json=std.json.encode(snap.hardware)
+        let (hw_ok,_)=run_portal(portal_bin,["put","telemetry/$host/hw",hw_json])
+        if hw_ok {
+            last_hw_fp=fp
+        }
+    }
+    true
+}
+
+priv fn format_snapshot_human(snap:Snapshot) -> str {
+    let h=snap.hardware
+    let s=snap.sample
+    let out=std.bytes.Bytes.new()
+    out.push_str("HOST ${h.host} (${h.os}/${h.arch}) uptime=${s.uptime_sec}s\n")
+    out.push_str("  CPU:  ${h.cpu_model} (${h.cpu_cores} cores) util=${s.cpu_pct}%\n")
+    out.push_str("  MEM:  ${s.mem_used_mb} / ${s.mem_total_mb} MB (${s.mem_pct}%)\n")
+    for d in h.disks {
+        out.push_str("  DISK: ${d.mount} ${d.used_gb} / ${d.total_gb} GB (${d.used_pct}%)\n")
+    }
+    if h.gpus.is_empty() {
+        out.push_str("  GPU:  none detected\n")
+    } else {
+        for g in h.gpus {
+            let extra=if g.temp_c>0 {" temp=${g.temp_c}C"} else if g.cores>0 {" cores=${g.cores}"} else {""}
+            out.push_str("  GPU:  ${g.name} util=${g.util_pct}% vram=${g.mem_used_mb}/${g.mem_total_mb} MB$extra\n")
+        }
+    }
+    for n in h.net {
+        let ip=if n.ipv4.is_empty() {"no-ip"} else {n.ipv4}
+        out.push_str("  NET:  ${n.name} ip=$ip rx_mb=${n.rx_bytes/1048576} tx_mb=${n.tx_bytes/1048576}\n")
+    }
+    out.push_str("  DEVICES (${h.devices.len()} total, ${s.usb_count} usb):\n")
+    for dev in h.devices {
+        let id_part=if dev.id.is_empty() {""} else {" [${dev.id}]"}
+        let bus_part=if dev.bus.is_empty() {""} else {" (${dev.bus})"}
+        out.push_str("    - ${dev.kind}$bus_part: ${dev.name}$id_part\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_fleet_kv(ls_output:str,now:u64) -> FleetOutput {
+    let hosts=Vec.new<str>()
+    let hw_map=Map.new<str,HostHardware>()
+    let now_map=Map.new<str,TelemetrySample>()
+    let hist_map=Map.new<str,Vec<TelemetrySample>>()
+
+    for line in split_lines(ls_output) {
+        // Portal `ls` format: KEY<TAB>VALUE
+        let tab=find_substr(line,"\t",0) ?? continue
+        let key=line[0..tab]
+        let val=line[tab+1..line.len()]
+        if !key.starts_with("telemetry/") {continue}
+        let rest=key[10..key.len()]
+        let parts=split_char(rest,47)
+        if parts.len()<2 {continue}
+        let hname=parts[0].clone()
+        let known=for existing in hosts {if existing==hname {break true}} else {false}
+        if !known {hosts.push(hname.clone())}
+        let field=parts[1]
+        if field=="hw" {
+            let dec=std.json.decode<HostHardware>(val) ?? continue
+            hw_map.insert(hname,dec)
+        } else if field=="now" {
+            let dec=std.json.decode<TelemetrySample>(val) ?? continue
+            now_map.insert(hname,dec)
+        } else if field=="h" && parts.len()==3 {
+            let dec=std.json.decode<TelemetrySample>(val) ?? continue
+            let arr=hist_map.get(hname) ?? Vec.new<TelemetrySample>()
+            let next=Vec.new<TelemetrySample>()
+            for item in arr {next.push(clone_sample(item))}
+            next.push(dec)
+            hist_map.insert(hname,next)
+        }
+    }
+    hosts.sort()
+    let reports=Vec.new<HostFleetReport>()
+    for hname in hosts {
+        let hw=hw_map.get(hname) ?? empty_hardware(hname)
+        let latest=now_map.get(hname) ?? empty_sample()
+        let raw_hist=hist_map.get(hname) ?? Vec.new<TelemetrySample>()
+        reports.push(build_host_report(hname,clone_hardware(hw),clone_sample(latest),raw_hist,now))
+    }
+    FleetOutput {generated_at:now,window_sec:WINDOW_SECS,hosts:reports}
+}
+
+priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) -> str {
+    let out=std.bytes.Bytes.new()
+    if fleet.hosts.is_empty() {
+        out.push_str("No host telemetry in this Portal room yet. Enable the plugin with: portal plugin enable telemetry\n")
+        return out.to_str() ?? ""
+    }
+    out.push_str("PORTAL FLEET TELEMETRY (window=1h, hosts=${fleet.hosts.len()})\n")
+    for r in fleet.hosts {
+        if !filter_host.is_empty() && r.host!=filter_host {continue}
+        let s=r.latest
+        let gpu_col=if r.hardware.gpus.is_empty() {
+            "none"
+        } else {
+            "${r.hardware.gpus[0].name} ${s.gpu_pct}% ${s.gpu_mem_used_mb}/${s.gpu_mem_total_mb}MB"
+        }
+        out.push_str("  ${r.host} (${r.hardware.os}/${r.hardware.arch}) age=${r.age_sec}s samples_1h=${r.samples_1h}\n")
+        out.push_str("    now:  cpu=${s.cpu_pct}% mem=${s.mem_used_mb}/${s.mem_total_mb}MB(${s.mem_pct}%) disk=${s.disk_used_gb}/${s.disk_total_gb}GB(${s.disk_pct}%) net=${s.net_rx_kbps}rx/${s.net_tx_kbps}tx KB/s usb=${s.usb_count} devs=${s.dev_count}\n")
+        out.push_str("    1h:   cpu=${r.cpu_1h.min}/${r.cpu_1h.avg}/${r.cpu_1h.max}% mem=${r.mem_1h.min}/${r.mem_1h.avg}/${r.mem_1h.max}% gpu=${r.gpu_1h.min}/${r.gpu_1h.avg}/${r.gpu_1h.max}% vram=${r.gpu_mem_1h.min}/${r.gpu_mem_1h.avg}/${r.gpu_mem_1h.max}MB\n")
+        out.push_str("    gpu:  $gpu_col\n")
+        if !filter_host.is_empty() || r.hardware.devices.len()<=8 {
+            for dev in r.hardware.devices {
+                let id_part=if dev.id.is_empty() {""} else {" [${dev.id}]"}
+                out.push_str("    dev:  ${dev.kind} (${dev.bus}): ${dev.name}$id_part\n")
+            }
+        }
+        if show_history {
+            out.push_str("    history_1h (${r.history.len()} points):\n")
+            for p in r.history {
+                out.push_str("      ts=${p.ts} cpu=${p.cpu_pct}% mem=${p.mem_pct}% gpu=${p.gpu_pct}% vram=${p.gpu_mem_used_mb}MB net=${p.net_rx_kbps+p.net_tx_kbps}KB/s\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn usage() -> str {
+    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry run [--interval SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--history] [--portal BIN]\n"
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.len()==1 && (a[0]=="--help" || a[0]=="-h") {
+            std.sys.Stdio.write_out(usage()) ?? return 8
+            return 0
+        }
+        let sub=if a.is_empty() {"run"} else {a[0]}
+        if sub=="--self-check" {
+            let state=sampler_new()
+            let host=detect_hostname()
+            let snap=collect_snapshot(host,mut state,unix_now())
+            std.sys.Stdio.write_out(
+                "OK portal-telemetry host=${snap.hardware.host} platform=${snap.hardware.os}-${snap.hardware.arch} cpu=${snap.hardware.cpu_cores} gpus=${snap.hardware.gpus.len()} usb=${snap.sample.usb_count} devs=${snap.sample.dev_count}\n"
+            ) ?? return 8
+            return 0
+        }
+
+        let json_mode=false
+        let show_history=false
+        let interval:u64=DEFAULT_INTERVAL_SEC
+        let host_override=""
+        let portal_override=""
+        let i:u64=if a.is_empty() {0} else {1}
+        while i<a.len() {
+            if a[i]=="--json" {json_mode=true; i+=1}
+            else if a[i]=="--history" {show_history=true; i+=1}
+            else if a[i]=="--interval" && i+1<a.len() {
+                let v=parse_u64_digits(a[i+1])
+                interval=if v<5 {5} else {v}
+                i+=2
+            } else if a[i]=="--host" && i+1<a.len() {
+                host_override=sanitize_host(a[i+1])
+                i+=2
+            } else if a[i]=="--portal" && i+1<a.len() {
+                portal_override=a[i+1].clone()
+                i+=2
+            } else {
+                std.sys.Stdio.eprintln("Unknown option: ${a[i]}")
+                return 1
+            }
+        }
+
+        if sub=="snapshot" {
+            let state=sampler_new()
+            let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+            let snap=collect_snapshot(host,mut state,unix_now())
+            if json_mode {
+                std.sys.Stdio.write_out("${std.json.encode(snap)}\n") ?? return 8
+            } else {
+                std.sys.Stdio.write_out(format_snapshot_human(snap)) ?? return 8
+            }
+            return 0
+        }
+
+        if sub=="fleet" {
+            let pbin=find_portal_bin(portal_override)
+            let (ok,ls_out)=run_portal(pbin,["ls","telemetry/"])
+            if !ok {
+                std.sys.Stdio.eprintln("Failed to query Portal KV via $pbin ls telemetry/ (run inside a Portal room directory)")
+                return 2
+            }
+            let fleet=parse_fleet_kv(ls_out,unix_now())
+            if json_mode {
+                std.sys.Stdio.write_out("${std.json.encode(fleet)}\n") ?? return 8
+            } else {
+                std.sys.Stdio.write_out(format_fleet_human(fleet,host_override,show_history)) ?? return 8
+            }
+            return 0
+        }
+
+        if sub=="run" {
+            let pbin=find_portal_bin(portal_override)
+            let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+            let state=sampler_new()
+            let last_hw_fp=""
+            while true {
+                let now=unix_now()
+                let snap=collect_snapshot(host,mut state,now)
+                let _=publish_snapshot(pbin,snap,mut last_hw_fp)
+                std.time.sleep(std.time.seconds(interval.to_i64()))
+            }
+            return 0
+        }
+
+        std.sys.Stdio.eprintln("Unknown command '$sub'. See portal-telemetry --help")
+        1
+    }
+}

@@ -1,0 +1,382 @@
+namespace telemetry
+
+// Shared telemetry schema, 1-hour rolling window math, hardware sanitization,
+// and Portal KV size budgeting (Portal KV values must fit inside 4096-byte
+// transactions with zero control characters).
+
+priv const WINDOW_SECS:u64=3600
+priv const MAX_KV_HW_BYTES:u64=3600
+priv const MAX_DEVICES:u64=28
+priv const MAX_NAME_LEN:u64=56
+
+@derive(std.Json,std.Eq)
+priv struct GpuInfo {
+    name:str,
+    util_pct:u64,
+    mem_used_mb:u64,
+    mem_total_mb:u64,
+    temp_c:u64,
+    cores:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct NetIface {
+    name:str,
+    ipv4:str,
+    rx_bytes:u64,
+    tx_bytes:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct DiskInfo {
+    mount:str,
+    used_gb:u64,
+    total_gb:u64,
+    used_pct:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct DeviceInfo {
+    kind:str,
+    bus:str,
+    id:str,
+    name:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct HostHardware {
+    host:str,
+    os:str,
+    arch:str,
+    cpu_model:str,
+    cpu_cores:u64,
+    mem_total_mb:u64,
+    gpus:Vec<GpuInfo>,
+    disks:Vec<DiskInfo>,
+    net:Vec<NetIface>,
+    devices:Vec<DeviceInfo>,
+    updated_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct TelemetrySample {
+    ts:u64,
+    cpu_pct:u64,
+    mem_used_mb:u64,
+    mem_total_mb:u64,
+    mem_pct:u64,
+    disk_used_gb:u64,
+    disk_total_gb:u64,
+    disk_pct:u64,
+    gpu_pct:u64,
+    gpu_mem_used_mb:u64,
+    gpu_mem_total_mb:u64,
+    gpu_temp_c:u64,
+    net_rx_kbps:u64,
+    net_tx_kbps:u64,
+    usb_count:u64,
+    dev_count:u64,
+    uptime_sec:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct Snapshot {
+    hardware:HostHardware,
+    sample:TelemetrySample
+}
+
+@derive(std.Json,std.Eq,Copy)
+priv struct RangeStat {
+    min:u64,
+    avg:u64,
+    max:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct HostFleetReport {
+    host:str,
+    age_sec:u64,
+    samples_1h:u64,
+    hardware:HostHardware,
+    latest:TelemetrySample,
+    cpu_1h:RangeStat,
+    mem_1h:RangeStat,
+    gpu_1h:RangeStat,
+    gpu_mem_1h:RangeStat,
+    net_kbps_1h:RangeStat,
+    history:Vec<TelemetrySample>
+}
+
+@derive(std.Json,std.Eq)
+priv struct FleetOutput {
+    generated_at:u64,
+    window_sec:u64,
+    hosts:Vec<HostFleetReport>
+}
+
+priv fn unix_now() -> u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<=0 {0} else {(ns/1000000000).to_u64()}
+}
+
+priv fn minute_slot(unix_sec:u64) -> str {
+    let m=(unix_sec/60)%60
+    if m<10 {"0$m"} else {"$m"}
+}
+
+priv fn sanitize_host(raw:str) -> str {
+    let out=std.bytes.Bytes.new()
+    for b in std.bytes.of_str(raw.trim()) {
+        if b>=65 && b<=90 {out.push_byte(b+32)}
+        else if (b>=97 && b<=122) || (b>=48 && b<=57) || b==45 || b==95 {out.push_byte(b)}
+        else if b==46 {break}
+        if out.len()>=32 {break}
+    }
+    let s=out.to_str() ?? ""
+    if s.is_empty() {"host"} else {s}
+}
+
+priv fn clean_text(raw:str,max_len:u64) -> str {
+    let out=std.bytes.Bytes.new()
+    let prev_space=true
+    for b in std.bytes.of_str(raw) {
+        if b<32 || b>=127 || b==34 || b==92 {
+            if !prev_space && out.len()<max_len {
+                out.push_byte(32)
+                prev_space=true
+            }
+            continue
+        }
+        if b==32 {
+            if !prev_space && out.len()<max_len {
+                out.push_byte(32)
+                prev_space=true
+            }
+        } else {
+            if out.len()>=max_len {break}
+            out.push_byte(b)
+            prev_space=false
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn parse_u64_digits(raw:str) -> u64 {
+    let s=raw.trim()
+    let v:u64=0
+    let seen=false
+    for b in std.bytes.of_str(s) {
+        if b>=48 && b<=57 {
+            v=v*10+(b-48).to_u64()
+            seen=true
+        } else if b==46 && seen {
+            // Stop at decimal point (e.g. "12.4" -> 12)
+            break
+        } else if seen {
+            break
+        }
+    }
+    v
+}
+
+priv fn pct_of(used:u64,total:u64) -> u64 {
+    if total==0 {return 0}
+    let p=(used*100)/total
+    if p>100 {100} else {p}
+}
+
+priv fn clone_gpu(g:GpuInfo) -> GpuInfo {
+    GpuInfo {name:g.name.clone(),util_pct:g.util_pct,mem_used_mb:g.mem_used_mb,mem_total_mb:g.mem_total_mb,temp_c:g.temp_c,cores:g.cores}
+}
+
+priv fn clone_net(n:NetIface) -> NetIface {
+    NetIface {name:n.name.clone(),ipv4:n.ipv4.clone(),rx_bytes:n.rx_bytes,tx_bytes:n.tx_bytes}
+}
+
+priv fn clone_disk(d:DiskInfo) -> DiskInfo {
+    DiskInfo {mount:d.mount.clone(),used_gb:d.used_gb,total_gb:d.total_gb,used_pct:d.used_pct}
+}
+
+priv fn clone_device(d:DeviceInfo) -> DeviceInfo {
+    DeviceInfo {kind:d.kind.clone(),bus:d.bus.clone(),id:d.id.clone(),name:d.name.clone()}
+}
+
+priv fn clone_hardware(h:HostHardware) -> HostHardware {
+    let gpus=Vec.new<GpuInfo>()
+    for g in h.gpus {gpus.push(clone_gpu(g))}
+    let disks=Vec.new<DiskInfo>()
+    for d in h.disks {disks.push(clone_disk(d))}
+    let net=Vec.new<NetIface>()
+    for n in h.net {net.push(clone_net(n))}
+    let devices=Vec.new<DeviceInfo>()
+    for dev in h.devices {devices.push(clone_device(dev))}
+    HostHardware {
+        host:h.host.clone(),os:h.os.clone(),arch:h.arch.clone(),
+        cpu_model:h.cpu_model.clone(),cpu_cores:h.cpu_cores,
+        mem_total_mb:h.mem_total_mb,gpus,disks,net,devices,updated_at:h.updated_at
+    }
+}
+
+priv fn clone_sample(s:TelemetrySample) -> TelemetrySample {
+    TelemetrySample {
+        ts:s.ts,cpu_pct:s.cpu_pct,mem_used_mb:s.mem_used_mb,mem_total_mb:s.mem_total_mb,
+        mem_pct:s.mem_pct,disk_used_gb:s.disk_used_gb,disk_total_gb:s.disk_total_gb,
+        disk_pct:s.disk_pct,gpu_pct:s.gpu_pct,gpu_mem_used_mb:s.gpu_mem_used_mb,
+        gpu_mem_total_mb:s.gpu_mem_total_mb,gpu_temp_c:s.gpu_temp_c,
+        net_rx_kbps:s.net_rx_kbps,net_tx_kbps:s.net_tx_kbps,
+        usb_count:s.usb_count,dev_count:s.dev_count,uptime_sec:s.uptime_sec
+    }
+}
+
+priv fn empty_hardware(host:str) -> HostHardware {
+    HostHardware {
+        host:host.clone(),os:"",arch:"",cpu_model:"",cpu_cores:0,mem_total_mb:0,
+        gpus:Vec.new<GpuInfo>(),disks:Vec.new<DiskInfo>(),net:Vec.new<NetIface>(),
+        devices:Vec.new<DeviceInfo>(),updated_at:0
+    }
+}
+
+priv fn empty_sample() -> TelemetrySample {
+    TelemetrySample {
+        ts:0,cpu_pct:0,mem_used_mb:0,mem_total_mb:0,mem_pct:0,
+        disk_used_gb:0,disk_total_gb:0,disk_pct:0,
+        gpu_pct:0,gpu_mem_used_mb:0,gpu_mem_total_mb:0,gpu_temp_c:0,
+        net_rx_kbps:0,net_tx_kbps:0,usb_count:0,dev_count:0,uptime_sec:0
+    }
+}
+
+priv fn dedup_devices(raw:[DeviceInfo]) -> Vec<DeviceInfo> {
+    let out=Vec.new<DeviceInfo>()
+    for d in raw {
+        let name=clean_text(d.name,MAX_NAME_LEN)
+        if name.is_empty() {continue}
+        let kind=clean_text(d.kind,16)
+        let bus=clean_text(d.bus,16)
+        let id=clean_text(d.id,16)
+        let dup=for e in out {
+            if e.kind==kind && e.name==name && e.bus==bus && e.id==id {break true}
+        } else {false}
+        if !dup && out.len()<MAX_DEVICES {
+            out.push(DeviceInfo {kind,bus,id,name})
+        }
+    }
+    out
+}
+
+priv fn ascii_lower(s:str) -> str {
+    let out=std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        out.push_byte(if b>=65 && b<=90 {b+32} else {b})
+    }
+    out.to_str() ?? ""
+}
+
+// Keep encoded HostHardware strictly within Portal's 4096-byte KV transaction limit.
+priv fn cap_hardware_for_kv(mut hw:HostHardware) {
+    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.devices.len()>4 {
+        let _=hw.devices.pop() ?? break
+    }
+    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.net.len()>2 {
+        let _=hw.net.pop() ?? break
+    }
+    while std.json.encode(hw).len()>MAX_KV_HW_BYTES && hw.disks.len()>2 {
+        let _=hw.disks.pop() ?? break
+    }
+}
+
+priv fn hardware_fingerprint(hw:HostHardware) -> str {
+    let copy=clone_hardware(hw)
+    copy.updated_at=0
+    // Ignore live rx/tx byte counters and live GPU util/temp when deciding whether hardware changed
+    for i in 0..copy.net.len() {
+        copy.net[i].rx_bytes=0
+        copy.net[i].tx_bytes=0
+    }
+    for i in 0..copy.gpus.len() {
+        copy.gpus[i].util_pct=0
+        copy.gpus[i].mem_used_mb=0
+        copy.gpus[i].temp_c=0
+    }
+    for i in 0..copy.disks.len() {
+        copy.disks[i].used_gb=0
+        copy.disks[i].used_pct=0
+    }
+    std.json.encode(copy)
+}
+
+priv fn filter_window(samples:[TelemetrySample],now:u64,window_sec:u64) -> Vec<TelemetrySample> {
+    let out=Vec.new<TelemetrySample>()
+    for s in samples {
+        if s.ts==0 {continue}
+        if now>=s.ts && now-s.ts<=window_sec {
+            out.push(clone_sample(s))
+        } else if s.ts>now && s.ts-now<=120 {
+            // Allow up to 2 minutes of peer clock skew
+            out.push(clone_sample(s))
+        }
+    }
+    // Insertion sort ascending by timestamp (at most 60 items)
+    for i in 1..out.len() {
+        let j=i
+        while j>0 && out[j-1].ts>out[j].ts {
+            let a=clone_sample(out[j-1])
+            let b=clone_sample(out[j])
+            out[j-1]=b
+            out[j]=a
+            j-=1
+        }
+    }
+    out
+}
+
+priv fn range_stat(vals:[u64]) -> RangeStat {
+    if vals.is_empty() {return RangeStat {min:0,avg:0,max:0}}
+    let mn=vals[0]
+    let mx=vals[0]
+    let sum:u64=0
+    for v in vals {
+        if v<mn {mn=v}
+        if v>mx {mx=v}
+        sum+=v
+    }
+    RangeStat {min:mn,avg:sum/vals.len(),max:mx}
+}
+
+priv fn build_host_report(host:str,hw:HostHardware,latest:TelemetrySample,raw_hist:[TelemetrySample],now:u64) -> HostFleetReport {
+    let hist=filter_window(raw_hist,now,WINDOW_SECS)
+    let cpus=Vec.new<u64>()
+    let mems=Vec.new<u64>()
+    let gpus=Vec.new<u64>()
+    let gmems=Vec.new<u64>()
+    let nets=Vec.new<u64>()
+    if hist.is_empty() && latest.ts>0 {
+        cpus.push(latest.cpu_pct)
+        mems.push(latest.mem_pct)
+        gpus.push(latest.gpu_pct)
+        gmems.push(latest.gpu_mem_used_mb)
+        nets.push(latest.net_rx_kbps+latest.net_tx_kbps)
+    } else {
+        for s in hist {
+            cpus.push(s.cpu_pct)
+            mems.push(s.mem_pct)
+            gpus.push(s.gpu_pct)
+            gmems.push(s.gpu_mem_used_mb)
+            nets.push(s.net_rx_kbps+s.net_tx_kbps)
+        }
+    }
+    let eff_ts=if latest.ts>0 {latest.ts} else if !hist.is_empty() {hist[hist.len()-1].ts} else {0}
+    let age=if eff_ts>0 && now>=eff_ts {now-eff_ts} else {0}
+    HostFleetReport {
+        host:host.clone(),
+        age_sec:age,
+        samples_1h:hist.len(),
+        hardware:clone_hardware(hw),
+        latest:clone_sample(latest),
+        cpu_1h:range_stat(cpus),
+        mem_1h:range_stat(mems),
+        gpu_1h:range_stat(gpus),
+        gpu_mem_1h:range_stat(gmems),
+        net_kbps_1h:range_stat(nets),
+        history:hist
+    }
+}

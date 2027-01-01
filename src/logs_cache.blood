@@ -26,9 +26,12 @@ priv const LR1_MAGIC:u32=0x4C523100  // LR1\0
 priv const LIX1_HDR_BYTES:u64=64
 priv const LOG_CACHE_CHUNK_MAX_RECS:u64=128
 priv const LOG_CACHE_MAX_CHUNKS:u64=256
-priv const LOG_INGEST_MAX_BYTES:u64=524288
+priv const LOG_INGEST_MAX_BYTES:u64=262144
 priv const LOG_Q_POLL_NS:u64=250000000
+priv const LOG_AUTO_INGEST_NS:u64=10*SECOND_NS
 priv const LR1_MAX_PAYLOAD_BYTES:u64=3200
+priv const LOG_SCAN_MAX_DIRS:u64=96
+priv const LOG_SCAN_MAX_FILES:u64=1024
 
 @derive(std.Eq)
 priv struct CachedLog {
@@ -130,11 +133,12 @@ priv struct LogMeshReply {
 
 priv struct LogQueryDaemon {
     next_poll:u64=0,
+    next_ingest:u64=0,
     answered:Set<u64>
 }
 
 priv fn log_query_daemon_new() -> LogQueryDaemon {
-    LogQueryDaemon {next_poll:0,answered:Set.new<u64>()}
+    LogQueryDaemon {next_poll:0,next_ingest:0,answered:Set.new<u64>()}
 }
 
 priv fn clone_cached_log(r:CachedLog) -> CachedLog {
@@ -824,6 +828,65 @@ priv struct IngestTarget {
     run_id:str
 }
 
+// Fast pure-string field extractor for compacting `.jsonl` agent transcripts without std.json.
+priv fn extract_kv_field(line:str,key:str,max_len:u64) -> str {
+    let needle="\"$key\":\""
+    let pos=line.find(needle) ?? return ""
+    let i=pos+needle.len()
+    let bs=std.bytes.of_str(line)
+    let out=std.bytes.Bytes.with_capacity(max_len)
+    while i<bs.len() {
+        let ch=bs[i]
+        if out.len()>=max_len && (ch&0xC0)!=0x80 {break}
+        if ch==92 && i+1<bs.len() {
+            let nxt=bs[i+1]
+            if nxt==110 || nxt==114 || nxt==116 {out.push_byte(32)}
+            else {out.push_byte(nxt)}
+            i+=2
+            continue
+        }
+        if ch==34 {break}
+        out.push_byte(ch)
+        i+=1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compact_agent_line(raw:str,is_jsonl:bool) -> str {
+    let trimmed=raw.trim()
+    if trimmed.is_empty() {return ""}
+    if !is_jsonl || !trimmed.starts_with("{") {return redact_log_msg(trimmed)}
+    let typ=extract_kv_field(trimmed,"type",32)
+    let role=extract_kv_field(trimmed,"role",24)
+    let tool=extract_kv_field(trimmed,"name",48)
+    let err=extract_kv_field(trimmed,"error",140)
+    let msg=extract_kv_field(trimmed,"message",160)
+    let txt=extract_kv_field(trimmed,"text",160)
+    let cmd=extract_kv_field(trimmed,"command",120)
+    let out=std.bytes.Bytes.new()
+    if !typ.is_empty() {out.push_str("[$typ] ")}
+    else if !role.is_empty() {out.push_str("[$role] ")}
+    if !tool.is_empty() {out.push_str("tool=$tool ")}
+    if !cmd.is_empty() {out.push_str("cmd=$cmd ")}
+    if !err.is_empty() {out.push_str("error=$err ")}
+    if !txt.is_empty() {out.push_str(txt)}
+    else if !msg.is_empty() {out.push_str(msg)}
+    let built=(out.to_str() ?? "").trim()
+    if built.is_empty() {return redact_log_msg(trimmed)}
+    redact_log_msg(built)
+}
+
+priv fn read_file_slice(path:str,offset:u64,max_bytes:u64) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.Read)?
+    defer std.sys.close_quiet(move fd)
+    let meta=std.sys.Fs.stat_fd(fd)?
+    if meta.len<=offset {return Vec.new<u8>()}
+    let want=std.num.min(meta.len-offset,max_bytes)
+    let buf=std.bytes.Bytes.with_capacity(want)
+    let _=std.sys.Fs.read_at(fd,offset,want,mut buf)?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 priv fn ingest_log_file(tgt:IngestTarget,now:u64) -> (u64,u64,Vec<CachedLog>)
     needs {std.sys.Fs} fails {std.sys.IoError} {
     let path=tgt.path
@@ -832,6 +895,7 @@ priv fn ingest_log_file(tgt:IngestTarget,now:u64) -> (u64,u64,Vec<CachedLog>)
     let run_id=tgt.run_id
     if !(std.sys.Fs.exists(path) ?? false) {return (0,0,Vec.new<CachedLog>())}
     let meta=std.sys.Fs.stat(path)?
+    if meta.kind!=.File || meta.len==0 {return (0,0,Vec.new<CachedLog>())}
     let bms=load_log_bookmarks()
     let bm_idx:u64=bms.len()
     for i in 0..bms.len() {
@@ -842,16 +906,24 @@ priv fn ingest_log_file(tgt:IngestTarget,now:u64) -> (u64,u64,Vec<CachedLog>)
     } else {0}
     if meta.len<=start_off {return (0,0,Vec.new<CachedLog>())}
 
-    let raw=std.sys.Fs.read(path)?
-    let slice_start=if raw.len()>start_off && raw.len()-start_off>LOG_INGEST_MAX_BYTES {
-        raw.len()-LOG_INGEST_MAX_BYTES
-    } else {start_off}
-    let text=std.text.from_utf8_slice(raw[slice_start..raw.len()]) ?? ""
+    // Bounded O(1)-RAM tail read via Fs.read_at: even a 500MB transcript only reads <= 256KB!
+    let read_off=if meta.len-start_off>LOG_INGEST_MAX_BYTES {meta.len-LOG_INGEST_MAX_BYTES} else {start_off}
+    let chunk=read_file_slice(path,read_off,LOG_INGEST_MAX_BYTES)?
+    let advance_to=read_off+chunk.len()
+    let text_start:u64=0
+    if read_off>start_off {
+        // Skip partial first line when jumping to tail of a large file
+        for i in 0..chunk.len() {
+            if chunk[i]==10 {text_start=i+1; break}
+        }
+    }
+    let text=if text_start<chunk.len() {std.text.from_utf8_slice(chunk[text_start..chunk.len()]) ?? ""} else {""}
+    let is_jsonl=path.ends_with(".jsonl")
     let clean_host=sanitize_host_label(host)
     let clean_app=if valid_topic(app) {app.clone()} else {"agent"}
     let recs=Vec.new<CachedLog>()
     for line in text.lines() {
-        let msg=redact_log_msg(line)
+        let msg=compact_agent_line(line,is_jsonl)
         if msg.is_empty() {continue}
         let lvl=infer_line_level(msg)
         let kind=classify_log_kind(lvl,msg)
@@ -863,14 +935,101 @@ priv fn ingest_log_file(tgt:IngestTarget,now:u64) -> (u64,u64,Vec<CachedLog>)
         })
     }
     let (_,raw_cnt,dedup_cnt)=cache_append_logs(recs)?
-    let new_bm=LogBookmark {path:path.clone(),offset:raw.len(),last_size:raw.len(),last_ts:now}
+    let new_bm=LogBookmark {path:path.clone(),offset:advance_to,last_size:meta.len,last_ts:now}
     if bm_idx<bms.len() {bms[bm_idx]=new_bm} else {bms.push(new_bm)}
     save_log_bookmarks(bms)?
     let deduped=dedup_cached_logs(recs)
     (raw_cnt,dedup_cnt,deduped)
 }
 
-priv fn auto_discover_log_files() -> Vec<(str,str,str)> needs {std.sys.Fs} {
+priv fn log_ext_matches(name:str,ext:str) -> bool {
+    if !ext.is_empty() {return name.ends_with(ext)}
+    name.ends_with(".log") || name.ends_with(".jsonl") || name.ends_with(".txt")
+}
+
+// Bounded newest-file search (sorts date-partitioned dirs descending so newest dates are visited first).
+priv fn find_newest_log_file(root:str,ext:str,max_depth:u64) -> std.Option<str> needs {std.sys.Fs} {
+    if root.is_empty() || !(std.sys.Fs.exists(root) ?? false) {return .None}
+    let st_root=try {std.sys.Fs.stat(root)?} catch {std.sys.IoError {..}=>return .None}
+    if st_root.kind==.File {
+        return if st_root.len>0 && log_ext_matches(root,ext) {.Some(root.clone())} else {.None}
+    }
+    if st_root.kind!=.Dir {return .None}
+
+    let stack_dir=Vec.new<str>()
+    let stack_depth=Vec.new<u64>()
+    stack_dir.push(root.clone())
+    stack_depth.push(0)
+
+    let best_path=""
+    let best_mtime:i64=-1
+    let dirs_seen:u64=0
+    let files_seen:u64=0
+
+    while !stack_dir.is_empty() && dirs_seen<LOG_SCAN_MAX_DIRS && files_seen<LOG_SCAN_MAX_FILES {
+        let dir=stack_dir.pop() ?? break
+        let depth=stack_depth.pop() ?? break
+        dirs_seen+=1
+        let entries=try {std.sys.Fs.list(dir)?} catch {std.sys.IoError {..}=>continue}
+        let subdirs=Vec.new<str>()
+        let files=Vec.new<str>()
+        for e in entries {
+            if e.name==".git" || e.name=="node_modules" || e.name=="Cache" || e.name=="GPUCache" {continue}
+            let full=std.path.join(dir,e.name)
+            if e.kind==.Dir {
+                if depth<max_depth {subdirs.push(full)}
+            } else if e.kind==.File && log_ext_matches(e.name,ext) {
+                files.push(full)
+            }
+        }
+        // Sort ascending then push onto LIFO stack -> pops newest date/name first!
+        subdirs.sort()
+        for sd in subdirs {
+            stack_dir.push(sd.clone())
+            stack_depth.push(depth+1)
+        }
+        files.sort()
+        let fi=files.len()
+        while fi>0 && files_seen<LOG_SCAN_MAX_FILES {
+            fi-=1
+            files_seen+=1
+            let fp=files[fi]
+            let meta=try {std.sys.Fs.stat(fp)?} catch {std.sys.IoError {..}=>continue}
+            if meta.len==0 {continue}
+            let mt=meta.modified.ns
+            if best_path.is_empty() || mt>best_mtime || (mt==best_mtime && std.text.cmp(fp,best_path)==.Greater) {
+                best_mtime=mt
+                best_path=fp.clone()
+            }
+        }
+    }
+    if best_path.is_empty() {.None} else {.Some(best_path)}
+}
+
+priv fn push_newest_source(mut out:Vec<(str,str,str)>,root:str,app:str,ext:str,max_depth:u64) needs {std.sys.Fs} {
+    if find_newest_log_file(root,ext,max_depth) is .Some(fp) {
+        out.push((fp,app.clone(),""))
+    }
+}
+
+priv fn host_log_home() -> str needs {std.sys.Env} {
+    match std.sys.Env.var("PORTAL_LOG_HOME") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.trim().clone()}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(v)=>{if !v.trim().is_empty() {return v.trim().clone()}},
+            .None=>{}
+        }
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(v)=>v.trim().clone(),
+        .None=>""
+    }
+}
+
+priv fn auto_discover_log_files() -> Vec<(str,str,str)> needs {std.sys.Fs,std.sys.Env} {
     let found=Vec.new<(str,str,str)>()
     // 1. Portal supervised plugin logs (`.portal/plugins/<name>/plugin.log`)
     let p_entries=try {std.sys.Fs.list(PLUGINS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
@@ -888,6 +1047,43 @@ priv fn auto_discover_log_files() -> Vec<(str,str,str)> needs {std.sys.Fs} {
             let rid=e.name[0..e.name.len()-4].clone()
             found.push(("$a_dir/${e.name}","agent",rid))
         }
+    }
+
+    // 3. External host AI agent log directories (disable with PORTAL_LOG_DISCOVERY=room)
+    let mode=match std.sys.Env.var("PORTAL_LOG_DISCOVERY") {
+        .Some(v)=>v.trim().clone(),
+        .None=>""
+    }
+    if mode=="room" {return found}
+    let home=host_log_home()
+    if home.is_empty() {return found}
+
+    // Cross-platform CLI agent logs
+    push_newest_source(mut found,std.path.join(home,".claude/projects"),"claude-code",".jsonl",3)
+    push_newest_source(mut found,std.path.join(home,".t3/userdata/providers/antigravity"),"agy",".log",4)
+    push_newest_source(mut found,std.path.join(home,".codex/sessions"),"codex-cli",".jsonl",4)
+    push_newest_source(mut found,std.path.join(home,".codex/log"),"codex-cli",".log",2)
+    push_newest_source(mut found,std.path.join(home,".grokbot"),"grok-bot",".log",2)
+    push_newest_source(mut found,std.path.join(home,".grok/logs"),"grok-cli",".log",2)
+
+    // OS-specific desktop AI app logs (macOS / Linux / Windows)
+    if std.os.macos() {
+        push_newest_source(mut found,std.path.join(home,"Library/Logs/Claude"),"claude",".log",2)
+        push_newest_source(mut found,std.path.join(home,"Library/Logs/Antigravity"),"antigravity",".log",3)
+        push_newest_source(mut found,std.path.join(home,"Library/Logs/com.openai.codex"),"chatgpt",".log",4)
+    } else if std.os.windows() {
+        let appdata=match std.sys.Env.var("APPDATA") {.Some(v)=>v.trim().clone(),.None=>""}
+        let localapp=match std.sys.Env.var("LOCALAPPDATA") {.Some(v)=>v.trim().clone(),.None=>""}
+        if !appdata.is_empty() {
+            push_newest_source(mut found,std.path.join(appdata,"Claude/logs"),"claude",".log",2)
+            push_newest_source(mut found,std.path.join(appdata,"Antigravity/logs"),"antigravity",".log",3)
+        }
+        if !localapp.is_empty() {
+            push_newest_source(mut found,std.path.join(localapp,"OpenAI/Codex/logs"),"chatgpt",".log",4)
+        }
+    } else {
+        push_newest_source(mut found,std.path.join(home,".config/Claude/logs"),"claude",".log",2)
+        push_newest_source(mut found,std.path.join(home,".config/Antigravity/logs"),"antigravity",".log",3)
     }
     found
 }
@@ -958,8 +1154,23 @@ priv fn evaluate_local_lq1(room:Room,host:str,q:LogMeshQuery,now:u64) -> LogMesh
     }
 }
 
+priv fn auto_ingest_host_logs(host:str,now_wall:u64) needs {std.sys.Fs,std.sys.Env} {
+    let targets=auto_discover_log_files()
+    for t in targets {
+        let (p,ap,rid)=t
+        let _=try {
+            let _=ingest_log_file(IngestTarget {path:p.clone(),host:host.clone(),app:ap.clone(),run_id:rid.clone()},now_wall)?
+            true
+        } catch {std.sys.IoError {..}=>false}
+    }
+}
+
 priv fn tick_log_queries(mut st:LogQueryDaemon,room:Room,pair:[u8],host:str,now_mono:u64)
-    needs {Box,std.sys.Fs,std.sys.Clock} {
+    needs {Box,std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if now_mono>=st.next_ingest {
+        st.next_ingest=now_mono+LOG_AUTO_INGEST_NS
+        auto_ingest_host_logs(host,wall_now_sec())
+    }
     if now_mono<st.next_poll {return}
     st.next_poll=now_mono+LOG_Q_POLL_NS
     let ws=list_feed_writers(LOGS_Q_FEED)

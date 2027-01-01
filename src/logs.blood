@@ -146,6 +146,12 @@ priv fn redact_log_msg(raw:str) -> str {
     let out=std.bytes.Bytes.with_capacity(s.len())
     let i:u64=0
     while i<s.len() {
+        let cur_b=s.byte(i)
+        if cur_b>=128 {
+            out.push_byte(cur_b)
+            i+=1
+            continue
+        }
         let rest_lo=lower[i..lower.len()]
         let prefix_len:u64=if rest_lo.starts_with("bearer ") {7}
             else if rest_lo.starts_with("token=") {6}
@@ -337,6 +343,7 @@ priv fn logs_args(a:[str]) -> bool {
     let sub=a[1]
     if sub=="query" || sub=="tail" || sub=="summary" {return logs_filter_args_ok(a,2)}
     if sub=="ingest" {return logs_ingest_args_ok(a)}
+    if sub=="sources" {return a.len()==2}
     if sub=="cache" {
         if a.len()==2 {return true}
         return a.len()==3 && (a[2]=="stats" || a[2]=="clear")
@@ -543,6 +550,21 @@ priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys
             out.push_str("${redact_log_msg(lines[idx])}\n")
         }
         if !out.is_empty() {std.sys.Stdio.write_out(out)?}
+        return
+    }
+
+    if sub=="sources" {
+        let targets=auto_discover_log_files()
+        if targets.is_empty() {
+            std.sys.Stdio.write_out("no local agent log sources found\n")?
+            return
+        }
+        let out=std.bytes.Bytes.new()
+        for t in targets {
+            let (p,ap,_)=t
+            out.push_str("$ap\t$p\n")
+        }
+        std.sys.Stdio.write_out(out)?
         return
     }
 

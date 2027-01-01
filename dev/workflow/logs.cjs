@@ -42,8 +42,8 @@ async function main() {
     const peerB = path.join(tmp, 'peer-b');
     fs.mkdirSync(peerA, { recursive: true });
     fs.mkdirSync(peerB, { recursive: true });
-    const envA = { PORTAL_NODE: 'node-a' };
-    const envB = { PORTAL_NODE: 'node-b' };
+    const envA = { PORTAL_NODE: 'node-a', PORTAL_LOG_DISCOVERY: 'room' };
+    const envB = { PORTAL_NODE: 'node-b', PORTAL_LOG_DISCOVERY: 'room' };
 
     try {
         await runPortal(peerA, ['init'], envA);
@@ -153,7 +153,29 @@ async function main() {
         const eventsFinalA = await getEvents(peerA, envA);
         assert.equal(eventsFinalA, eventsBeforeA, `Autobase events must remain unchanged (before=${eventsBeforeA}, after=${eventsFinalA})`);
         console.log('PASS Act 4: pushdown LQ1/LR1 mesh summary & query skipped 5/6 chunks, cached remote PLG2 locally (0 RTT hit, 0 KV growth)');
-        console.log('PASS logs-test (all 4 acts)');
+
+        // Act 5: Automatic cross-agent host discovery (`portal logs sources` + `portal logs ingest --auto`)
+        const fakeHome = path.join(tmp, 'fake-home');
+        fs.mkdirSync(path.join(fakeHome, '.claude', 'projects', 'demo'), { recursive: true });
+        fs.mkdirSync(path.join(fakeHome, '.grokbot'), { recursive: true });
+        fs.writeFileSync(
+            path.join(fakeHome, '.claude', 'projects', 'demo', '2027-01-01.jsonl'),
+            '{"type":"assistant","name":"Bash","command":"blood test","text":"running tests"}\n' +
+            '{"type":"user","text":"Bearer secret-jsonl-999 done"}\n'
+        );
+        fs.writeFileSync(
+            path.join(fakeHome, '.grokbot', 'grokbot.log'),
+            'INFO connected after 168 ms out\n'
+        );
+        const envAuto = { PORTAL_NODE: 'node-b', PORTAL_LOG_HOME: fakeHome, PORTAL_LOG_DISCOVERY: 'all' };
+        const srcOut = await runPortal(peerB, ['logs', 'sources'], envAuto);
+        assert(srcOut.includes('claude-code\t') && srcOut.includes('grok-bot\t'), srcOut);
+        const autoIng = await runPortal(peerB, ['logs', 'ingest', '--auto'], envAuto);
+        assert(autoIng.includes('raw=3 dedup=3'), autoIng);
+        const ccOut = await runPortal(peerB, ['logs', 'query', '--app', 'claude-code'], envAuto);
+        assert(ccOut.includes('tool=Bash') && ccOut.includes('[REDACTED]') && !ccOut.includes('secret-jsonl-999'), ccOut);
+        console.log('PASS Act 5: automatic host AI agent log discovery + zero-JSON JSONL compaction + redaction verified');
+        console.log('PASS logs-test (all 5 acts)');
     } finally {
         try { await runPortal(peerA, ['watch', 'stop'], envA); } catch {}
         try { await runPortal(peerB, ['watch', 'stop'], envB); } catch {}

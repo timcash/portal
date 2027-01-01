@@ -17,6 +17,10 @@ test "logs: duration parsing, secret redaction, and query filtering" {
     assert !red2.contains("deadbeef99")
     assert red2.contains("[REDACTED]")
 
+    // Regression: multi-byte UTF-8 (em-dash, box chars) must never trip utf8_boundary during redaction
+    let red3=redact_log_msg("rotation due — re-presenting Bearer utf8secret42 ✓")
+    assert red3.contains("—") && red3.contains("Bearer [REDACTED]") && !red3.contains("utf8secret42")
+
     assert logs_args(["logs"])
     assert logs_args(["logs","query","--host","build-1","--app","plugin","--level","warn","--since","5m","--grep","swap","-i","--limit","20"])
     assert logs_args(["logs","tail","--app","plugin","--timeout","3s"])
@@ -131,5 +135,17 @@ test "logs cache: template normalization, 500x burst dedup, LIX1 skip-index prun
         let q2=query_cached_logs(f2,2010)
         assert q2.rows.len()==1 && q2.rows[0].repeat_count==2
         assert q2.rows[0].msg.contains("[REDACTED]") && !q2.rows[0].msg.contains("topsecret999")
+
+        // Pure-string JSONL compaction (zero std.json!) + secret redaction
+        let jline="{\"type\":\"assistant\",\"name\":\"Bash\",\"command\":\"echo Bearer hidden123\",\"text\":\"running build\"}"
+        let c=compact_agent_line(jline,true)
+        assert c.contains("[assistant]") && c.contains("tool=Bash") && c.contains("[REDACTED]") && !c.contains("hidden123")
+
+        // Bounded newest-file discovery picks newest date-partitioned file
+        std.sys.Fs.make_dir_all("fakehome/.claude/projects/p1")?
+        publish("fakehome/.claude/projects/p1/2026-12-31.jsonl","{\"type\":\"user\",\"text\":\"old\"}\n")?
+        publish("fakehome/.claude/projects/p1/2027-01-01.jsonl","{\"type\":\"assistant\",\"name\":\"Bash\",\"text\":\"new\"}\n")?
+        let newest=find_newest_log_file("fakehome/.claude/projects",".jsonl",3) ?? ""
+        assert newest.ends_with("2027-01-01.jsonl")
     }
 }

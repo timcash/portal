@@ -1,0 +1,62 @@
+namespace portal
+
+test "service: argument and service name validation" {
+    assert service_args(["service","install"])
+    assert service_args(["service","install","ops"])
+    assert service_args(["service","status","room_1-a"])
+    assert service_args(["service","restart"])
+    assert service_args(["service","uninstall","default"])
+    assert !service_args(["service"])
+    assert !service_args(["service","start"])
+    assert !service_args(["service","install","../escape"])
+    assert !service_args(["service","install","BadUpper"])
+    assert !service_args(["service","install","-dash"])
+    assert !service_args(["service","install","a","b"])
+    assert request_ok(["service","install","mesh"])
+    assert !request_ok(["service","bogus"])
+}
+
+test "service: renders macOS LaunchAgent plist with KeepAlive, RunAtLoad and XML escaping" {
+    let spec=ServiceSpec {
+        name:"ops",
+        exe:"/Users/tim.c/.local/bin/portal",
+        dir:"/Users/tim.c/rooms/a&b<1>",
+        log:"/Users/tim.c/rooms/a&b<1>/.portal/service.log"
+    }
+    let plist=render_macos_plist(spec)
+    assert plist.contains("<string>com.timcash.portal.ops</string>")
+    assert plist.contains("<string>/Users/tim.c/rooms/a&amp;b&lt;1&gt;</string>")
+    assert plist.contains("<string>/Users/tim.c/.local/bin/portal</string>")
+    assert plist.contains("<string>watch</string>")
+    assert plist.contains("<string>run</string>")
+    assert plist.contains("<key>RunAtLoad</key>\n  <true/>")
+    assert plist.contains("<key>KeepAlive</key>\n  <true/>")
+    assert plist.contains("<key>ThrottleInterval</key>\n  <integer>2</integer>")
+}
+
+test "service: renders Linux systemd user unit and Windows auto-restart wrapper" {
+    let lspec=ServiceSpec {
+        name:"mesh",
+        exe:"/home/tim/.local/bin/portal",
+        dir:"/home/tim/portal-room",
+        log:"/home/tim/portal-room/.portal/service.log"
+    }
+    let unit=render_linux_unit(lspec)
+    assert unit.contains("After=network-online.target")
+    assert unit.contains("WorkingDirectory=\"/home/tim/portal-room\"")
+    assert unit.contains("ExecStart=\"/home/tim/.local/bin/portal\" watch run")
+    assert unit.contains("Restart=always")
+    assert unit.contains("WantedBy=default.target")
+
+    let wspec=ServiceSpec {
+        name:"mesh",
+        exe:"C:\\Users\\tim\\AppData\\Local\\Programs\\Portal\\bin\\portal.exe",
+        dir:"C:\\Users\\tim\\portal-room",
+        log:"C:\\Users\\tim\\portal-room\\.portal\\service.log"
+    }
+    let cmd=render_windows_cmd(wspec)
+    assert cmd.contains("cd /d \"C:\\Users\\tim\\portal-room\"")
+    assert cmd.contains("watch run >> \"C:\\Users\\tim\\portal-room\\.portal\\service.log\"")
+    assert cmd.contains("if exist \".portal\\watch.stop\" exit /b 0")
+    assert cmd.contains("goto loop")
+}

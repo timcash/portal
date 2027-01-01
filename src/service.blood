@@ -1,0 +1,295 @@
+namespace portal
+
+// Register a Portal room watcher as an OS-native login/boot service so it
+// starts automatically on reboot and restarts automatically if it crashes.
+//   macOS:   ~/Library/LaunchAgents/com.timcash.portal.<name>.plist (launchd)
+//   Linux:   ~/.config/systemd/user/portal-<name>.service (systemd --user + linger)
+//   Windows: Scheduled Task (ONLOGON) + HKCU\...\Run headless auto-restart loop
+
+priv struct ServiceSpec { name:str, exe:str, dir:str, log:str }
+
+priv fn valid_service_name(name:str) -> bool {
+    if name.len()==0 || name.len()>32 {return false}
+    let first=name.byte(0)
+    if !(first>=97 && first<=122 || first>=48 && first<=57) {return false}
+    for b in std.bytes.of_str(name) {
+        if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95) {return false}
+    }
+    true
+}
+
+priv fn service_args(a:[str]) -> bool {
+    if a.len()!=2 && a.len()!=3 {return false}
+    let sub=a[1]
+    if sub!="install" && sub!="status" && sub!="restart" && sub!="uninstall" {return false}
+    if a.len()==3 {return valid_service_name(a[2])}
+    true
+}
+
+priv fn check_service_path(p:str) fails {SyncError} {
+    if p.is_empty() {fail SyncError {message:"Empty service path"}}
+    for b in std.bytes.of_str(p) {
+        if b<32 || b==127 {fail SyncError {message:"Control characters are not allowed in service paths"}}
+    }
+}
+
+priv fn xml_escape(s:str) -> str {
+    let out=std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if b==38 {out.push_str("&amp;")}
+        else if b==60 {out.push_str("&lt;")}
+        else if b==62 {out.push_str("&gt;")}
+        else if b==34 {out.push_str("&quot;")}
+        else if b==39 {out.push_str("&apos;")}
+        else {out.push_byte(b)}
+    }
+    out.to_str() ?? ""
+}
+
+priv fn systemd_quote(s:str) -> str {
+    let out=std.bytes.Bytes.with_capacity(s.len()+2)
+    out.push_byte(34)
+    for b in std.bytes.of_str(s) {
+        if b==92 || b==34 {out.push_byte(92)}
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+    out.to_str() ?? ""
+}
+
+priv fn macos_label(name:str) -> str { "com.timcash.portal.$name" }
+priv fn linux_unit(name:str) -> str { "portal-$name.service" }
+priv fn windows_task(name:str) -> str { "PortalService-$name" }
+
+priv fn render_macos_plist(spec:ServiceSpec) -> str {
+    let label=xml_escape(macos_label(spec.name))
+    let exe=xml_escape(spec.exe)
+    let dir=xml_escape(spec.dir)
+    let log=xml_escape(spec.log)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>$label</string>\n  <key>WorkingDirectory</key>\n  <string>$dir</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>$exe</string>\n    <string>watch</string>\n    <string>run</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>ThrottleInterval</key>\n  <integer>2</integer>\n  <key>StandardOutPath</key>\n  <string>$log</string>\n  <key>StandardErrorPath</key>\n  <string>$log</string>\n</dict>\n</plist>\n"
+}
+
+priv fn render_linux_unit(spec:ServiceSpec) -> str {
+    let dir=systemd_quote(spec.dir)
+    let exe=systemd_quote(spec.exe)
+    "[Unit]\nDescription=Portal P2P Room Service (${spec.name})\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nWorkingDirectory=$dir\nExecStart=$exe watch run\nRestart=always\nRestartSec=2\nStandardOutput=append:${spec.log}\nStandardError=append:${spec.log}\n\n[Install]\nWantedBy=default.target\n"
+}
+
+priv fn render_windows_cmd(spec:ServiceSpec) -> str {
+    "@echo off\r\ncd /d \"${spec.dir}\"\r\nif exist \".portal\\watch.stop\" del /f /q \".portal\\watch.stop\" >nul 2>&1\r\n:loop\r\n\"${spec.exe}\" watch run >> \"${spec.log}\" 2>&1\r\nif exist \".portal\\watch.stop\" exit /b 0\r\ntimeout /t 2 /nobreak >nul\r\ngoto loop\r\n"
+}
+
+priv fn home_dir() -> str needs {std.sys.Env} fails {SyncError} {
+    if std.os.windows() {
+        std.os.env("USERPROFILE") ?? fail SyncError {message:"USERPROFILE is not set"}
+    } else {
+        std.os.env("HOME") ?? fail SyncError {message:"HOME is not set"}
+    }
+}
+
+priv fn current_exe() -> str needs {Dht} fails {SyncError} {
+    let path:[u8;4096]=[0;4096]
+    let len:[u64;1]=[4096]
+    if Dht.executable(mut path,mut len)!=0 || len[0]==0 || len[0]>=4095 {
+        fail SyncError {message:"Cannot locate portal executable path"}
+    }
+    std.text.from_utf8_slice(path[0..len[0]]) ?? fail SyncError {message:"Non-UTF-8 executable path"}
+}
+
+priv fn run_cmd(prog:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    let cmd=std.sys.command(prog)
+    for a in args {cmd.args.push(a.clone())}
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {path,kind}=>return (false,"Failed to run $prog ($path: $kind)")
+    }
+    let ok=out.status==(std.sys.Exit.Code {code:0}) && !out.timed_out
+    let text=if !out.stdout.is_empty() {out.stdout.trim()} else {out.stderr.trim()}
+    (ok,text)
+}
+
+priv fn wait_worker_ready() -> str needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,SyncError} {
+    for _ in 0..140 {
+        std.time.sleep(std.time.millis(50))
+        if lease_active()? {
+            if std.sys.Fs.exists(REPORT)? {
+                let s=std.sys.Fs.read_regular_bounded_nofollow(REPORT,2048) ?? continue
+                return (s.to_str() ?? "running").trim()
+            }
+        }
+    }
+    fail SyncError {message:"Service registered, but room worker did not become ready. Check .portal/service.log"}
+}
+
+priv fn unit_path_for(name:str,dir:str) -> str needs {std.sys.Env} fails {SyncError} {
+    let home=home_dir()?
+    if std.os.macos() {
+        std.path.join(std.path.join(std.path.join(home,"Library"),"LaunchAgents"),"${macos_label(name)}.plist")
+    } else if std.os.linux() {
+        std.path.join(std.path.join(std.path.join(std.path.join(home,".config"),"systemd"),"user"),linux_unit(name))
+    } else if std.os.windows() {
+        std.path.join(std.path.join(dir,".portal"),"service-run.cmd")
+    } else {
+        fail SyncError {message:"Unsupported operating system for portal service"}
+    }
+}
+
+priv fn service_install(name:str) needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.FsSys,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    folder(".portal",false)?
+    let _=load_room()?
+    let exe=current_exe()?
+    let dir=std.sys.cwd()?
+    check_service_path(exe)?
+    check_service_path(dir)?
+    let log=std.path.join(std.path.join(dir,".portal"),"service.log")
+    let spec=ServiceSpec {name:name.clone(),exe,dir:dir.clone(),log}
+    // Hand over cleanly if an ad-hoc `portal watch start` is already running.
+    stop_worker()?
+    if std.sys.Fs.exists(STOP)? {std.sys.Fs.remove(STOP)?}
+    let unit=unit_path_for(name,dir)?
+    if std.os.macos() {
+        let agents=std.path.parent(unit) ?? fail SyncError {message:"Invalid LaunchAgents path"}
+        std.sys.Fs.make_dir_all(agents)?
+        let _=run_cmd("launchctl",["unload","-w",unit.clone()])
+        std.sys.write_text(unit,render_macos_plist(spec))?
+        let (ok,msg)=run_cmd("launchctl",["load","-w",unit.clone()])
+        if !ok {fail SyncError {message:"launchctl load failed: $msg"}}
+        let status=wait_worker_ready()?
+        std.sys.Stdio.write_out("installed service=${macos_label(name)}\nunit=$unit\ndir=$dir\nstatus=$status\n")?
+    } else if std.os.linux() {
+        let sdir=std.path.parent(unit) ?? fail SyncError {message:"Invalid systemd user path"}
+        std.sys.Fs.make_dir_all(sdir)?
+        std.sys.write_text(unit,render_linux_unit(spec))?
+        let _=run_cmd("systemctl",["--user","daemon-reload"])
+        let (ok,msg)=run_cmd("systemctl",["--user","enable","--now",linux_unit(name)])
+        if !ok {fail SyncError {message:"systemctl --user enable --now failed: $msg"}}
+        let (linger_ok,_)=run_cmd("loginctl",["enable-linger"])
+        let status=wait_worker_ready()?
+        let linger=if linger_ok {"enabled"} else {"unchanged"}
+        std.sys.Stdio.write_out("installed service=${linux_unit(name)}\nunit=$unit\ndir=$dir\nlinger=$linger\nstatus=$status\n")?
+    } else if std.os.windows() {
+        if dir.contains("\"") || spec.exe.contains("\"") {
+            fail SyncError {message:"Quotes are not allowed in Windows service paths"}
+        }
+        std.sys.write_text(unit,render_windows_cmd(spec))?
+        let task=windows_task(name)
+        let tr="conhost.exe --headless cmd.exe /c \"$unit\""
+        let _=run_cmd("reg",["add","HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","/v",task.clone(),"/t","REG_SZ","/d",tr.clone(),"/f"])
+        let (ok,msg)=run_cmd("schtasks",["/Create","/F","/SC","ONLOGON","/TN",task.clone(),"/TR",tr])
+        if !ok {fail SyncError {message:"schtasks /Create failed: $msg"}}
+        let _=run_cmd("schtasks",["/Run","/TN",task.clone()])
+        let status=wait_worker_ready()?
+        std.sys.Stdio.write_out("installed service=$task\nunit=$unit\ndir=$dir\nstatus=$status\n")?
+    } else {
+        fail SyncError {message:"Unsupported operating system for portal service"}
+    }
+}
+
+priv fn service_restart(name:str) needs {std.sys.Env,std.sys.Fs,std.sys.FsSys,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let dir=std.sys.cwd()?
+    let unit=unit_path_for(name,dir)?
+    if std.os.macos() {
+        if !std.sys.Fs.exists(unit)? {fail SyncError {message:"Service ${macos_label(name)} is not installed"}}
+        let _=run_cmd("launchctl",["unload",unit.clone()])
+        if std.sys.Fs.exists(".portal")? {stop_worker()?}
+        if std.sys.Fs.exists(STOP)? {std.sys.Fs.remove(STOP)?}
+        let (ok,msg)=run_cmd("launchctl",["load","-w",unit.clone()])
+        if !ok {fail SyncError {message:"launchctl load failed: $msg"}}
+        let status=if std.sys.Fs.exists(".portal")? {wait_worker_ready()?} else {"restarted"}
+        std.sys.Stdio.write_out("restarted service=${macos_label(name)}\nstatus=$status\n")?
+    } else if std.os.linux() {
+        if !std.sys.Fs.exists(unit)? {fail SyncError {message:"Service ${linux_unit(name)} is not installed"}}
+        let (ok,msg)=run_cmd("systemctl",["--user","restart",linux_unit(name)])
+        if !ok {fail SyncError {message:"systemctl --user restart failed: $msg"}}
+        let status=if std.sys.Fs.exists(".portal")? {wait_worker_ready()?} else {"restarted"}
+        std.sys.Stdio.write_out("restarted service=${linux_unit(name)}\nstatus=$status\n")?
+    } else if std.os.windows() {
+        let task=windows_task(name)
+        if std.sys.Fs.exists(".portal")? {stop_worker()?}
+        let _=run_cmd("schtasks",["/End","/TN",task.clone()])
+        if std.sys.Fs.exists(STOP)? {std.sys.Fs.remove(STOP)?}
+        let (ok,msg)=run_cmd("schtasks",["/Run","/TN",task.clone()])
+        if !ok {fail SyncError {message:"schtasks /Run failed: $msg"}}
+        let status=if std.sys.Fs.exists(".portal")? {wait_worker_ready()?} else {"restarted"}
+        std.sys.Stdio.write_out("restarted service=$task\nstatus=$status\n")?
+    } else {
+        fail SyncError {message:"Unsupported operating system for portal service"}
+    }
+}
+
+priv fn service_uninstall(name:str) needs {std.sys.Env,std.sys.Fs,std.sys.FsSys,std.sys.Process,std.sys.Clock,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let dir=std.sys.cwd()?
+    let unit=unit_path_for(name,dir)?
+    if std.os.macos() {
+        if std.sys.Fs.exists(unit)? {
+            let _=run_cmd("launchctl",["unload","-w",unit.clone()])
+            std.sys.Fs.remove(unit)?
+        }
+        if std.sys.Fs.exists(".portal")? {stop_worker()?}
+        std.sys.Stdio.write_out("uninstalled service=${macos_label(name)}\n")?
+    } else if std.os.linux() {
+        let _=run_cmd("systemctl",["--user","disable","--now",linux_unit(name)])
+        if std.sys.Fs.exists(unit)? {std.sys.Fs.remove(unit)?}
+        let _=run_cmd("systemctl",["--user","daemon-reload"])
+        if std.sys.Fs.exists(".portal")? {stop_worker()?}
+        std.sys.Stdio.write_out("uninstalled service=${linux_unit(name)}\n")?
+    } else if std.os.windows() {
+        let task=windows_task(name)
+        if std.sys.Fs.exists(".portal")? {publish(STOP,"stop")?}
+        let _=run_cmd("schtasks",["/End","/TN",task.clone()])
+        let _=run_cmd("schtasks",["/Delete","/F","/TN",task.clone()])
+        let _=run_cmd("reg",["delete","HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run","/v",task.clone(),"/f"])
+        if std.sys.Fs.exists(unit)? {std.sys.Fs.remove(unit)?}
+        if std.sys.Fs.exists(".portal")? {stop_worker()?}
+        std.sys.Stdio.write_out("uninstalled service=$task\n")?
+    } else {
+        fail SyncError {message:"Unsupported operating system for portal service"}
+    }
+}
+
+priv fn service_status(name:str) needs {std.sys.Env,std.sys.Fs,std.sys.FsSys,std.sys.Process,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let dir=std.sys.cwd()?
+    let unit=unit_path_for(name,dir)?
+    let installed=std.sys.Fs.exists(unit)?
+    let svc=if std.os.macos() {macos_label(name)}
+        else if std.os.linux() {linux_unit(name)}
+        else {windows_task(name)}
+    let mgr=if std.os.macos() {
+        let (ok,_)=run_cmd("launchctl",["list",svc.clone()])
+        if ok {"loaded"} else {"unloaded"}
+    } else if std.os.linux() {
+        let (_,out)=run_cmd("systemctl",["--user","is-active",svc.clone()])
+        if out.is_empty() {"inactive"} else {out}
+    } else {
+        let (ok,_)=run_cmd("schtasks",["/Query","/TN",svc.clone()])
+        if ok {"registered"} else {"unregistered"}
+    }
+    let worker=if !std.sys.Fs.exists(".portal")? {
+        "no-room-in-cwd"
+    } else if !lease_active()? {
+        "stopped"
+    } else {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(REPORT,2048) ?? std.bytes.Bytes.new()
+        let txt=(raw.to_str() ?? "").trim()
+        if txt.is_empty() {"starting"} else {txt}
+    }
+    std.sys.Stdio.write_out("service=$svc installed=$installed manager=$mgr\nunit=$unit\nworker=$worker\n")?
+}
+
+priv fn service_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.FsSys,std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let sub=a[1]
+    let name=if a.len()==3 {a[2]} else {"default"}
+    try {
+        if sub=="install" {service_install(name)?}
+        else if sub=="restart" {service_restart(name)?}
+        else if sub=="uninstall" {service_uninstall(name)?}
+        else {service_status(name)?}
+        0
+    } catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Service error at $path ($kind)");41}
+    }
+}

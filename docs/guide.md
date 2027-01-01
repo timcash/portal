@@ -49,6 +49,8 @@ Now run `portal chat "Hello from A"` on the owner machine. B prints one JSON obj
 | `portal watch status` | Reports listener state, connected peers, known peers, event count and [LAN route counts](../README.md#lan-preference). |
 | `portal watch stop` | Stops this directory’s worker. Attached message streams exit. |
 | `portal watch --stdio` | [Keep one process open](#persistent-application-api) for reads, writes and live notifications. |
+| `portal service install [NAME]` | Registers this room as an OS login/boot service (macOS LaunchAgent, Linux `systemd --user` + linger, Windows Scheduled Task + Run key) so it restarts automatically after reboots or crashes. |
+| `portal service status \| restart \| uninstall [NAME]` | Checks, restarts or removes the registered OS service (default name: `default`). |
 | `portal watch run` | Runs the worker in the foreground with connection diagnostics, useful under a supervisor. |
 
 Ctrl+C in a subscriber detaches that reader. The worker keeps syncing chat, topics, grants and KV changes in the background. Multiple readers can follow independently. Use `portal tail robots/1475/status` for a live view of a single replicated key. The worker does not sync folders or start automatically after a reboot.

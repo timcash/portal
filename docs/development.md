@@ -189,3 +189,14 @@ Prepare both development checkouts at the same revision with `./portal-dev setup
 ```
 
 The initiator uses the existing Dialtone CLI and channel. Set `DIALTONE_BIN` or `DIALTONE_STATE_DIR` when needed. Dialtone starts the remote responder, exchanges public test identities and returns its exit status. Portal and Hyperswarm carry the measured messages. The responder stores disposable identities in a private `trial-*` directory. Normal cleanup removes the trial directories and leaves the developer packages available for another run. After a forced interruption, check for abandoned trial directories before sharing a workspace.
+
+## Test the plugin system and A/B rollback
+
+Run `./portal-dev plugin-test` to execute the 6-act live integration suite ([dev/workflow/plugin.cjs](../dev/workflow/plugin.cjs)):
+
+1. Signs a local HTTP plugin index with `portal plugin sign` and installs the real QUIC `video` (`portal-media`) binary, verifying SHA-256 and `portal plugin run video --self-check`.
+2. Enables a supervised worker plugin under `portal watch start` and confirms slot `a` promotion (`pending=false`).
+3. Publishes a new version and confirms automatic A/B rollover (`a -> b`) and promotion with zero manual intervention.
+4. Publishes a crashing version and confirms automatic rollback (`a -> b`) plus `failed_sha256` pinning without crash-loop oscillation.
+5. Confirms tampered index signatures and mismatched binary SHA-256 digests are rejected without touching the active slot.
+6. Disables the plugin and stops the watcher cleanly.

@@ -346,6 +346,41 @@ journalctl --user -u portal-relay.service -n 10
 
 Restart only the Portal unit after updating the pins. Stop and disable with `systemctl --user disable --now portal-relay.service`. Check that the user manager persists after logout if continuous operation is needed.
 
+## Run as a boot service and manage A/B plugins
+
+Register the room worker with your operating system so Portal restarts on reboot or crash:
+
+```sh
+portal service install [NAME]
+portal service status [NAME]
+portal service restart [NAME]
+portal service uninstall [NAME]
+```
+
+Portal can also supervise plugins (such as `video`, backed by end-to-end QUIC `portal-media`) from a signed plugin index with automatic A/B updates and crash rollback:
+
+```sh
+# Point this workspace at a signed plugin index
+portal plugin init https://example.com/plugins-index.json --signing-key SIGNER_PORTAL_ID --interval 300
+portal plugin index
+
+# Install and test a plugin into slot A (verifies Ed25519 signature, SHA-256 and --self-check)
+portal plugin install video
+portal plugin run video --self-check
+
+# Keep a plugin running under `portal watch` / `portal service` with automatic A/B updates
+portal plugin enable video [ARGS...]
+portal plugin status
+portal plugin update [NAME]
+portal plugin rollback NAME
+portal plugin disable NAME
+
+# Sign a plugin index with this directory's Portal identity (.peer-seed)
+portal plugin sign plugins-index.json
+```
+
+Each plugin maintains two slots (`.portal/plugins/<name>/slots/{a,b}` plus `state.json`). Updates stage into the inactive slot, verify the optional Ed25519 index signature, SHA-256 digest and `<binary> --self-check`, then flip the active slot with `pending: true`. While `portal watch run` supervises the plugin, staying healthy promotes the new slot (`pending: false`); crashing early automatically rolls back to the previous slot and records `failed_sha256` to prevent crash loops.
+
 ### Metal test bench
 
 [ops/portal-metal](../ops/portal-metal) is an optional operator script for the configured Mac and Steam Deck test pair. It uses Dialtone for remote command execution and the Portal executable for all test traffic. Install the script as `~/.local/bin/portal-metal`. Each endpoint uses its own `~/.local/share/portal-metal/` directory containing the binary and local identity. On the Mac, place independently verified public keys there in `mac.pub`, `steamdeck-2.pub`, `vm-us.pub`, `vm-eu.pub` and `vm-asia.pub`. Do not copy identity files between hosts. Keep machine-specific files outside git.

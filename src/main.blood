@@ -203,6 +203,7 @@ priv fn retryable(role:str,code:u64,stream:u64) -> bool {
 priv fn request_ok(a:[str]) -> bool {
     if a.len()>0 && a[0]=="watch" {return watch_args(a)}
     if a.len()>0 && a[0]=="service" {return service_args(a)}
+    if a.len()>0 && a[0]=="plugin" {return plugin_args(a)}
     if a.len()>0 && local_command(a[0]) {return local_args(a)}
     if a.len()==2 && (a[0]=="serve" || a[0]=="sync") {return valid_key(a[1])}
     if a.len()==1 {return a[0]=="id"}

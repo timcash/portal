@@ -103,7 +103,7 @@ priv fn follow_room(topic:str) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys
     }
 }
 
-priv fn watch_command(a:[str]) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+priv fn watch_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
     fails {SyncError,std.sys.IoError} {
     folder(".portal",false)?
     if a.len()!=2 {
@@ -139,7 +139,7 @@ priv fn watch_command(a:[str]) needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys
     std.sys.Stdio.write_out(state)?
 }
 
-priv fn watch_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+priv fn watch_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
     try {watch_command(a)?;0} catch {
         SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
         std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Watch error at $path ($kind)");41}

@@ -307,9 +307,11 @@ priv fn tick(mut p:Neighbor,mut journal:Journal,me:str,now:u64)
 }
 
 priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
-    needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
+    needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
     let me=hex(pair[0..32])
     let peers=Vec.new<Neighbor>()
+    let sup=supervisor_new()
+    defer close_supervisor(move sup)
     put(root,NODE,d)
     put(root,STREAM,1)
     enroll(root,journal.room,me,mut peers)?
@@ -347,6 +349,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             if refresh(mut journal)? {active_until=now+SECOND_NS}
             poll=now+if now<active_until {10000000} else {100000000}
         }
+        supervise_plugins(mut sup,now)
         let before=journal.room.events.len()
         let online:u64=0
         let lan:u64=0
@@ -421,7 +424,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
     }
 }
 
-priv fn run_mesh(seed:[u8],mut journal:Journal,stdio:bool) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Stdio}
+priv fn run_mesh(seed:[u8],mut journal:Journal,stdio:bool) needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio}
     fails {SyncError,std.sys.IoError} {
     let opts=Options {}
     for i in 0..32 {opts.seed[i]=seed[i]}

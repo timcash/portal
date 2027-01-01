@@ -74,6 +74,7 @@ priv extern service Box {
     fn hash_finish(state:u64,@ptr mut out:[u8],size:u64) -> i32 = "crypto_generichash_final"
     fn equal_tag(@ptr a:[u8],@ptr b:[u8],n:u64) -> i32 = "sodium_memcmp"
     fn digest(@ptr mut out:[u8],size:u64,@ptr msg:[u8],n:u64,@ptr key:[u8],key_len:u64) -> i32 = "crypto_generichash"
+    fn sha256(@ptr mut out:[u8],@ptr msg:[u8],n:u64) -> i32 = "crypto_hash_sha256"
     fn wipe(@ptr mut buf:[u8],n:u64) = "sodium_memzero"
 }
 priv fn binding(dial:bool,peer:[u8],relay:[u8],pk:[u8]) -> std.bytes.Bytes {

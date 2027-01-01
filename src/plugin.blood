@@ -1,0 +1,963 @@
+namespace portal
+
+// Portal Plugin System: signed plugin index, desired-running config, A/B slot
+// installation/updates with --self-check validation, and automatic rollback on
+// early crash under `portal watch run` (and `portal service`).
+
+priv const PLUGINS_CONFIG:str=".portal/plugins.json"
+priv const PLUGINS_DIR:str=".portal/plugins"
+priv const PLUGIN_INDEX_DOMAIN:str="portal-plugin-index-v1\n"
+priv const PLUGIN_PROMOTE_NS:u64=3*SECOND_NS
+priv const PLUGIN_SYNC_NS:u64=500000000
+priv const PLUGIN_CHECK_TIMEOUT_NS:u64=10*SECOND_NS
+priv const DEFAULT_CHECK_INTERVAL_SEC:u64=300
+priv const MAX_INDEX_BYTES:u64=2*1024*1024
+priv const MAX_SIG_BYTES:u64=256
+
+@derive(std.Json,std.Eq)
+priv struct TargetAsset {
+    platform:str,
+    url:str,
+    sha256:str,
+    exe:str
+}
+
+priv fn clone_target(t:TargetAsset) -> TargetAsset {
+    TargetAsset {platform:t.platform.clone(),url:t.url.clone(),sha256:t.sha256.clone(),exe:t.exe.clone()}
+}
+
+@derive(std.Json,std.Eq)
+priv struct IndexEntry {
+    name:str,
+    version:str,
+    description:str,
+    targets:Vec<TargetAsset>
+}
+
+priv fn clone_entry(e:IndexEntry) -> IndexEntry {
+    let ts=Vec.new<TargetAsset>()
+    for t in e.targets {ts.push(clone_target(t))}
+    IndexEntry {name:e.name.clone(),version:e.version.clone(),description:e.description.clone(),targets:ts}
+}
+
+@derive(std.Json,std.Eq)
+priv struct PluginIndex {
+    version:u64,
+    published_at:str,
+    plugins:Vec<IndexEntry>
+}
+
+@derive(std.Json,std.Eq)
+priv struct PluginSpec {
+    name:str,
+    enabled:bool,
+    autoupdate:bool,
+    args:Vec<str>
+}
+
+@derive(std.Json,std.Eq)
+priv struct PluginsConfig {
+    index:str,
+    signing_key:str,
+    check_interval_sec:u64,
+    plugins:Vec<PluginSpec>
+}
+
+@derive(std.Json,std.Eq)
+priv struct SlotState {
+    active:str,
+    active_version:str,
+    active_sha256:str,
+    active_exe:str,
+    prev_slot:str,
+    prev_version:str,
+    prev_sha256:str,
+    prev_exe:str,
+    pending:bool,
+    failures:u64,
+    failed_sha256:str
+}
+
+priv struct SlotUpdate {
+    slot:str,
+    version:str,
+    sha256:str,
+    exe:str
+}
+
+priv struct ManagedPlugin {
+    name:str,
+    slot:str,
+    version:str,
+    args:Vec<str>,
+    child:std.Option<std.sys.IoChild>,
+    started_at:u64,
+    retry_at:u64,
+    wait_ns:u64
+}
+
+priv struct PluginSupervisor {
+    managed:Vec<ManagedPlugin>,
+    last_sync:u64=0,
+    last_update_check:u64=0
+}
+
+priv fn supervisor_new() -> PluginSupervisor {
+    PluginSupervisor {managed:Vec.new<ManagedPlugin>()}
+}
+
+priv fn empty_slot_state() -> SlotState {
+    SlotState {
+        active:"",active_version:"",active_sha256:"",active_exe:"",
+        prev_slot:"",prev_version:"",prev_sha256:"",prev_exe:"",
+        pending:false,failures:0,failed_sha256:""
+    }
+}
+
+priv fn valid_plugin_name(name:str) -> bool {
+    if name.len()==0 || name.len()>32 {return false}
+    let first=name.byte(0)
+    if !(first>=97 && first<=122 || first>=48 && first<=57) {return false}
+    for b in std.bytes.of_str(name) {
+        if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95) {return false}
+    }
+    true
+}
+
+priv fn valid_exe_name(name:str) -> bool {
+    if name.len()==0 || name.len()>128 || name=="." || name==".." {return false}
+    for b in std.bytes.of_str(name) {
+        if b<32 || b==127 || b==47 || b==92 {return false}
+    }
+    !name.contains("..")
+}
+
+priv fn valid_hex_len(s:str,n:u64) -> bool {
+    if s.len()!=n {return false}
+    for b in std.bytes.of_str(s) {
+        if !(b>=48 && b<=57 || b>=97 && b<=102) {return false}
+    }
+    true
+}
+
+priv fn parse_u64_strict(s:str) -> std.Option<u64> {
+    if s.is_empty() || s.len()>10 {return .None}
+    let v:u64=0
+    for b in std.bytes.of_str(s) {
+        if b<48 || b>57 {return .None}
+        v=v*10+(b-48).to_u64()
+    }
+    .Some(v)
+}
+
+priv fn host_platform() -> str needs {std.sys.Env} fails {SyncError} {
+    let os=if std.os.macos() {"macos"}
+        else if std.os.linux() {"linux"}
+        else if std.os.windows() {"windows"}
+        else {fail SyncError {message:"Unsupported operating system for plugins"}}
+    let arch=match std.os.host_arch() {
+        .Some(.Aarch64)=>"arm64",
+        .Some(.X86_64)=>"x64",
+        .None=>if std.os.windows() {"x64"} else {fail SyncError {message:"Cannot detect host CPU architecture"}}
+    }
+    "$os-$arch"
+}
+
+priv fn sha256_hex(data:[u8]) -> str needs {Box} fails {SyncError} {
+    let out:[u8;32]=[0;32]
+    if Box.sha256(mut out,data,data.len())!=0 {fail SyncError {message:"SHA-256 computation failed"}}
+    hex(out)
+}
+
+priv fn index_sig_message(raw:[u8]) -> std.bytes.Bytes {
+    let msg=std.bytes.Bytes.with_capacity(PLUGIN_INDEX_DOMAIN.len()+raw.len())
+    msg.push_str(PLUGIN_INDEX_DOMAIN)
+    msg.push_bytes(raw)
+    msg
+}
+
+priv fn sign_index_bytes(raw:[u8],pair:[u8]) -> str needs {Box} fails {SyncError} {
+    if pair.len()!=96 {fail SyncError {message:"Invalid signing identity"}}
+    let msg=index_sig_message(raw)
+    let sig:[u8;64]=[0;64]
+    if Box.sign(mut sig,0,msg,msg.len(),pair[32..96])!=0 {
+        fail SyncError {message:"Failed to sign plugin index"}
+    }
+    hex(sig)
+}
+
+priv fn verify_index_sig(raw:[u8],sig_hex:str,key_hex:str) -> bool needs {Box} {
+    if !valid_hex_len(sig_hex,128) || !valid_key(key_hex) {return false}
+    let sig=std.bytes.Bytes.new()
+    let pk=std.bytes.Bytes.new()
+    let _=sig.push_hex_decoded(sig_hex) ?? return false
+    let _=pk.push_hex_decoded(key_hex) ?? return false
+    if sig.len()!=64 || pk.len()!=32 {return false}
+    let msg=index_sig_message(raw)
+    Box.verify(sig,msg,msg.len(),pk)==0
+}
+
+priv fn other_slot(active:str) -> str {
+    if active=="a" {"b"} else {"a"}
+}
+
+priv fn apply_slot_flip(prev:SlotState,upd:SlotUpdate) -> SlotState {
+    SlotState {
+        active:upd.slot.clone(),
+        active_version:upd.version.clone(),
+        active_sha256:upd.sha256.clone(),
+        active_exe:upd.exe.clone(),
+        prev_slot:prev.active.clone(),
+        prev_version:prev.active_version.clone(),
+        prev_sha256:prev.active_sha256.clone(),
+        prev_exe:prev.active_exe.clone(),
+        pending:true,
+        failures:0,
+        failed_sha256:prev.failed_sha256.clone()
+    }
+}
+
+priv fn apply_slot_rollback(cur:SlotState,mark_failed:bool) -> SlotState fails {SyncError} {
+    if cur.prev_slot.is_empty() || cur.prev_exe.is_empty() {
+        fail SyncError {message:"No previous plugin slot available for rollback"}
+    }
+    SlotState {
+        active:cur.prev_slot.clone(),
+        active_version:cur.prev_version.clone(),
+        active_sha256:cur.prev_sha256.clone(),
+        active_exe:cur.prev_exe.clone(),
+        prev_slot:cur.active.clone(),
+        prev_version:cur.active_version.clone(),
+        prev_sha256:cur.active_sha256.clone(),
+        prev_exe:cur.active_exe.clone(),
+        pending:false,
+        failures:0,
+        failed_sha256:if mark_failed {cur.active_sha256.clone()} else {""}
+    }
+}
+
+priv fn plugin_root(name:str) -> str { "$PLUGINS_DIR/$name" }
+priv fn plugin_state_path(name:str) -> str { "$PLUGINS_DIR/$name/state.json" }
+priv fn plugin_log_path(name:str) -> str { "$PLUGINS_DIR/$name/plugin.log" }
+priv fn plugin_slot_dir(name:str,slot:str) -> str { "$PLUGINS_DIR/$name/slots/$slot" }
+priv fn plugin_bin_path(name:str,slot:str,exe:str) -> str { "$PLUGINS_DIR/$name/slots/$slot/$exe" }
+
+priv fn is_remote_url(s:str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+priv fn remote_url_allowed(url:str) -> bool {
+    if url.starts_with("https://") {return true}
+    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]") {
+        return true
+    }
+    false
+}
+
+priv fn resolve_asset_url(index_src:str,asset_url:str) -> str {
+    if is_remote_url(asset_url) || asset_url.starts_with("file://") || asset_url.starts_with("/") {
+        return asset_url.clone()
+    }
+    if asset_url.len()>=2 && asset_url.byte(1)==58 {return asset_url.clone()}
+    let base=index_src
+    if is_remote_url(base) || base.starts_with("file://") {
+        let last_slash:u64=base.len()
+        for i in 0..base.len() {
+            if base.byte(i)==47 {last_slash=i}
+        }
+        if last_slash<base.len() {
+            let prefix=base[0..last_slash+1]
+            return "$prefix$asset_url"
+        }
+        return asset_url.clone()
+    }
+    let parent=std.path.parent(base) ?? ""
+    if parent.is_empty() {asset_url.clone()} else {std.path.join(parent,asset_url)}
+}
+
+priv fn strip_file_scheme(src:str) -> str {
+    if src.starts_with("file://") {src[7..src.len()].clone()} else {src.clone()}
+}
+
+priv fn remove_quiet(path:str) -> bool needs {std.sys.Fs} {
+    try {std.sys.Fs.remove(path)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn remove_tree_quiet(path:str) -> bool needs {std.sys.Fs} {
+    try {std.sys.Fs.remove_tree(path)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn fetch_bytes(src:str,max_bytes:u64) -> Vec<u8> needs {std.sys.Fs,std.sys.Process}
+    fails {SyncError,std.sys.IoError} {
+    if is_remote_url(src) {
+        if !remote_url_allowed(src) {
+            fail SyncError {message:"Plugin URL must use https:// (or loopback http://127.0.0.1)"}
+        }
+        std.sys.Fs.make_dir_all("$PLUGINS_DIR/.tmp")?
+        let tmp="$PLUGINS_DIR/.tmp/fetch-${std.sys.Process.pid()}.bin"
+        if std.sys.Fs.exists(tmp)? {std.sys.Fs.remove(tmp)?}
+        defer {if std.sys.Fs.exists(tmp) ?? false {let _=remove_quiet(tmp)}}
+        let curl=if std.os.windows() {"curl.exe"} else {"curl"}
+        let args=Vec.new<str>()
+        if src.starts_with("https://") {
+            args.push("--proto")
+            args.push("=https")
+            args.push("--proto-redir")
+            args.push("=https")
+        }
+        args.push("-fsSL")
+        args.push("--max-time")
+        args.push("60")
+        args.push("-o")
+        args.push(tmp.clone())
+        args.push(src.clone())
+        let (ok,msg)=run_cmd(curl,args)
+        if !ok {fail SyncError {message:"Failed to download $src: $msg"}}
+        let meta=std.sys.Fs.stat(tmp)?
+        if meta.len>max_bytes {fail SyncError {message:"Downloaded file exceeds size limit ($max_bytes bytes)"}}
+        return std.sys.Fs.read(tmp)?
+    }
+    let path=strip_file_scheme(src)
+    let meta=std.sys.Fs.stat(path)?
+    if meta.len>max_bytes {fail SyncError {message:"Local plugin file exceeds size limit ($max_bytes bytes)"}}
+    std.sys.Fs.read(path)?
+}
+
+priv fn load_plugins_config() -> PluginsConfig needs {std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    if !std.sys.Fs.exists(PLUGINS_CONFIG)? {
+        fail SyncError {message:"Plugin config not found. Run: portal plugin init <INDEX_URL_OR_PATH>"}
+    }
+    let text=std.sys.Fs.read_text(PLUGINS_CONFIG) catch {
+        std.sys.IoError {path,kind}=>fail std.sys.IoError {path,kind},
+        std.Malformed {..}=>fail SyncError {message:"Invalid UTF-8 in $PLUGINS_CONFIG"}
+    }
+    std.json.decode<PluginsConfig>(text) ?? fail SyncError {message:"Invalid JSON in $PLUGINS_CONFIG"}
+}
+
+priv fn save_plugins_config(cfg:PluginsConfig) needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
+    folder(".portal",false)?
+    let out=std.json.encode(cfg)
+    publish(PLUGINS_CONFIG,"$out\n")?
+}
+
+priv fn load_slot_state(name:str) -> SlotState needs {std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let p=plugin_state_path(name)
+    if !std.sys.Fs.exists(p)? {return empty_slot_state()}
+    let text=std.sys.Fs.read_text(p) catch {
+        std.sys.IoError {path,kind}=>fail std.sys.IoError {path,kind},
+        std.Malformed {..}=>fail SyncError {message:"Invalid UTF-8 in $p"}
+    }
+    std.json.decode<SlotState>(text) ?? fail SyncError {message:"Invalid JSON in $p"}
+}
+
+priv fn save_slot_state(name:str,st:SlotState) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(plugin_root(name))?
+    let out=std.json.encode(st)
+    publish(plugin_state_path(name),"$out\n")?
+}
+
+priv fn fetch_verified_index(cfg:PluginsConfig) -> PluginIndex needs {Box,std.sys.Fs,std.sys.Process}
+    fails {SyncError,std.sys.IoError} {
+    if cfg.index.is_empty() {fail SyncError {message:"No plugin index configured in $PLUGINS_CONFIG"}}
+    let raw=fetch_bytes(cfg.index,MAX_INDEX_BYTES)?
+    if !cfg.signing_key.is_empty() {
+        let sig_src="${cfg.index}.sig"
+        let sig_raw=fetch_bytes(sig_src,MAX_SIG_BYTES)?
+        let sig_text=(std.text.from_utf8_slice(sig_raw) ?? fail SyncError {message:"Invalid UTF-8 in plugin index signature"}).trim()
+        if !verify_index_sig(raw,sig_text,cfg.signing_key) {
+            fail SyncError {message:"Plugin index signature verification failed for ${cfg.index}"}
+        }
+    }
+    let text=std.text.from_utf8_slice(raw) ?? fail SyncError {message:"Invalid UTF-8 in plugin index"}
+    let idx=std.json.decode<PluginIndex>(text) ?? fail SyncError {message:"Invalid JSON in plugin index ${cfg.index}"}
+    if idx.version!=1 {fail SyncError {message:"Unsupported plugin index version ${idx.version}"}}
+    idx
+}
+
+priv fn find_index_entry(idx:PluginIndex,name:str) -> IndexEntry fails {SyncError} {
+    for p in idx.plugins {
+        if p.name==name {return clone_entry(p)}
+    }
+    fail SyncError {message:"Plugin '$name' not found in index"}
+}
+
+priv fn find_target_asset(entry:IndexEntry,platform:str) -> TargetAsset fails {SyncError} {
+    for t in entry.targets {
+        if t.platform==platform {return clone_target(t)}
+    }
+    fail SyncError {message:"Plugin '${entry.name}' has no target for platform '$platform'"}
+}
+
+priv fn write_executable(path:str,data:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let tmp=std.sys.AtomicFile.create(path,493)?
+    try {tmp.write_all(data)?} catch {e=>{std.sys.AtomicFile.abort(move tmp); fail e}}
+    std.sys.AtomicFile.commit(move tmp)?
+}
+
+priv fn run_self_check(bin_path:str) needs {std.sys.Process} fails {SyncError} {
+    let cmd=std.sys.command(bin_path)
+    cmd.args=["--self-check"]
+    cmd.timeout_ns=PLUGIN_CHECK_TIMEOUT_NS
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {path,kind}=>fail SyncError {message:"Plugin self-check failed to launch ($path: $kind)"}
+    }
+    if out.timed_out {fail SyncError {message:"Plugin --self-check timed out"}}
+    if out.status!=(std.sys.Exit.Code {code:0}) {
+        let detail=if !out.stderr.is_empty() {out.stderr.trim()} else {out.stdout.trim()}
+        fail SyncError {message:"Plugin --self-check failed: $detail"}
+    }
+}
+
+priv fn install_from_index(cfg:PluginsConfig,idx:PluginIndex,name:str,skip_failed:bool) -> str
+    needs {Box,std.sys.Env,std.sys.Fs,std.sys.Process} fails {SyncError,std.sys.IoError} {
+    if !valid_plugin_name(name) {fail SyncError {message:"Invalid plugin name '$name'"}}
+    let entry=find_index_entry(idx,name)?
+    let plat=host_platform()?
+    let target=find_target_asset(entry,plat)?
+    if !valid_exe_name(target.exe) {fail SyncError {message:"Unsafe plugin executable name '${target.exe}'"}}
+    if !valid_hex_len(target.sha256,64) {fail SyncError {message:"Invalid SHA-256 digest in index for '$name'"}}
+    let state=load_slot_state(name)?
+    if skip_failed && !state.failed_sha256.is_empty() && state.failed_sha256==target.sha256 {
+        return "skipped-failed name=$name version=${entry.version}"
+    }
+    if !state.active.is_empty() && state.active_version==entry.version && state.active_sha256==target.sha256 {
+        let existing=plugin_bin_path(name,state.active,state.active_exe)
+        if std.sys.Fs.exists(existing)? {
+            return "up-to-date name=$name version=${entry.version} slot=${state.active}"
+        }
+    }
+    let next_slot=other_slot(state.active)
+    let slot_dir=plugin_slot_dir(name,next_slot)
+    if std.sys.Fs.exists(slot_dir)? {std.sys.Fs.remove_tree(slot_dir)?}
+    std.sys.Fs.make_dir_all(slot_dir)?
+    let asset_url=resolve_asset_url(cfg.index,target.url)
+    let bytes=fetch_bytes(asset_url,128*1024*1024)?
+    let got_hash=sha256_hex(bytes)?
+    if got_hash!=target.sha256 {
+        let _=remove_tree_quiet(slot_dir)
+        fail SyncError {message:"SHA-256 mismatch for $name ${entry.version}: expected ${target.sha256}, got $got_hash"}
+    }
+    let bin_path=plugin_bin_path(name,next_slot,target.exe)
+    if asset_url.ends_with(".tar.gz") || asset_url.ends_with(".tgz") || asset_url.ends_with(".zip") {
+        let arc_path="$slot_dir/.archive"
+        publish(arc_path,bytes)?
+        let tar_args=if asset_url.ends_with(".zip") {
+            ["-xf",arc_path.clone(),"-C",slot_dir.clone()]
+        } else {
+            ["-xzf",arc_path.clone(),"-C",slot_dir.clone()]
+        }
+        let (ok,msg)=run_cmd("tar",tar_args)
+        let _=remove_quiet(arc_path)
+        if !ok {
+            let _=remove_tree_quiet(slot_dir)
+            fail SyncError {message:"Failed to extract archive for $name: $msg"}
+        }
+        if !std.sys.Fs.exists(bin_path)? {
+            let _=remove_tree_quiet(slot_dir)
+            fail SyncError {message:"Archive for $name did not contain expected binary '${target.exe}'"}
+        }
+        if !std.os.windows() {
+            let _=run_cmd("chmod",["755",bin_path.clone()])
+        }
+    } else {
+        write_executable(bin_path,bytes)?
+    }
+    try {run_self_check(bin_path)?} catch {
+        SyncError {message}=>{
+            let _=remove_tree_quiet(slot_dir)
+            fail SyncError {message}
+        }
+    }
+    let next_state=apply_slot_flip(state,SlotUpdate {
+        slot:next_slot.clone(),version:entry.version.clone(),
+        sha256:target.sha256.clone(),exe:target.exe.clone()
+    })
+    save_slot_state(name,next_state)?
+    "installed name=$name version=${entry.version} slot=$next_slot pending=true"
+}
+
+priv fn plugin_args(a:[str]) -> bool {
+    if a.len()<2 {return false}
+    let sub=a[1]
+    if sub=="index" || sub=="status" {return a.len()==2}
+    if sub=="init" {
+        if a.len()<3 {return false}
+        let i:u64=3
+        while i<a.len() {
+            if a[i]=="--signing-key" {
+                if i+1>=a.len() || !valid_key(a[i+1]) {return false}
+                i+=2
+            } else if a[i]=="--interval" {
+                if i+1>=a.len() {return false}
+                match parse_u64_strict(a[i+1]) {
+                    .Some(_)=>{i+=2},
+                    .None=>return false
+                }
+            } else {return false}
+        }
+        return true
+    }
+    if sub=="install" || sub=="disable" || sub=="rollback" {
+        return a.len()==3 && valid_plugin_name(a[2])
+    }
+    if sub=="update" {
+        if a.len()==2 {return true}
+        return a.len()==3 && valid_plugin_name(a[2])
+    }
+    if sub=="enable" || sub=="run" {
+        return a.len()>=3 && valid_plugin_name(a[2])
+    }
+    if sub=="sign" {
+        return a.len()==3 && !a[2].is_empty()
+    }
+    false
+}
+
+priv fn plugin_sign_cmd(index_path:str) needs {Dht,Box,std.sys.Fs,std.sys.Random,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let seed=identity()
+    if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
+    let raw=std.sys.Fs.read(index_path)?
+    let text=std.text.from_utf8_slice(raw) ?? fail SyncError {message:"Plugin index must be valid UTF-8"}
+    let _=std.json.decode<PluginIndex>(text) ?? fail SyncError {message:"Refusing to sign invalid plugin index JSON"}
+    let opts=Options {bootstrap:0}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Cannot initialize signing identity"}}
+    defer {
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+    }
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    let pk=hex(pair[0..32])
+    let sig_hex=sign_index_bytes(raw,pair)?
+    let sig_path="${index_path}.sig"
+    publish(sig_path,"$sig_hex\n")?
+    std.sys.Stdio.write_out("signed index=$index_path sig=$sig_path key=$pk\n")?
+}
+
+priv fn plugin_run_cmd(a:[str]) -> u8 needs {std.sys.Fs,std.sys.Process}
+    fails {SyncError,std.sys.IoError} {
+    let name=a[2]
+    let st=load_slot_state(name)?
+    if st.active.is_empty() || st.active_exe.is_empty() {
+        fail SyncError {message:"Plugin '$name' is not installed. Run: portal plugin install $name"}
+    }
+    let bin=plugin_bin_path(name,st.active,st.active_exe)
+    if !std.sys.Fs.exists(bin)? {
+        fail SyncError {message:"Plugin binary missing at $bin"}
+    }
+    let cmd=std.sys.command(bin)
+    for i in 3..a.len() {cmd.args.push(a[i].clone())}
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Inherit,stdout:.Inherit,stderr:.Inherit,
+        own_group:false,reset_sigpipe:true,detached:false
+    })?
+    let exit=std.sys.IoChild.wait(move child)?
+    match exit {
+        .Code {code}=>code,
+        .Signal {..}=>128,
+        .Unknown=>1
+    }
+}
+
+priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let sub=a[1]
+    if sub=="sign" {
+        plugin_sign_cmd(a[2])?
+        return 0
+    }
+    if sub=="run" {
+        return plugin_run_cmd(a)?
+    }
+    if sub=="init" {
+        let index_src=a[2].clone()
+        let signing_key=""
+        let interval:u64=DEFAULT_CHECK_INTERVAL_SEC
+        let existing_plugins=Vec.new<PluginSpec>()
+        if std.sys.Fs.exists(PLUGINS_CONFIG)? {
+            let old=load_plugins_config()?
+            signing_key=old.signing_key
+            interval=old.check_interval_sec
+            existing_plugins=old.plugins
+        }
+        let i:u64=3
+        while i<a.len() {
+            if a[i]=="--signing-key" {signing_key=a[i+1].clone(); i+=2}
+            else if a[i]=="--interval" {
+                interval=parse_u64_strict(a[i+1]) ?? DEFAULT_CHECK_INTERVAL_SEC
+                i+=2
+            } else {i+=1}
+        }
+        let cfg=PluginsConfig {index:index_src,signing_key,check_interval_sec:interval,plugins:existing_plugins}
+        save_plugins_config(cfg)?
+        let sig_label=if cfg.signing_key.is_empty() {"none"} else {cfg.signing_key[0..12]}
+        std.sys.Stdio.write_out("configured index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
+        return 0
+    }
+    if sub=="index" {
+        let cfg=load_plugins_config()?
+        let idx=fetch_verified_index(cfg)?
+        let plat=host_platform()?
+        for p in idx.plugins {
+            let has_plat=for t in p.targets {if t.platform==plat {break true}} else {false}
+            let avail=if has_plat {plat} else {"unavailable"}
+            std.sys.Stdio.write_out("${p.name} version=${p.version} target=$avail description=${p.description}\n")?
+        }
+        return 0
+    }
+    if sub=="install" {
+        let cfg=load_plugins_config()?
+        let idx=fetch_verified_index(cfg)?
+        let line=install_from_index(cfg,idx,a[2],false)?
+        std.sys.Stdio.write_out("$line\n")?
+        return 0
+    }
+    if sub=="enable" {
+        let name=a[2]
+        let cfg=load_plugins_config()?
+        let st=load_slot_state(name)?
+        if st.active.is_empty() {
+            let idx=fetch_verified_index(cfg)?
+            let line=install_from_index(cfg,idx,name,false)?
+            std.sys.Stdio.write_out("$line\n")?
+        }
+        let run_args=Vec.new<str>()
+        for i in 3..a.len() {run_args.push(a[i].clone())}
+        let found=for i in 0..cfg.plugins.len() {
+            if cfg.plugins[i].name==name {
+                cfg.plugins[i].enabled=true
+                cfg.plugins[i].autoupdate=true
+                if !run_args.is_empty() {cfg.plugins[i].args=run_args.clone()}
+                break true
+            }
+        } else {false}
+        if !found {
+            cfg.plugins.push(PluginSpec {name:name.clone(),enabled:true,autoupdate:true,args:run_args})
+        }
+        save_plugins_config(cfg)?
+        std.sys.Stdio.write_out("enabled name=$name autoupdate=true\n")?
+        return 0
+    }
+    if sub=="disable" {
+        let name=a[2]
+        let cfg=load_plugins_config()?
+        let found=for i in 0..cfg.plugins.len() {
+            if cfg.plugins[i].name==name {
+                cfg.plugins[i].enabled=false
+                break true
+            }
+        } else {false}
+        if !found {fail SyncError {message:"Plugin '$name' is not configured in $PLUGINS_CONFIG"}}
+        save_plugins_config(cfg)?
+        std.sys.Stdio.write_out("disabled name=$name\n")?
+        return 0
+    }
+    if sub=="update" {
+        let cfg=load_plugins_config()?
+        let idx=fetch_verified_index(cfg)?
+        if a.len()==3 {
+            let line=install_from_index(cfg,idx,a[2],false)?
+            std.sys.Stdio.write_out("$line\n")?
+        } else {
+            if cfg.plugins.is_empty() {
+                std.sys.Stdio.write_out("no plugins configured\n")?
+            }
+            for spec in cfg.plugins {
+                let line=install_from_index(cfg,idx,spec.name,false)?
+                std.sys.Stdio.write_out("$line\n")?
+            }
+        }
+        return 0
+    }
+    if sub=="rollback" {
+        let name=a[2]
+        let cur=load_slot_state(name)?
+        let next=apply_slot_rollback(cur,false)?
+        let bin=plugin_bin_path(name,next.active,next.active_exe)
+        if !std.sys.Fs.exists(bin)? {
+            fail SyncError {message:"Previous slot binary missing at $bin"}
+        }
+        save_slot_state(name,next)?
+        std.sys.Stdio.write_out("rolled-back name=$name active=${next.active} version=${next.active_version}\n")?
+        return 0
+    }
+    // status
+    if !std.sys.Fs.exists(PLUGINS_CONFIG)? {
+        std.sys.Stdio.write_out("unconfigured\n")?
+        return 0
+    }
+    let cfg=load_plugins_config()?
+    let sig_label=if cfg.signing_key.is_empty() {"none"} else {cfg.signing_key[0..12]}
+    std.sys.Stdio.write_out("index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
+    for spec in cfg.plugins {
+        let st=load_slot_state(spec.name)?
+        let slot=if st.active.is_empty() {"none"} else {st.active}
+        let ver=if st.active_version.is_empty() {"none"} else {st.active_version}
+        let prev=if st.prev_slot.is_empty() {"none"} else {"${st.prev_slot}:${st.prev_version}"}
+        std.sys.Stdio.write_out("plugin=${spec.name} enabled=${spec.enabled} autoupdate=${spec.autoupdate} slot=$slot version=$ver pending=${st.pending} prev=$prev\n")?
+    }
+    0
+}
+
+priv fn plugin_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random,std.sys.Stdio} {
+    try {plugin_command(a)?} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Plugin error at $path ($kind)");41}
+    }
+}
+
+// --- Live supervision + A/B auto-update & automatic rollback inside `portal watch run` ---
+
+priv fn same_args(a:[str],b:[str]) -> bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {
+        if a[i]!=b[i] {return false}
+    }
+    true
+}
+
+priv fn put_managed_child(mut mp:ManagedPlugin,move next:std.Option<std.sys.IoChild>) needs {std.sys.Process} {
+    let old=std.mem.replace(mut mp.child,move next)
+    match move old {
+        .Some(prev)=>std.sys.IoChild.abort(move prev),
+        .None=>{}
+    }
+}
+
+priv fn stop_managed_child(mut mp:ManagedPlugin) needs {std.sys.Process} {
+    put_managed_child(mut mp,.None)
+}
+
+priv fn stop_all_plugins(mut sup:PluginSupervisor) needs {std.sys.Process} {
+    while !sup.managed.is_empty() {
+        let popped=sup.managed.pop() ?? break
+        match move popped.child {
+            .Some(child)=>std.sys.IoChild.abort(move child),
+            .None=>{}
+        }
+    }
+}
+
+priv fn close_supervisor(move sup:PluginSupervisor) needs {std.sys.Process} {
+    for popped in move sup.managed {
+        match move popped.child {
+            .Some(child)=>std.sys.IoChild.abort(move child),
+            .None=>{}
+        }
+    }
+}
+
+priv fn spawn_managed(name:str,st:SlotState,args:[str],now:u64) -> std.Option<std.sys.IoChild>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let bin=plugin_bin_path(name,st.active,st.active_exe)
+    if !(std.sys.Fs.exists(bin) ?? false) {
+        std.sys.Stdio.eprintln("Plugin $name: missing binary $bin")
+        return .None
+    }
+    let log=plugin_log_path(name)
+    let cmd=std.sys.command(bin)
+    for arg in args {cmd.args.push(arg.clone())}
+    let spawned=try {
+        std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+            stdin:.Null,
+            stdout:.File {path:log.clone(),append:true},
+            stderr:.File {path:log,append:true},
+            own_group:true,reset_sigpipe:true,detached:false
+        })?
+    } catch {
+        std.sys.IoError {path,kind}=>{
+            std.sys.Stdio.eprintln("Plugin $name: spawn failed at $path ($kind)")
+            return .None
+        }
+    }
+    let _=now
+    .Some(move spawned)
+}
+
+priv fn handle_child_exit(mut mp:ManagedPlugin,now:u64) needs {std.sys.Fs,std.sys.Stdio} {
+    let st=try {load_slot_state(mp.name)?} catch {
+        SyncError {..}=>return,
+        std.sys.IoError {..}=>return
+    }
+    if st.pending && st.active==mp.slot && !st.prev_slot.is_empty() {
+        let prev_bin=plugin_bin_path(mp.name,st.prev_slot,st.prev_exe)
+        if std.sys.Fs.exists(prev_bin) ?? false {
+            let rolled=try {apply_slot_rollback(st,true)?} catch {SyncError {..}=>return}
+            let _=try {save_slot_state(mp.name,rolled)?} catch {std.sys.IoError {..}=>return}
+            std.sys.Stdio.eprintln("Plugin ${mp.name}: slot ${mp.slot} (${mp.version}) crashed before promotion; rolled back to slot ${rolled.active} (${rolled.active_version})")
+            mp.retry_at=now
+            mp.wait_ns=SECOND_NS
+            return
+        }
+    }
+    mp.retry_at=now+mp.wait_ns
+    mp.wait_ns=std.num.min(mp.wait_ns*2,15*SECOND_NS)
+}
+
+priv fn supervise_plugins(mut sup:PluginSupervisor,now:u64)
+    needs {Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    if now<sup.last_sync+PLUGIN_SYNC_NS {return}
+    sup.last_sync=now
+
+    // 1. Poll existing managed children for exit or promotion.
+    for i in 0..sup.managed.len() {
+        let taken=std.mem.replace(mut sup.managed[i].child,.None)
+        let exited=match move taken {
+            .Some(c)=>{
+                let done=match (try {c.try_wait()?} catch {std.sys.IoError {..}=>.None}) {
+                    .Some(_)=>true,
+                    .None=>false
+                }
+                if done {
+                    std.sys.IoChild.abort(move c)
+                    true
+                } else {
+                    put_managed_child(mut sup.managed[i],.Some(move c))
+                    false
+                }
+            },
+            .None=>false
+        }
+        if exited {
+            handle_child_exit(mut sup.managed[i],now)
+            continue
+        }
+        let running=match sup.managed[i].child {.Some(_)=>true,.None=>false}
+        if running && now>=sup.managed[i].started_at+PLUGIN_PROMOTE_NS {
+            let st=try {load_slot_state(sup.managed[i].name)?} catch {
+                SyncError {..}=>continue,
+                std.sys.IoError {..}=>continue
+            }
+            if st.pending && st.active==sup.managed[i].slot {
+                st.pending=false
+                st.failures=0
+                st.failed_sha256=""
+                let saved=try {save_slot_state(sup.managed[i].name,st)?;true} catch {
+                    std.sys.IoError {path,kind}=>{
+                        std.sys.Stdio.eprintln("Plugin ${sup.managed[i].name}: failed to persist promotion at $path ($kind)")
+                        false
+                    }
+                }
+                if saved {
+                    sup.managed[i].wait_ns=SECOND_NS
+                    std.sys.Stdio.eprintln("Plugin ${sup.managed[i].name}: promoted slot ${sup.managed[i].slot} (${sup.managed[i].version})")
+                }
+            }
+        }
+    }
+
+    // 2. Fast-path exit when no plugins.json exists.
+    if !(std.sys.Fs.exists(PLUGINS_CONFIG) ?? false) {
+        if !sup.managed.is_empty() {stop_all_plugins(mut sup)}
+        return
+    }
+    let cfg=try {load_plugins_config()?} catch {
+        SyncError {..}=>return,
+        std.sys.IoError {..}=>return
+    }
+
+    // 3. Periodic A/B auto-update + first-boot install of missing enabled plugins.
+    let need_boot_install=for s in cfg.plugins {
+        if !s.enabled {continue}
+        let st=try {load_slot_state(s.name)?} catch {SyncError {..}=>empty_slot_state(),std.sys.IoError {..}=>empty_slot_state()}
+        if st.active.is_empty() {break true}
+    } else {false}
+    let due_auto=cfg.check_interval_sec>0 &&
+        (sup.last_update_check==0 || now>=sup.last_update_check+cfg.check_interval_sec*SECOND_NS)
+    if !cfg.index.is_empty() && (need_boot_install || due_auto) {
+        if due_auto {sup.last_update_check=now}
+        let any_want=need_boot_install || (for s in cfg.plugins {if s.enabled && s.autoupdate {break true}} else {false})
+        if any_want {
+            let idx_opt:std.Option<PluginIndex>=try {std.Option.Some(fetch_verified_index(cfg)?)} catch {
+                SyncError {message}=>{std.sys.Stdio.eprintln("Plugin auto-update index check failed: $message");std.Option.None},
+                std.sys.IoError {..}=>std.Option.None
+            }
+            match idx_opt {
+                .Some(idx)=>{
+                    for s in cfg.plugins {
+                        if !s.enabled {continue}
+                        let st=try {load_slot_state(s.name)?} catch {SyncError {..}=>empty_slot_state(),std.sys.IoError {..}=>empty_slot_state()}
+                        if !st.active.is_empty() && (!s.autoupdate || !due_auto) {continue}
+                        let _=try {
+                            let msg=install_from_index(cfg,idx,s.name,true)?
+                            if msg.starts_with("installed ") {
+                                std.sys.Stdio.eprintln("Plugin auto-update: $msg")
+                            }
+                        } catch {
+                            SyncError {message}=>std.sys.Stdio.eprintln("Plugin auto-update ${s.name}: $message"),
+                            std.sys.IoError {path,kind}=>std.sys.Stdio.eprintln("Plugin auto-update ${s.name} I/O error at $path ($kind)")
+                        }
+                    }
+                },
+                .None=>{}
+            }
+        }
+    }
+
+    // 4. Stop any managed plugin that was removed or disabled.
+    let i:u64=0
+    while i<sup.managed.len() {
+        let want=for s in cfg.plugins {if s.name==sup.managed[i].name && s.enabled {break true}} else {false}
+        if !want {
+            let removed=sup.managed.remove(i) ?? break
+            match move removed.child {
+                .Some(child)=>std.sys.IoChild.abort(move child),
+                .None=>{}
+            }
+        } else {
+            i+=1
+        }
+    }
+
+    // 5. Reconcile enabled plugins with their active slot & desired args.
+    for s in cfg.plugins {
+        if !s.enabled || !valid_plugin_name(s.name) {continue}
+        let st=try {load_slot_state(s.name)?} catch {
+            SyncError {..}=>continue,
+            std.sys.IoError {..}=>continue
+        }
+        if st.active.is_empty() || st.active_exe.is_empty() {continue}
+        let idx_found:u64=sup.managed.len()
+        for j in 0..sup.managed.len() {
+            if sup.managed[j].name==s.name {idx_found=j; break}
+        }
+        if idx_found==sup.managed.len() {
+            sup.managed.push(ManagedPlugin {
+                name:s.name.clone(),slot:"",version:"",args:Vec.new<str>(),
+                child:.None,started_at:0,retry_at:0,wait_ns:SECOND_NS
+            })
+        }
+        let running=match sup.managed[idx_found].child {.Some(_)=>true,.None=>false}
+        let changed=sup.managed[idx_found].slot!=st.active ||
+            sup.managed[idx_found].version!=st.active_version ||
+            !same_args(sup.managed[idx_found].args,s.args)
+        if running && !changed {continue}
+        if running && changed {
+            stop_managed_child(mut sup.managed[idx_found])
+            sup.managed[idx_found].retry_at=now
+        }
+        if now<sup.managed[idx_found].retry_at {continue}
+        let child=spawn_managed(s.name,st,s.args,now)
+        let ok=match move child {
+            .Some(c)=>{
+                put_managed_child(mut sup.managed[idx_found],.Some(move c))
+                true
+            },
+            .None=>false
+        }
+        sup.managed[idx_found].slot=st.active.clone()
+        sup.managed[idx_found].version=st.active_version.clone()
+        sup.managed[idx_found].args=s.args.clone()
+        sup.managed[idx_found].started_at=now
+        if !ok {
+            sup.managed[idx_found].retry_at=now+sup.managed[idx_found].wait_ns
+            sup.managed[idx_found].wait_ns=std.num.min(sup.managed[idx_found].wait_ns*2,15*SECOND_NS)
+        }
+    }
+}

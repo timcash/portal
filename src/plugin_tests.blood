@@ -1,0 +1,144 @@
+namespace portal
+
+test "plugin: CLI argument and path validation" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert plugin_args(["plugin","init","https://example.com/plugins-index.json"])
+    assert plugin_args(["plugin","init","./index.json","--signing-key",key,"--interval","60"])
+    assert !plugin_args(["plugin","init"])
+    assert !plugin_args(["plugin","init","./index.json","--signing-key","bad"])
+    assert !plugin_args(["plugin","init","./index.json","--interval","abc"])
+    assert plugin_args(["plugin","index"])
+    assert plugin_args(["plugin","status"])
+    assert plugin_args(["plugin","install","video"])
+    assert !plugin_args(["plugin","install","../evil"])
+    assert plugin_args(["plugin","enable","video","receive","--port","9000"])
+    assert plugin_args(["plugin","disable","video"])
+    assert plugin_args(["plugin","update"])
+    assert plugin_args(["plugin","update","video"])
+    assert plugin_args(["plugin","rollback","video"])
+    assert plugin_args(["plugin","run","video","--self-check"])
+    assert plugin_args(["plugin","sign","plugins-index.json"])
+    assert !plugin_args(["plugin","unknown"])
+
+    assert valid_plugin_name("video")
+    assert valid_plugin_name("media_v2-beta")
+    assert !valid_plugin_name("")
+    assert !valid_plugin_name("-video")
+    assert !valid_plugin_name("Video")
+    assert !valid_plugin_name("a/b")
+
+    assert valid_exe_name("portal-media")
+    assert valid_exe_name("portal-media.exe")
+    assert !valid_exe_name("")
+    assert !valid_exe_name("..")
+    assert !valid_exe_name("../portal-media")
+    assert !valid_exe_name("sub/portal-media")
+    assert !valid_exe_name("sub\\portal-media.exe")
+}
+
+test "plugin: URL policy and relative asset resolution" {
+    assert remote_url_allowed("https://github.com/timcash/portal/releases/latest/download/plugins-index.json")
+    assert remote_url_allowed("http://127.0.0.1:8788/plugins-index.json")
+    assert remote_url_allowed("http://localhost:8788/plugins-index.json")
+    assert !remote_url_allowed("http://example.com/plugins-index.json")
+
+    assert resolve_asset_url("https://example.com/rel/plugins-index.json","portal-media")==
+        "https://example.com/rel/portal-media"
+    assert resolve_asset_url("/tmp/reg/plugins-index.json","bin/portal-media")==
+        "/tmp/reg/bin/portal-media"
+    assert resolve_asset_url("/tmp/reg/plugins-index.json","https://cdn.example.com/v1/portal-media")==
+        "https://cdn.example.com/v1/portal-media"
+}
+
+test "plugin: native SHA-256 and Ed25519 index signing reject tampering" {
+    provide {Dht,Box} {
+        assert sha256_hex([])?==
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_hex(std.bytes.of_str("abc"))?==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let opts=Options {bootstrap:0}
+        opts.seed[0]=42
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,opts)
+        assert d!=0
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let pair:[u8;96]=[0;96]
+        Dht.keys(d,mut pair)
+        defer Dht.wipe(mut pair)
+        let pk=hex(pair[0..32])
+
+        let idx=PluginIndex {
+            version:1,
+            published_at:"2027-01-01T00:00:00Z",
+            plugins:[IndexEntry {
+                name:"video",
+                version:"1.0.0",
+                description:"Portal QUIC live video",
+                targets:[TargetAsset {
+                    platform:"macos-arm64",
+                    url:"portal-media",
+                    sha256:"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    exe:"portal-media"
+                }]
+            }]
+        }
+        let raw=std.json.encode(idx)
+        let sig=sign_index_bytes(std.bytes.of_str(raw),pair)?
+        assert verify_index_sig(std.bytes.of_str(raw),sig,pk)
+        assert !verify_index_sig(std.bytes.of_str("$raw "),sig,pk)
+        let wrong_key="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        assert !verify_index_sig(std.bytes.of_str(raw),sig,wrong_key)
+
+        let decoded=std.json.decode<PluginIndex>(raw)?
+        assert decoded==idx
+    }
+}
+
+test "plugin: A/B slot flip, automatic crash rollback, and manual rollback" {
+    let s0=empty_slot_state()
+    assert other_slot(s0.active)=="a"
+
+    let s1=apply_slot_flip(s0,SlotUpdate {
+        slot:"a",version:"1.0.0",
+        sha256:"1111111111111111111111111111111111111111111111111111111111111111",
+        exe:"portal-media"
+    })
+    assert s1.active=="a"
+    assert s1.active_version=="1.0.0"
+    assert s1.pending
+    assert s1.prev_slot==""
+    assert other_slot(s1.active)=="b"
+
+    let s2=apply_slot_flip(s1,SlotUpdate {
+        slot:"b",version:"1.1.0-bad",
+        sha256:"2222222222222222222222222222222222222222222222222222222222222222",
+        exe:"portal-media"
+    })
+    assert s2.active=="b"
+    assert s2.prev_slot=="a"
+    assert s2.prev_version=="1.0.0"
+    assert s2.pending
+
+    // Crash before promotion rolls back to slot a and remembers failed_sha256
+    let rolled=apply_slot_rollback(s2,true)?
+    assert rolled.active=="a"
+    assert rolled.active_version=="1.0.0"
+    assert !rolled.pending
+    assert rolled.prev_slot=="b"
+    assert rolled.failed_sha256=="2222222222222222222222222222222222222222222222222222222222222222"
+
+    // JSON roundtrip preserves every field
+    let encoded=std.json.encode(rolled)
+    let roundtrip=std.json.decode<SlotState>(encoded)?
+    assert roundtrip==rolled
+
+    // Manual rollback clears failed_sha256
+    let manual=apply_slot_rollback(rolled,false)?
+    assert manual.active=="b"
+    assert manual.failed_sha256==""
+}

@@ -1,0 +1,273 @@
+'use strict';
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const PORTAL = path.join(ROOT, process.platform === 'win32' ? 'portal.exe' : 'portal');
+const MEDIA = path.join(ROOT, process.platform === 'win32' ? 'portal-media.exe' : 'portal-media');
+
+function hostPlatform() {
+    const p = process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux';
+    const a = process.arch === 'arm64' ? 'arm64' : 'x64';
+    return `${p}-${a}`;
+}
+
+function sha256File(filePath) {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function runPortal(cwd, args, expectFail = false) {
+    return new Promise((resolve, reject) => {
+        execFile(PORTAL, args, { cwd, encoding: 'utf8' }, (err, stdout, stderr) => {
+            if (err) {
+                if (expectFail) return resolve(`${stdout || ''}${stderr || ''}`);
+                return reject(new Error(`portal ${args.join(' ')} failed (${err.code}):\nstdout: ${stdout}\nstderr: ${stderr}`));
+            }
+            if (expectFail) return reject(new Error(`Expected failure for: portal ${args.join(' ')}, got: ${stdout}`));
+            resolve(stdout);
+        });
+    });
+}
+
+async function waitUntil(desc, fn, timeoutMs = 15000, stepMs = 150) {
+    const end = Date.now() + timeoutMs;
+    let last = '';
+    while (Date.now() < end) {
+        try {
+            const val = await fn();
+            if (val) return val;
+        } catch (err) {
+            last = err.message;
+        }
+        await new Promise((r) => setTimeout(r, stepMs));
+    }
+    throw new Error(`Timed out waiting for: ${desc}${last ? ` (${last})` : ''}`);
+}
+
+function makeWorkerScript(version, crashAfterMs = 0) {
+    // Portable POSIX shell worker that supports --self-check and heartbeats its
+    // version & PID into the marker file passed as $1.
+    if (crashAfterMs > 0) {
+        return `#!/bin/sh
+if [ "\${1:-}" = "--self-check" ]; then
+    echo "OK worker ${version} self-check"
+    exit 0
+fi
+MARKER="\${1:-/dev/null}"
+echo "${version}:$$:crashing" > "$MARKER"
+sleep 0.2
+exit 42
+`;
+    }
+    return `#!/bin/sh
+if [ "\${1:-}" = "--self-check" ]; then
+    echo "OK worker ${version} self-check"
+    exit 0
+fi
+MARKER="\${1:-/dev/null}"
+trap 'exit 0' TERM INT
+while true; do
+    echo "${version}:$$" > "$MARKER"
+    sleep 0.2
+done
+`;
+}
+
+async function main() {
+    assert(fs.existsSync(PORTAL), `Missing ${PORTAL}`);
+    assert(fs.existsSync(MEDIA), `Missing ${MEDIA} (run ./portal-dev media-build first)`);
+    const plat = hostPlatform();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-plugin-test-'));
+    const regDir = path.join(tmp, 'registry');
+    const signerDir = path.join(tmp, 'signer');
+    const nodeDir = path.join(tmp, 'node');
+    fs.mkdirSync(regDir, { recursive: true });
+    fs.mkdirSync(signerDir, { recursive: true });
+    fs.mkdirSync(nodeDir, { recursive: true });
+
+    let server;
+    try {
+        // Prepare registry assets: real portal-media + worker v1.0.0, v1.1.0, v1.2.0-broken
+        const mediaDst = path.join(regDir, path.basename(MEDIA));
+        fs.copyFileSync(MEDIA, mediaDst);
+        const mediaHash = sha256File(mediaDst);
+
+        const w1 = path.join(regDir, 'worker-1.0.0');
+        const w2 = path.join(regDir, 'worker-1.1.0');
+        const w3 = path.join(regDir, 'worker-1.2.0-broken');
+        fs.writeFileSync(w1, makeWorkerScript('1.0.0', 0), { mode: 0o755 });
+        fs.writeFileSync(w2, makeWorkerScript('1.1.0', 0), { mode: 0o755 });
+        fs.writeFileSync(w3, makeWorkerScript('1.2.0-broken', 200), { mode: 0o755 });
+
+        const indexPath = path.join(regDir, 'plugins-index.json');
+        async function publishIndex(workerVer, workerFile, overrideMediaHash = mediaHash, overrideMediaVer = '1.0.0', sign = true) {
+            const idx = {
+                version: 1,
+                published_at: new Date().toISOString(),
+                plugins: [
+                    {
+                        name: 'video',
+                        version: overrideMediaVer,
+                        description: 'End-to-end QUIC live video streaming',
+                        targets: [{
+                            platform: plat,
+                            url: path.basename(mediaDst),
+                            sha256: overrideMediaHash,
+                            exe: path.basename(MEDIA),
+                        }],
+                    },
+                    {
+                        name: 'worker',
+                        version: workerVer,
+                        description: 'Supervised test worker plugin',
+                        targets: [{
+                            platform: plat,
+                            url: path.basename(workerFile),
+                            sha256: sha256File(workerFile),
+                            exe: 'worker',
+                        }],
+                    },
+                ],
+            };
+            fs.writeFileSync(indexPath, JSON.stringify(idx, null, 2) + '\n');
+            if (sign) {
+                const signed = await runPortal(signerDir, ['plugin', 'sign', indexPath]);
+                const m = signed.match(/key=([0-9a-f]{64})/);
+                assert(m, `Expected signing key in output: ${signed}`);
+                return m[1];
+            }
+            return '';
+        }
+
+        const signingKey = await publishIndex('1.0.0', w1);
+
+        // Serve registry over loopback HTTP
+        server = http.createServer((req, res) => {
+            const rel = (req.url || '/').replace(/^\/+/, '');
+            const full = path.join(regDir, path.basename(rel));
+            if (!fs.existsSync(full)) {
+                res.statusCode = 404;
+                res.end('not found');
+                return;
+            }
+            res.statusCode = 200;
+            fs.createReadStream(full).pipe(res);
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const { port } = server.address();
+        const indexUrl = `http://127.0.0.1:${port}/plugins-index.json`;
+
+        // Act 1: Init room + signed plugin config + install real QUIC video plugin
+        await runPortal(nodeDir, ['init']);
+        const initOut = await runPortal(nodeDir, ['plugin', 'init', indexUrl, '--signing-key', signingKey, '--interval', '2']);
+        assert(initOut.includes('configured index='), initOut);
+
+        const idxOut = await runPortal(nodeDir, ['plugin', 'index']);
+        assert(idxOut.includes(`video version=1.0.0 target=${plat}`), idxOut);
+        assert(idxOut.includes(`worker version=1.0.0 target=${plat}`), idxOut);
+
+        const vidInstall = await runPortal(nodeDir, ['plugin', 'install', 'video']);
+        assert(vidInstall.includes('installed name=video version=1.0.0 slot=a'), vidInstall);
+
+        const vidCheck = await runPortal(nodeDir, ['plugin', 'run', 'video', '--self-check']);
+        assert(vidCheck.includes('OK portal-media port='), vidCheck);
+        console.log('PASS Act 1: signed index + real QUIC video plugin installed & --self-check verified');
+
+        // Act 2: Enable worker + live supervision under `portal watch start` + promotion
+        const marker = path.join(tmp, 'worker.marker');
+        const enOut = await runPortal(nodeDir, ['plugin', 'enable', 'worker', marker]);
+        assert(enOut.includes('enabled name=worker'), enOut);
+
+        await runPortal(nodeDir, ['watch', 'start']);
+        const seenV1 = await waitUntil('worker 1.0.0 running', () => {
+            if (!fs.existsSync(marker)) return null;
+            const s = fs.readFileSync(marker, 'utf8').trim();
+            return s.startsWith('1.0.0:') ? s : null;
+        });
+        const pidV1 = Number(seenV1.split(':')[1]);
+        assert(pidV1 > 0);
+
+        await waitUntil('worker 1.0.0 promoted (pending=false)', async () => {
+            const st = await runPortal(nodeDir, ['plugin', 'status']);
+            return st.includes('plugin=worker enabled=true autoupdate=true slot=a version=1.0.0 pending=false');
+        }, 12000);
+        console.log(`PASS Act 2: live supervision running (pid=${pidV1}) and promoted slot a`);
+
+        // Act 3: Publish v1.1.0 -> automatic A/B update (a -> b) while watch is running
+        await publishIndex('1.1.0', w2);
+        const seenV2 = await waitUntil('worker auto-updated to 1.1.0', () => {
+            const s = fs.readFileSync(marker, 'utf8').trim();
+            return s.startsWith('1.1.0:') ? s : null;
+        }, 12000);
+        const pidV2 = Number(seenV2.split(':')[1]);
+        assert.notEqual(pidV2, pidV1, 'Expected new child PID after A/B swap');
+
+        await waitUntil('worker 1.1.0 promoted on slot b', async () => {
+            const st = await runPortal(nodeDir, ['plugin', 'status']);
+            return st.includes('plugin=worker enabled=true autoupdate=true slot=b version=1.1.0 pending=false prev=a:1.0.0');
+        }, 12000);
+        console.log(`PASS Act 3: automatic A/B update a->b (1.0.0 -> 1.1.0, pid=${pidV2}) and promoted`);
+
+        // Act 4: Publish broken v1.2.0-broken -> auto-update to slot a -> early crash -> automatic rollback to slot b (1.1.0)
+        await publishIndex('1.2.0-broken', w3);
+        await waitUntil('worker rolled back automatically to 1.1.0 on slot b with failed_sha256 recorded', () => {
+            const stPath = path.join(nodeDir, '.portal', 'plugins', 'worker', 'state.json');
+            if (!fs.existsSync(stPath)) return false;
+            const st = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+            return st.active === 'b' && st.active_version === '1.1.0' && st.pending === false && st.failed_sha256 === sha256File(w3);
+        }, 15000);
+
+        const seenBack = await waitUntil('worker 1.1.0 alive again after rollback', () => {
+            const s = fs.readFileSync(marker, 'utf8').trim();
+            return s.startsWith('1.1.0:') ? s : null;
+        }, 8000);
+        const pidBack = Number(seenBack.split(':')[1]);
+        // Wait past one more auto-update interval (2.5s) to prove failed_sha256 prevents oscillation
+        await new Promise((r) => setTimeout(r, 2500));
+        const afterWait = fs.readFileSync(marker, 'utf8').trim();
+        assert.equal(afterWait, `1.1.0:${pidBack}`, `Expected stable 1.1.0 PID after rollback, got ${afterWait}`);
+        console.log(`PASS Act 4: broken v1.2.0-broken auto-rolled back to slot b (1.1.0, pid=${pidBack}) without crash-loop`);
+
+        // Act 5: Security gates — tampered signature & bad SHA-256 rejected without touching active slot
+        fs.appendFileSync(indexPath, ' '); // Tamper without re-signing
+        const sigErr = await runPortal(nodeDir, ['plugin', 'index'], true);
+        assert(sigErr.includes('signature verification failed'), `Expected signature error, got: ${sigErr}`);
+
+        const badHash = '0'.repeat(64);
+        await publishIndex('1.1.0', w2, badHash, '2.0.0', true);
+        const hashErr = await runPortal(nodeDir, ['plugin', 'update', 'video'], true);
+        assert(hashErr.includes('SHA-256 mismatch'), `Expected SHA-256 error, got: ${hashErr}`);
+        const vidState = JSON.parse(fs.readFileSync(path.join(nodeDir, '.portal', 'plugins', 'video', 'state.json'), 'utf8'));
+        assert.equal(vidState.active, 'a');
+        assert.equal(vidState.active_version, '1.0.0');
+        console.log('PASS Act 5: tampered index signature and SHA-256 mismatch rejected; active slot untouched');
+
+        // Act 6: Disable plugin + stop watch cleanly
+        await runPortal(nodeDir, ['plugin', 'disable', 'worker']);
+        await waitUntil('worker process stopped after disable', () => {
+            try {
+                process.kill(pidBack, 0);
+                return false;
+            } catch {
+                return true;
+            }
+        }, 8000);
+        await runPortal(nodeDir, ['watch', 'stop']);
+        console.log('PASS Act 6: plugin disabled cleanly and watch worker stopped');
+        console.log('PASS plugin-test (all 6 acts)');
+    } finally {
+        try { await runPortal(nodeDir, ['watch', 'stop'], true); } catch {}
+        if (server) server.close();
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});

@@ -1,0 +1,416 @@
+namespace agent
+
+// Portal Agent Plugin (`portal-agent`):
+// Cross-platform pure-Blood plugin modeled after `dialtone-agent`.
+// Launches `agy`, `claude`, `codex`, or `grok` locally or dispatches runs
+// across peers over Portal's signed multiwriter KV + rolling feeds.
+// Never reads, stores, or logs API keys — wraps CLIs via `auth exec <svc> --`.
+
+priv const PLUGIN_NAME:str="agent"
+priv const PLUGIN_VERSION:str="0.1.0"
+priv const PLUGIN_RUNTIME:str="blood"
+priv const TASK_SCHEMA:str="portal.agent.task.v1"
+priv const REQ_SCHEMA:str="portal.agent.req.v1"
+priv const NODE_SCHEMA:str="portal.agent.node.v1"
+priv const LOG_FEED:str="agent_logs"
+priv const DEFAULT_RETAIN_SEC:u64=3600
+priv const MAX_KV_JSON:u64=3400
+priv const MAX_RECENT_LINES:u64=12
+priv const MAX_LINE_LEN:u64=180
+
+@derive(std.Json,std.Eq)
+priv struct InjectedMsg {
+    id:str,
+    at:u64,
+    message:str,
+    delivered:bool,
+    delivery:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct AgentTask {
+    schema:str,
+    run_id:str,
+    node:str,
+    status:str,
+    provider:str,
+    cli:str,
+    model:str,
+    effort:str,
+    keys:Vec<str>,
+    workdir:str,
+    prompt:str,
+    system_prompt:str,
+    started_at:u64,
+    updated_at:u64,
+    ended_at:u64,
+    exit_code:i64,
+    has_exit:bool,
+    session_log:str,
+    recent_output:Vec<str>,
+    injected:Vec<InjectedMsg>
+}
+
+@derive(std.Json,std.Eq)
+priv struct AgentRequest {
+    schema:str,
+    run_id:str,
+    target_node:str,
+    from_node:str,
+    cli:str,
+    prompt:str,
+    system_prompt:str,
+    model:str,
+    effort:str,
+    keys:Vec<str>,
+    workdir:str,
+    created_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct AgentNodeInfo {
+    schema:str,
+    host:str,
+    os:str,
+    arch:str,
+    clis:Vec<str>,
+    has_auth:bool,
+    updated_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct AgentLogEntry {
+    run_id:str,
+    node:str,
+    ts:u64,
+    text:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct DoctorReport {
+    plugin:str,
+    version:str,
+    runtime:str,
+    host:str,
+    os:str,
+    arch:str,
+    portal_bin:str,
+    portal_ok:bool,
+    available_clis:Vec<str>,
+    has_auth:bool,
+    leaked_secret_vars:Vec<str>,
+    ok:bool
+}
+
+@derive(std.Json,std.Eq)
+priv struct StatusSummary {
+    plugin:str,
+    version:str,
+    runtime:str,
+    node:str,
+    os:str,
+    arch:str,
+    running:u64,
+    total:u64,
+    tasks:Vec<AgentTask>
+}
+
+priv fn is_supported_cli(cli:str) -> bool {
+    cli=="agy" || cli=="claude" || cli=="codex" || cli=="grok"
+}
+
+priv fn provider_for_cli(cli:str) -> str {
+    if cli=="agy" {return "google"}
+    if cli=="claude" {return "anthropic"}
+    if cli=="codex" {return "openai"}
+    if cli=="grok" {return "x"}
+    "unknown"
+}
+
+priv fn default_keys_for_cli(cli:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    if cli=="claude" {out.push("anthropic")}
+    else if cli=="codex" {out.push("openai")}
+    else if cli=="grok" {out.push("grok")}
+    out
+}
+
+priv fn default_model_for_cli(cli:str) -> str {
+    if cli=="agy" {return "gemini-4-neon-high"}
+    ""
+}
+
+priv fn default_effort_for_cli(cli:str) -> str {
+    if cli=="agy" {return "high"}
+    "default"
+}
+
+priv fn parse_keys_flag(raw:str,cli:str,has_flag:bool) -> Vec<str> {
+    if !has_flag {return default_keys_for_cli(cli)}
+    let trimmed=raw.trim()
+    let out=Vec.new<str>()
+    if trimmed.is_empty() || trimmed=="none" || trimmed=="off" {return out}
+    for part in split_char(trimmed,44) {
+        let p=part.trim()
+        if !p.is_empty() && p!="none" {out.push(p.clone())}
+    }
+    out
+}
+
+priv struct LaunchSpec {
+    cli:str,
+    prompt:str,
+    system_prompt:str,
+    model:str,
+    effort:str,
+    keys:Vec<str>,
+    workdir:str
+}
+
+// Construct exact final argv matching `dialtone-agent` provider defaults and
+// ordered `auth exec <service> --` wrapping without ever reading secret values.
+priv fn build_agent_argv(spec:LaunchSpec) -> Vec<str> {
+    let cli=spec.cli
+    let prompt=spec.prompt
+    let system_prompt=spec.system_prompt
+    let model=spec.model
+    let effort=spec.effort
+    let keys=spec.keys
+    let argv=Vec.new<str>()
+    for svc in keys {
+        let s=svc.trim()
+        if s.is_empty() || s=="none" {continue}
+        argv.push("auth")
+        argv.push("exec")
+        argv.push(s.clone())
+        argv.push("--")
+    }
+    let eff_model=if model.is_empty() {default_model_for_cli(cli)} else {model.clone()}
+    let eff_effort=if effort.is_empty() {default_effort_for_cli(cli)} else {effort.clone()}
+    let combined_prompt=if !system_prompt.is_empty() && cli!="claude" {
+        "System instructions:\n$system_prompt\n\nUser request:\n$prompt"
+    } else {
+        prompt.clone()
+    }
+
+    argv.push(cli.clone())
+    if cli=="agy" {
+        argv.push("--dangerously-skip-permissions")
+        if !eff_model.is_empty() {
+            argv.push("--model")
+            argv.push(eff_model)
+        }
+        if !eff_effort.is_empty() && eff_effort!="default" {
+            argv.push("--effort")
+            argv.push(eff_effort)
+        }
+        argv.push("--print")
+        argv.push(combined_prompt)
+    } else if cli=="claude" {
+        argv.push("--dangerously-skip-permissions")
+        argv.push("--permission-mode")
+        argv.push("bypassPermissions")
+        if !eff_model.is_empty() {
+            argv.push("--model")
+            argv.push(eff_model)
+        }
+        if !system_prompt.is_empty() {
+            argv.push("--append-system-prompt")
+            argv.push(system_prompt.clone())
+        }
+        argv.push("--print")
+        argv.push(prompt.clone())
+    } else if cli=="codex" {
+        argv.push("exec")
+        argv.push("--dangerously-bypass-approvals-and-sandbox")
+        argv.push("--skip-git-repo-check")
+        if !eff_model.is_empty() {
+            argv.push("--model")
+            argv.push(eff_model)
+        }
+        argv.push(combined_prompt)
+    } else if cli=="grok" {
+        argv.push("--always-approve")
+        argv.push("--permission-mode")
+        argv.push("bypassPermissions")
+        argv.push("--sandbox")
+        argv.push("off")
+        if !eff_model.is_empty() {
+            argv.push("--model")
+            argv.push(eff_model)
+        }
+        argv.push("--single")
+        argv.push(combined_prompt)
+    }
+    argv
+}
+
+priv fn sanitize_name(s:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(s.trim()) {
+        if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95 || ch==46 {
+            b.push_byte(ch)
+        } else if ch>=65 && ch<=90 {
+            b.push_byte(ch+32)
+        } else if ch==32 {
+            b.push_byte(45)
+        }
+    }
+    let out=b.to_str() ?? ""
+    if out.is_empty() {"host"} else if out.len()>48 {out[0..48].clone()} else {out}
+}
+
+priv fn trunc_str(s:str,max_bytes:u64) -> str {
+    if s.len()<=max_bytes {return s.clone()}
+    let end=s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+priv fn clean_control(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c==10 || c==13 || c==9 {b.push_byte(32)}
+        else if c>=32 && c!=127 && !(c>=128 && c<=159) {b.push_str(std.text.from_scalar(c))}
+    }
+    b.to_str() ?? ""
+}
+
+priv fn split_lines(text:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==10 {
+            let end=if i>start && bs[i-1]==13 {i-1} else {i}
+            out.push(text[start..end].clone())
+            start=i+1
+        }
+    }
+    if start<bs.len() {
+        let end=if bs[bs.len()-1]==13 {bs.len()-1} else {bs.len()}
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn split_char(text:str,sep:u8) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==sep {
+            out.push(text[start..i].clone())
+            start=i+1
+        }
+    }
+    out.push(text[start..bs.len()].clone())
+    out
+}
+
+priv fn parse_u64_digits(s:str) -> u64 {
+    let t=s.trim()
+    if t.is_empty() {return 0}
+    let v:u64=0
+    for ch in std.bytes.of_str(t) {
+        if ch>=48 && ch<=57 {v=v*10+(ch-48).to_u64()}
+        else {break}
+    }
+    v
+}
+
+priv fn find_substr(hay:str,needle:str,from:u64) -> std.Option<u64> {
+    let pos=hay.find_from(needle,from) ?? return .None
+    .Some(pos)
+}
+
+priv fn task_status_rank(s:str) -> u64 {
+    if s=="completed" || s=="failed" {return 3}
+    if s=="running" {return 2}
+    if s=="queued" {return 1}
+    0
+}
+
+priv fn prefer_task(candidate:AgentTask,existing:AgentTask) -> bool {
+    if candidate.updated_at!=existing.updated_at {return candidate.updated_at>existing.updated_at}
+    let cr=task_status_rank(candidate.status)
+    let er=task_status_rank(existing.status)
+    if cr!=er {return cr>er}
+    candidate.injected.len()>existing.injected.len()
+}
+priv fn clone_injected(m:InjectedMsg) -> InjectedMsg {
+    InjectedMsg {id:m.id.clone(),at:m.at,message:m.message.clone(),delivered:m.delivered,delivery:m.delivery.clone()}
+}
+
+priv fn clone_task(t:AgentTask) -> AgentTask {
+    let ks=Vec.new<str>()
+    for k in t.keys {ks.push(k.clone())}
+    let ro=Vec.new<str>()
+    for l in t.recent_output {ro.push(l.clone())}
+    let inj=Vec.new<InjectedMsg>()
+    for m in t.injected {inj.push(clone_injected(m))}
+    AgentTask {
+        schema:t.schema.clone(),run_id:t.run_id.clone(),node:t.node.clone(),status:t.status.clone(),
+        provider:t.provider.clone(),cli:t.cli.clone(),model:t.model.clone(),effort:t.effort.clone(),
+        keys:ks,workdir:t.workdir.clone(),prompt:t.prompt.clone(),system_prompt:t.system_prompt.clone(),
+        started_at:t.started_at,updated_at:t.updated_at,ended_at:t.ended_at,
+        exit_code:t.exit_code,has_exit:t.has_exit,session_log:t.session_log.clone(),
+        recent_output:ro,injected:inj
+    }
+}
+
+// Keep replicated KV task JSON strictly under Portal's 4096-byte KV transaction cap.
+priv fn compact_task_for_kv(t:AgentTask) -> AgentTask {
+    let c=clone_task(t)
+    c.prompt=trunc_str(clean_control(c.prompt),500)
+    c.system_prompt=trunc_str(clean_control(c.system_prompt),300)
+    let kept_out=Vec.new<str>()
+    let start=if c.recent_output.len()>MAX_RECENT_LINES {c.recent_output.len()-MAX_RECENT_LINES} else {0}
+    for i in start..c.recent_output.len() {
+        kept_out.push(trunc_str(clean_control(c.recent_output[i]),MAX_LINE_LEN))
+    }
+    c.recent_output=kept_out
+    let kept_inj=Vec.new<InjectedMsg>()
+    let istart=if c.injected.len()>8 {c.injected.len()-8} else {0}
+    for i in istart..c.injected.len() {
+        let m=c.injected[i]
+        kept_inj.push(InjectedMsg {
+            id:m.id.clone(),at:m.at,message:trunc_str(clean_control(m.message),200),
+            delivered:m.delivered,delivery:m.delivery.clone()
+        })
+    }
+    c.injected=kept_inj
+    if std.json.encode(c).len()>MAX_KV_JSON {
+        c.recent_output=Vec.new<str>()
+        c.system_prompt=trunc_str(c.system_prompt,120)
+    }
+    c
+}
+
+priv fn unix_now() -> u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<=0 {0} else {(ns/1000000000).to_u64()}
+}
+
+priv fn new_run_id() -> str needs {std.sys.Clock,std.sys.Random} {
+    let ts=unix_now()
+    let rand=std.sys.Random.bytes(4) ?? [0,0,0,0]
+    let hex=std.bytes.Bytes.new()
+    for b in rand {hex.push_hex(b.to_u64(),2,.Lower)}
+    let suffix=hex.to_str() ?? "00000000"
+    "a-${ts}-${suffix}"
+}
+
+priv fn leaked_secret_vars() -> Vec<str> needs {std.sys.Env} {
+    let names:[str;7]=[
+        "OPENAI_API_KEY","ANTHROPIC_API_KEY","XAI_API_KEY","GROK_API_KEY",
+        "GEMINI_API_KEY","GOOGLE_API_KEY","CLAUDE_API_KEY"
+    ]
+    let found=Vec.new<str>()
+    for n in names {
+        match std.sys.Env.var(n) {
+            .Some(v)=>{if !v.trim().is_empty() {found.push(n.clone())}},
+            .None=>{}
+        }
+    }
+    found
+}

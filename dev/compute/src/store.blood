@@ -1,0 +1,216 @@
+namespace compute
+
+// Portal KV transport & OS host probing helpers for `portal-compute`.
+
+priv const CMD_TIMEOUT_NS:u64=20000000000
+
+priv fn host_os_label() -> str {
+    if std.os.macos() {"macos"}
+    else if std.os.linux() {"linux"}
+    else if std.os.windows() {"windows"}
+    else {"unknown"}
+}
+
+priv fn host_arch_label() -> str needs {std.sys.Env} {
+    match std.os.host_arch() {
+        .Some(.Aarch64)=>"arm64",
+        .Some(.X86_64)=>"x64",
+        .None=>if std.os.windows() {"x64"} else {"unknown"}
+    }
+}
+
+priv fn run_cmd(prog:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    let cmd=std.sys.command(prog)
+    cmd.timeout_ns=CMD_TIMEOUT_NS
+    for a in args {cmd.args.push(a.clone())}
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {..}=>return (false,"")
+    }
+    let ok=out.status==(std.sys.Exit.Code {code:0}) && !out.timed_out
+    (ok,out.stdout)
+}
+
+priv fn detect_hostname() -> str needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_NODE") {
+        .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("COMPUTERNAME") {
+            .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+            .None=>{}
+        }
+    }
+    let (ok,out)=run_cmd("hostname",["-s"])
+    if ok && !out.trim().is_empty() {return sanitize_name(out)}
+    let (ok2,out2)=run_cmd("hostname",[])
+    if ok2 && !out2.trim().is_empty() {return sanitize_name(out2)}
+    "host"
+}
+
+priv fn detect_cores() -> u64 needs {std.sys.Env,std.sys.Process} {
+    if std.os.windows() {
+        match std.sys.Env.var("NUMBER_OF_PROCESSORS") {
+            .Some(v)=>{let n=parse_u64_digits(v); if n>0 {return n}},
+            .None=>{}
+        }
+        return 4
+    }
+    if std.os.macos() {
+        let (ok,out)=run_cmd("sysctl",["-n","hw.ncpu"])
+        if ok {let n=parse_u64_digits(out); if n>0 {return n}}
+        return 4
+    }
+    let (ok,out)=run_cmd("nproc",[])
+    if ok {let n=parse_u64_digits(out); if n>0 {return n}}
+    2
+}
+
+priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if !explicit.is_empty() {return explicit.clone()}
+    match std.sys.Env.var("PORTAL_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    if !std.os.windows() {
+        match std.sys.Env.var("HOME") {
+            .Some(h)=>{
+                let local="$h/.local/bin/portal"
+                if std.sys.Fs.exists(local) ?? false {return local}
+            },
+            .None=>{}
+        }
+    } else {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d)=>{
+                let p="$d\\Programs\\Portal\\bin\\portal.exe"
+                if std.sys.Fs.exists(p) ?? false {return p}
+            },
+            .None=>{}
+        }
+    }
+    exe
+}
+
+priv fn portal_kv_put(portal_bin:str,key:str,val:str) -> bool needs {std.sys.Process} {
+    let (ok,_)=run_cmd(portal_bin,["put",key.clone(),val.clone()])
+    ok
+}
+
+priv fn portal_kv_ls(portal_bin:str,prefix:str) -> Vec<(str,str)> needs {std.sys.Process} {
+    let rows=Vec.new<(str,str)>()
+    let (ok,out)=run_cmd(portal_bin,["ls",prefix.clone()])
+    if !ok {return rows}
+    for line in split_lines(out) {
+        if line.is_empty() {continue}
+        let tab=find_substr(line,"\t",0) ?? continue
+        rows.push((line[0..tab].clone(),line[tab+1..line.len()].clone()))
+    }
+    rows
+}
+
+priv fn publish_compute_node(portal_bin:str,host:str,cores:u64) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let node=ComputeNode {
+        schema:NODE_SCHEMA,host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        cores,updated_at:unix_now()
+    }
+    portal_kv_put(portal_bin,"compute/node/$host",std.json.encode(node))
+}
+
+priv fn load_compute_nodes(portal_bin:str) -> Vec<ComputeNode> needs {std.sys.Process} {
+    let out=Vec.new<ComputeNode>()
+    for r in portal_kv_ls(portal_bin,"compute/node/") {
+        let (_,v)=r
+        let parsed:std.Option<ComputeNode>=try {std.Option.Some(std.json.decode<ComputeNode>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(n)=>out.push(n),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ComputeNode,b:ComputeNode) -> Ordering => std.text.cmp(a.host,b.host) }
+    out
+}
+
+priv fn load_compute_jobs(portal_bin:str) -> Vec<ComputeJob> needs {std.sys.Process} {
+    let out=Vec.new<ComputeJob>()
+    for r in portal_kv_ls(portal_bin,"compute/job/") {
+        let (_,v)=r
+        let parsed:std.Option<ComputeJob>=try {std.Option.Some(std.json.decode<ComputeJob>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(j)=>out.push(j),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ComputeJob,b:ComputeJob) -> Ordering =>
+        if a.created_at!=b.created_at {b.created_at.cmp(a.created_at)}
+        else {std.text.cmp(b.job_id,a.job_id)}
+    }
+    out
+}
+
+priv fn load_all_shards(portal_bin:str) -> Vec<ComputeShard> needs {std.sys.Process} {
+    let out=Vec.new<ComputeShard>()
+    for r in portal_kv_ls(portal_bin,"compute/shard/") {
+        let (_,v)=r
+        let parsed:std.Option<ComputeShard>=try {std.Option.Some(std.json.decode<ComputeShard>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(s)=>out.push(s),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ComputeShard,b:ComputeShard) -> Ordering =>
+        if a.created_at!=b.created_at {a.created_at.cmp(b.created_at)}
+        else {a.idx.cmp(b.idx)}
+    }
+    out
+}
+
+priv fn load_results_for(portal_bin:str,job_id:str) -> Vec<ComputeResult> needs {std.sys.Process} {
+    let prefix=if job_id.is_empty() {"compute/res/"} else {"compute/res/$job_id/"}
+    let out=Vec.new<ComputeResult>()
+    for r in portal_kv_ls(portal_bin,prefix) {
+        let (_,v)=r
+        let parsed:std.Option<ComputeResult>=try {std.Option.Some(std.json.decode<ComputeResult>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(res)=>out.push(res),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ComputeResult,b:ComputeResult) -> Ordering => a.idx.cmp(b.idx) }
+    out
+}
+
+priv fn execute_shard(portal_bin:str,host:str,shard:ComputeShard) -> ComputeResult
+    needs {std.sys.Clock,std.sys.Process} {
+    let t0=std.sys.Clock.now()
+    let out=run_kernel(shard.kind,shard.start,shard.end,shard.seed)
+    let elapsed_ns=std.sys.Clock.now()-t0
+    let elapsed_ms=if elapsed_ns<1000000 {1} else {elapsed_ns/1000000}
+    let ops_per_sec=if elapsed_ms>0 {out.count*1000/elapsed_ms} else {out.count}
+    let res=ComputeResult {
+        schema:RES_SCHEMA,
+        job_id:shard.job_id.clone(),
+        idx:shard.idx,
+        node:host.clone(),
+        kind:shard.kind.clone(),
+        status:"done",
+        value:out.value,
+        count:out.count,
+        checksum:out.checksum,
+        elapsed_ms,
+        ops_per_sec,
+        completed_at:unix_now()
+    }
+    let _=portal_kv_put(portal_bin,"compute/res/${shard.job_id}/${shard.idx}",std.json.encode(res))
+    res
+}

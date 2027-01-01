@@ -1,0 +1,84 @@
+namespace agent
+
+test "agent: provider defaults and auth exec key wrapping" {
+    assert is_supported_cli("agy")
+    assert is_supported_cli("claude")
+    assert is_supported_cli("codex")
+    assert is_supported_cli("grok")
+    assert !is_supported_cli("unknown")
+
+    assert provider_for_cli("agy")=="google"
+    assert provider_for_cli("claude")=="anthropic"
+    assert provider_for_cli("codex")=="openai"
+    assert provider_for_cli("grok")=="x"
+
+    // agy defaults: no auth wrapper, gemini-4-neon-high, high effort
+    let agy_keys=parse_keys_flag("","agy",false)
+    assert agy_keys.is_empty()
+    let agy=build_agent_argv(LaunchSpec {cli:"agy",prompt:"reply ok",system_prompt:"",model:"",effort:"",keys:agy_keys,workdir:""})
+    assert agy[0]=="agy"
+    assert agy[1]=="--dangerously-skip-permissions"
+    assert agy[2]=="--model"
+    assert agy[3]=="gemini-4-neon-high"
+    assert agy[4]=="--effort"
+    assert agy[5]=="high"
+    assert agy[6]=="--print"
+    assert agy[7]=="reply ok"
+
+    // claude defaults: auth exec anthropic --, --append-system-prompt
+    let cl_keys=parse_keys_flag("","claude",false)
+    let cl=build_agent_argv(LaunchSpec {cli:"claude",prompt:"fix tests",system_prompt:"keep it small",model:"claude-opus-4-6",effort:"",keys:cl_keys,workdir:""})
+    assert cl[0]=="auth"
+    assert cl[1]=="exec"
+    assert cl[2]=="anthropic"
+    assert cl[3]=="--"
+    assert cl[4]=="claude"
+    assert cl.contains("--append-system-prompt")
+    assert cl.contains("keep it small")
+
+    // codex with nested keys: auth exec openai -- auth exec grok -- codex exec ...
+    let cx_keys=parse_keys_flag("openai,grok","codex",true)
+    let cx=build_agent_argv(LaunchSpec {cli:"codex",prompt:"run check",system_prompt:"",model:"gpt-5",effort:"",keys:cx_keys,workdir:""})
+    assert cx[0]=="auth"
+    assert cx[2]=="openai"
+    assert cx[4]=="auth"
+    assert cx[6]=="grok"
+    assert cx[8]=="codex"
+    assert cx[9]=="exec"
+
+    // grok with --keys none disables auth exec wrapper
+    let gk_keys=parse_keys_flag("none","grok",true)
+    assert gk_keys.is_empty()
+    let gk=build_agent_argv(LaunchSpec {cli:"grok",prompt:"hello",system_prompt:"",model:"",effort:"",keys:gk_keys,workdir:""})
+    assert gk[0]=="grok"
+    assert gk.contains("--single")
+}
+
+test "agent: task JSON roundtrip and KV compaction stays under 4KB" {
+    let big_lines=Vec.new<str>()
+    for i in 0..30 {
+        big_lines.push("line $i: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    }
+    let t=AgentTask {
+        schema:TASK_SCHEMA,run_id:"a-1800000000-deadbeef",node:"build-1",status:"completed",
+        provider:"openai",cli:"codex",model:"gpt-5",effort:"default",keys:["openai"],
+        workdir:"/tmp/work",prompt:"verify builds",system_prompt:"be concise",
+        started_at:1800000000,updated_at:1800000010,ended_at:1800000010,
+        exit_code:0,has_exit:true,session_log:".portal/agent/logs/a-1800000000-deadbeef.log",
+        recent_output:big_lines,injected:Vec.new<InjectedMsg>()
+    }
+    let compact=compact_task_for_kv(t)
+    let enc=std.json.encode(compact)
+    assert enc.len()<=MAX_KV_JSON
+    let dec=std.json.decode<AgentTask>(enc)?
+    assert dec.run_id==t.run_id
+    assert dec.node=="build-1"
+    assert dec.status=="completed"
+    assert dec.recent_output.len()<=MAX_RECENT_LINES
+
+    // Same-second status progression: completed always beats queued
+    let q=clone_task(t)
+    q.status="queued"
+    assert prefer_task(t,q)
+    assert !prefer_task(q,t)
+}

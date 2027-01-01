@@ -1,0 +1,367 @@
+namespace compute
+
+// CLI entrypoint for `portal-compute` (distributed compute plugin for Portal).
+
+priv fn write_stdout(s:[u8]) needs {std.sys.Stdio} {
+    let _=try {std.sys.Stdio.write_out(s)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn usage() -> str {
+    "usage: portal-compute --self-check
+       portal-compute worker [--host <name>] [--interval SEC] [--once] [--portal <bin>]
+       portal-compute nodes [--json] [--portal <bin>]
+       portal-compute submit [--kind primes|pi|hash] [--max N] [--shards K] [--nodes host1,host2|all]
+                             [--host <name>] [--wait] [--timeout SEC] [--json] [--portal <bin>]
+       portal-compute status [<job-id|last>] [--json] [--portal <bin>]
+       portal-compute jobs [--json] [--portal <bin>]
+       portal-compute bench [--kind primes|pi|hash] [--max N]
+       portal-compute version
+"
+}
+
+priv fn pad_right(s:str,w:u64) -> str {
+    if s.len()>=w {return s[0..s.floor_char_boundary(w)].clone()}
+    let b=std.bytes.Bytes.with_capacity(w)
+    b.push_str(s)
+    for _ in 0..(w-s.len()) {b.push_byte(32)}
+    b.to_str() ?? s
+}
+
+priv fn cmd_self_check() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let p=kernel_primes(2,100000)
+    if p.value!=9592 {
+        std.sys.Stdio.eprintln("FAIL portal-compute prime self-check expected 9592 got ${p.value}")
+        return 1
+    }
+    let host=detect_hostname()
+    let cores=detect_cores()
+    write_stdout("OK portal-compute host=$host platform=${host_os_label()}-${host_arch_label()} cores=$cores primes_100k=${p.value}\n")
+    0
+}
+
+priv fn cmd_bench(args:[str]) -> u8 needs {std.sys.Clock,std.sys.Stdio} {
+    let kind="primes"
+    let max_n:u64=20000000
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--kind" && i+1<args.len() {kind=args[i+1].clone(); i+=2}
+        else if (args[i]=="--max" || args[i]=="--samples") && i+1<args.len() {max_n=parse_u64_digits(args[i+1]); i+=2}
+        else {std.sys.Stdio.eprintln("portal-compute bench: unknown flag ${args[i]}"); return 2}
+    }
+    if !is_supported_kind(kind) {
+        std.sys.Stdio.eprintln("Unsupported --kind '$kind' (use primes, pi, or hash)")
+        return 2
+    }
+    let start:u64=if kind=="primes" {2} else {0}
+    let t0=std.sys.Clock.now()
+    let out=run_kernel(kind,start,max_n,42)
+    let ms=(std.sys.Clock.now()-t0)/1000000
+    let eff_ms=if ms==0 {1} else {ms}
+    let rate=out.count*1000/eff_ms
+    let extra=if kind=="pi" {" pi=${format_pi_6(out.value,out.count)}"} else {""}
+    write_stdout("BENCH kind=$kind range=$start..$max_n value=${out.value}$extra elapsed_ms=$eff_ms ops_per_sec=$rate checksum=${out.checksum}\n")
+    0
+}
+
+priv fn cmd_nodes(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-compute nodes: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let nodes=load_compute_nodes(pbin)
+    if as_json {
+        write_stdout("${std.json.encode(nodes)}\n")
+        return 0
+    }
+    if nodes.is_empty() {
+        write_stdout("No compute workers registered yet. Run: portal-compute worker\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("HOST",16)} ${pad_right("PLATFORM",14)} ${pad_right("CORES",7)} UPDATED_AT\n")
+    for n in nodes {
+        out.push_str("${pad_right(n.host,16)} ${pad_right("${n.os}/${n.arch}",14)} ${pad_right("${n.cores}",7)} ${n.updated_at}\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let host_override=""
+    let portal_override=""
+    let interval:u64=2
+    let once=false
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--interval" && i+1<args.len() {
+            let v=parse_u64_digits(args[i+1])
+            interval=if v<1 {1} else if v>30 {30} else {v}
+            i+=2
+        }
+        else if args[i]=="--once" {once=true; i+=1}
+        else {std.sys.Stdio.eprintln("portal-compute worker: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let cores=detect_cores()
+    let last_hb:u64=0
+    let done_local=Set.new<str>()
+    write_stdout("portal-compute worker host=$host cores=$cores interval=${interval}s once=$once\n")
+    while true {
+        let now=unix_now()
+        if last_hb==0 || now>=last_hb+30 {
+            let _=publish_compute_node(pbin,host,cores)
+            last_hb=now
+        }
+        let shards=load_all_shards(pbin)
+        let existing_res=load_results_for(pbin,"")
+        for r in existing_res {done_local.insert("${r.job_id}/${r.idx}")}
+        for sh in shards {
+            if sh.target_node!=host {continue}
+            let key="${sh.job_id}/${sh.idx}"
+            if done_local.contains(key) {continue}
+            let res=execute_shard(pbin,host,sh)
+            done_local.insert(key)
+            write_stdout("SHARD_DONE job=${res.job_id} idx=${res.idx} node=$host kind=${res.kind} value=${res.value} elapsed_ms=${res.elapsed_ms} ops_per_sec=${res.ops_per_sec}\n")
+        }
+        if once {break}
+        std.time.sleep(std.time.seconds(interval.to_i64()))
+    }
+    0
+}
+
+@derive(std.Json,std.Eq)
+priv struct JobSummary {
+    job:ComputeJob,
+    completed:u64,
+    total_value:u64,
+    total_count:u64,
+    combined_checksum:u64,
+    pi_estimate:str,
+    results:Vec<ComputeResult>
+}
+
+priv fn render_job_summary(move job:ComputeJob,move results:Vec<ComputeResult>,as_json:bool) needs {std.sys.Stdio} {
+    let total_val:u64=0
+    let total_cnt:u64=0
+    let comb_chk:u64=0
+    for r in results {
+        total_val+=r.value
+        total_cnt+=r.count
+        comb_chk=comb_chk^r.checksum
+    }
+    let pi_est=if job.kind=="pi" {format_pi_6(total_val,total_cnt)} else {""}
+    if as_json {
+        let sum=JobSummary {
+            job,completed:results.len(),total_value:total_val,total_count:total_cnt,
+            combined_checksum:comb_chk,pi_estimate:pi_est,results
+        }
+        write_stdout("${std.json.encode(sum)}\n")
+        return
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("JOB ${job.job_id}  kind=${job.kind}  range=${job.total_start}..${job.total_end}  progress=${results.len()}/${job.shards}\n")
+    out.push_str("  AGGREGATE: value=$total_val  items=$total_cnt  checksum=$comb_chk")
+    if !pi_est.is_empty() {out.push_str("  pi=$pi_est")}
+    out.push_str("\n")
+    out.push_str("  ${pad_right("SHARD",7)} ${pad_right("NODE",16)} ${pad_right("VALUE",14)} ${pad_right("ELAPSED",10)} OPS/SEC\n")
+    for r in results {
+        out.push_str("  ${pad_right("#${r.idx}",7)} ${pad_right(r.node,16)} ${pad_right("${r.value}",14)} ${pad_right("${r.elapsed_ms}ms",10)} ${r.ops_per_sec}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_submit(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let kind="primes"
+    let max_n:u64=0
+    let shards_req:u64=0
+    let nodes_flag="all"
+    let host_override=""
+    let portal_override=""
+    let wait_done=false
+    let timeout_sec:u64=90
+    let as_json=false
+
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--kind" && i+1<args.len() {kind=args[i+1].clone(); i+=2}
+        else if (f=="--max" || f=="--samples") && i+1<args.len() {max_n=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--shards" && i+1<args.len() {shards_req=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--nodes" && i+1<args.len() {nodes_flag=args[i+1].clone(); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--timeout" && i+1<args.len() {timeout_sec=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--wait" {wait_done=true; i+=1}
+        else if f=="--json" {as_json=true; i+=1}
+        else {std.sys.Stdio.eprintln("portal-compute submit: unknown flag $f"); return 2}
+    }
+    if !is_supported_kind(kind) {
+        std.sys.Stdio.eprintln("Unsupported --kind '$kind' (use primes, pi, or hash)")
+        return 2
+    }
+    if max_n==0 {
+        max_n=if kind=="primes" {40000000} else if kind=="pi" {80000000} else {80000000}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let submitter=if host_override.is_empty() {detect_hostname()} else {host_override}
+
+    let targets=Vec.new<str>()
+    if nodes_flag=="all" {
+        let reg=load_compute_nodes(pbin)
+        for n in reg {targets.push(n.host.clone())}
+    } else {
+        for part in split_char(nodes_flag,44) {
+            let clean=sanitize_name(part)
+            if !clean.is_empty() {targets.push(clean)}
+        }
+    }
+    if targets.is_empty() {
+        std.sys.Stdio.eprintln("No target compute nodes found. Start `portal-compute worker` on nodes or pass --nodes host1,host2.")
+        return 1
+    }
+
+    let num_shards=if shards_req>0 {shards_req} else {targets.len()}
+    let total_start:u64=if kind=="primes" {2} else {0}
+    let total_end=if max_n<=total_start {total_start+1000} else {max_n}
+    let span=total_end-total_start
+    let job_id=new_job_id()
+    let now=unix_now()
+
+    let job=ComputeJob {
+        schema:JOB_SCHEMA,job_id:job_id.clone(),kind:kind.clone(),
+        total_start,total_end,shards:num_shards,submitter:submitter.clone(),
+        created_at:now,nodes:targets.clone()
+    }
+    if !portal_kv_put(pbin,"compute/job/$job_id",std.json.encode(job)) {
+        std.sys.Stdio.eprintln("Failed to write job record to Portal KV via $pbin")
+        return 1
+    }
+
+    // Publish shard assignments (distributed round-robin across every target node!)
+    for idx in 0..num_shards {
+        let s=total_start+(span*idx)/num_shards
+        let e=total_start+(span*(idx+1))/num_shards
+        let target=targets[idx%targets.len()].clone()
+        let sh=ComputeShard {
+            schema:SHARD_SCHEMA,job_id:job_id.clone(),idx,total_shards:num_shards,
+            target_node:target,kind:kind.clone(),start:s,end:e,seed:now+idx,created_at:now
+        }
+        if !portal_kv_put(pbin,"compute/shard/$job_id/$idx",std.json.encode(sh)) {
+            std.sys.Stdio.eprintln("Failed to publish shard $idx to Portal KV")
+            return 1
+        }
+    }
+
+    if !wait_done {
+        write_stdout("SUBMITTED job_id=$job_id kind=$kind range=$total_start..$total_end shards=$num_shards nodes=${std.text.join(targets,",")}\n")
+        return 0
+    }
+
+    let deadline=unix_now()+timeout_sec
+    let results=Vec.new<ComputeResult>()
+    while true {
+        results=load_results_for(pbin,job_id)
+        if results.len()>=num_shards {break}
+        if unix_now()>=deadline {break}
+        std.time.sleep(std.time.millis(300))
+    }
+    let done_count=results.len()
+    render_job_summary(move job,move results,as_json)
+    if done_count>=num_shards {0} else {1}
+}
+
+priv fn cmd_status(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let target="last"
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if !args[i].starts_with("-") {target=args[i].clone(); i+=1}
+        else {std.sys.Stdio.eprintln("portal-compute status: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let jobs=load_compute_jobs(pbin)
+    if jobs.is_empty() {
+        std.sys.Stdio.eprintln("No compute jobs found in this room.")
+        return 1
+    }
+    let picked_idx:u64=jobs.len()
+    if target=="last" {picked_idx=0}
+    else {
+        for j in 0..jobs.len() {
+            if jobs[j].job_id==target || jobs[j].job_id.starts_with(target) {picked_idx=j; break}
+        }
+    }
+    if picked_idx>=jobs.len() {
+        std.sys.Stdio.eprintln("Compute job '$target' not found.")
+        return 1
+    }
+    let job=jobs[picked_idx]
+    let res=load_results_for(pbin,job.job_id)
+    let job_copy=ComputeJob {
+        schema:job.schema.clone(),job_id:job.job_id.clone(),kind:job.kind.clone(),
+        total_start:job.total_start,total_end:job.total_end,shards:job.shards,
+        submitter:job.submitter.clone(),created_at:job.created_at,nodes:job.nodes.clone()
+    }
+    render_job_summary(move job_copy,move res,as_json)
+    0
+}
+
+priv fn cmd_jobs(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-compute jobs: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let jobs=load_compute_jobs(pbin)
+    if as_json {
+        write_stdout("${std.json.encode(jobs)}\n")
+        return 0
+    }
+    if jobs.is_empty() {
+        write_stdout("No compute jobs recorded yet.\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("JOB_ID",20)} ${pad_right("KIND",8)} ${pad_right("SHARDS",8)} ${pad_right("DONE",8)} RANGE\n")
+    for j in jobs {
+        let done=load_results_for(pbin,j.job_id).len()
+        out.push_str("${pad_right(j.job_id,20)} ${pad_right(j.kind,8)} ${pad_right("${j.shards}",8)} ${pad_right("$done/${j.shards}",8)} ${j.total_start}..${j.total_end}\n")
+    }
+    write_stdout(out)
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.is_empty() {return cmd_worker([])}
+        let sub=a[0]
+        if sub=="-h" || sub=="--help" || sub=="help" {write_stdout(usage()); return 0}
+        if sub=="version" || sub=="--version" || sub=="-V" {write_stdout("portal-compute $PLUGIN_VERSION\n"); return 0}
+        if sub=="--self-check" {return cmd_self_check()}
+        let rest=a.view_of()[1..a.len()]
+        if sub=="bench" {return cmd_bench(rest)}
+        if sub=="nodes" {return cmd_nodes(rest)}
+        if sub=="worker" {return cmd_worker(rest)}
+        if sub=="submit" {return cmd_submit(rest)}
+        if sub=="status" {return cmd_status(rest)}
+        if sub=="jobs" {return cmd_jobs(rest)}
+        std.sys.Stdio.eprintln("portal-compute: unknown command '$sub'. See portal-compute --help")
+        2
+    }
+}

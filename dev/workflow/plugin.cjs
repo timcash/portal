@@ -259,7 +259,67 @@ async function main() {
         }, 8000);
         await runPortal(nodeDir, ['watch', 'stop']);
         console.log('PASS Act 6: plugin disabled cleanly and watch worker stopped');
-        console.log('PASS plugin-test (all 6 acts)');
+
+        // Act 7: Zero-config-file Mesh-KV driven live A/B swap across 2 real peers!
+        // Peer A configures plugins/index + plugins/desired/worker purely in Portal KV.
+        // Peer B has NO .portal/plugins.json at all, replicates via watch, installs v1.0.0
+        // into slot a, promotes a, then auto-swaps a->b when signed v1.1.0 is published!
+        const peerA = path.join(tmp, 'mesh-a');
+        const peerB = path.join(tmp, 'mesh-b');
+        const markerB = path.join(tmp, 'mesh-b-worker.txt');
+        fs.mkdirSync(peerA, { recursive: true });
+        fs.mkdirSync(peerB, { recursive: true });
+
+        await publishIndex('1.0.0', w1);
+        await runPortal(peerA, ['init']);
+        const pkA = (await runPortal(peerA, ['id'])).trim();
+        const pkB = (await runPortal(peerB, ['id'])).trim();
+        await runPortal(peerA, ['invite', pkB]);
+        await runPortal(peerB, ['join', pkA]);
+
+        // Write desired plugin config ONLY to Portal Autobase KV on peerA
+        await runPortal(peerA, ['plugin', 'mesh-init', indexUrl, '--signing-key', signingKey, '--interval', '2']);
+        await runPortal(peerA, ['plugin', 'mesh-enable', 'worker', markerB]);
+        assert(!fs.existsSync(path.join(peerB, '.portal', 'plugins.json')), 'Peer B must have zero local plugins.json');
+
+        await runPortal(peerA, ['watch', 'start']);
+        await runPortal(peerB, ['watch', 'start']);
+
+        try {
+            const seenB1 = await waitUntil('Peer B auto-installed & launched v1.0.0 purely from mesh KV', () => {
+                if (!fs.existsSync(markerB)) return null;
+                const s = fs.readFileSync(markerB, 'utf8').trim();
+                return s.startsWith('1.0.0:') ? s : null;
+            }, 25000);
+            const pidB1 = Number(seenB1.split(':')[1]);
+
+            await waitUntil('Peer B promoted v1.0.0 on slot a (source=mesh-kv)', async () => {
+                const st = await runPortal(peerB, ['plugin', 'status']);
+                return st.includes('source=mesh-kv') &&
+                    st.includes('plugin=worker enabled=true autoupdate=true slot=a version=1.0.0 pending=false prev=none');
+            }, 12000);
+            assert(!fs.existsSync(path.join(peerB, '.portal', 'plugins.json')), 'Still zero local plugins.json on Peer B');
+
+            // Now publish signed v1.1.0 -> Peer B automatically A/B swaps a -> b purely from mesh KV!
+            await publishIndex('1.1.0', w2);
+            const seenB2 = await waitUntil('Peer B auto A/B swapped to v1.1.0', () => {
+                const s = fs.readFileSync(markerB, 'utf8').trim();
+                return s.startsWith('1.1.0:') ? s : null;
+            }, 15000);
+            const pidB2 = Number(seenB2.split(':')[1]);
+            assert.notEqual(pidB2, pidB1, 'Expected new worker PID after mesh-KV A/B swap');
+
+            await waitUntil('Peer B promoted v1.1.0 on slot b with prev=a:1.0.0', async () => {
+                const st = await runPortal(peerB, ['plugin', 'status']);
+                return st.includes('source=mesh-kv') &&
+                    st.includes('plugin=worker enabled=true autoupdate=true slot=b version=1.1.0 pending=false prev=a:1.0.0');
+            }, 12000);
+            console.log(`PASS Act 7: zero-config-file mesh-KV driven live A/B swap on Peer B (a:1.0.0 pid=${pidB1} -> b:1.1.0 pid=${pidB2})`);
+            console.log('PASS plugin-test (all 7 acts)');
+        } finally {
+            try { await runPortal(peerA, ['watch', 'stop'], true); } catch {}
+            try { await runPortal(peerB, ['watch', 'stop'], true); } catch {}
+        }
     } finally {
         try { await runPortal(nodeDir, ['watch', 'stop'], true); } catch {}
         if (server) server.close();

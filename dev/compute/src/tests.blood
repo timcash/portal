@@ -1,0 +1,36 @@
+namespace compute
+
+test "compute: segmented prime sieve matches exact pi(N) across shards" {
+    // Known exact prime counts: pi(1000)=168, pi(100000)=9592, pi(1000000)=78498
+    assert kernel_primes(2,1000).value==168
+    let full=kernel_primes(2,100000)
+    assert full.value==9592
+
+    // Splitting [2, 100000) into 7 arbitrary shards must produce the EXACT same count & XOR checksum!
+    let sum:u64=0
+    let chk:u64=0
+    let span:u64=99998
+    for i in 0..7 {
+        let s=2+(span*i)/7
+        let e=2+(span*(i+1))/7
+        let part=kernel_primes(s,e)
+        sum+=part.value
+        chk=chk^part.checksum
+    }
+    assert sum==full.value
+    assert chk==full.checksum
+}
+
+test "compute: monte carlo pi and hash kernels are deterministic" {
+    let pi1=kernel_pi(0,500000,12345)
+    let pi2=kernel_pi(0,500000,12345)
+    assert pi1.value==pi2.value
+    assert pi1.checksum==pi2.checksum
+    let est=format_pi_6(pi1.value,pi1.count)
+    assert est.starts_with("3.13") || est.starts_with("3.14") || est.starts_with("3.15")
+
+    let h1=kernel_hash(0,50000,99)
+    let h2=kernel_hash(0,50000,99)
+    assert h1.checksum==h2.checksum
+    assert h1.count==50000
+}

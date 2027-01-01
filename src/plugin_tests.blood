@@ -142,3 +142,53 @@ test "plugin: A/B slot flip, automatic crash rollback, and manual rollback" {
     assert manual.active=="b"
     assert manual.failed_sha256==""
 }
+
+test "plugin: mesh KV config overlay works without local config file and preserves local signing_key" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let pinned="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert plugin_args(["plugin","mesh-init","https://example.com/index.json","--signing-key",key.clone(),"--interval","15"])
+    assert plugin_args(["plugin","mesh-enable","compute","worker","--interval","2"])
+    assert plugin_args(["plugin","mesh-disable","compute"])
+    assert !plugin_args(["plugin","mesh-enable","BAD_NAME"])
+
+    provide {Dht,Box} {
+        let opts=Options {bootstrap:0}
+        opts.seed[0]=42
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,opts)
+        assert d!=0
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let pair:[u8;96]=[0;96]
+        Dht.keys(d,mut pair)
+        defer Dht.wipe(mut pair)
+        let owner=hex(pair[0..32])
+        let room=empty_room(owner)
+
+        let mi=MeshPluginIndex {index:"https://mesh.example/index.json",signing_key:key.clone(),check_interval_sec:10}
+        let spec=PluginSpec {name:"compute",enabled:true,autoupdate:true,args:["worker"]}
+        let _=append_record(["put",PLUGINS_KV_INDEX,std.json.encode(mi)],pair,mut room)?
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}compute",std.json.encode(spec)],pair,mut room)?
+
+        // Case 1: Zero local plugins.json -> fully driven by mesh KV
+        let (eff,used_kv)=merge_mesh_plugins_config(empty_plugins_config(),room)
+        assert used_kv
+        assert eff.index=="https://mesh.example/index.json"
+        assert eff.signing_key==key
+        assert eff.check_interval_sec==10
+        assert eff.plugins.len()==1
+        assert eff.plugins[0].name=="compute"
+        assert eff.plugins[0].enabled
+
+        // Case 2: Local file pinned signing_key -> KV cannot override pinned key
+        let local=PluginsConfig {index:"",signing_key:pinned.clone(),check_interval_sec:300,plugins:Vec.new<PluginSpec>()}
+        let (eff2,used_kv2)=merge_mesh_plugins_config(local,room)
+        assert used_kv2
+        assert eff2.signing_key==pinned
+        assert eff2.index=="https://mesh.example/index.json"
+        assert eff2.plugins.len()==1
+    }
+}

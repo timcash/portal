@@ -1,0 +1,394 @@
+namespace agent
+
+// Storage, process execution, CLI probing, and Portal mesh replication helpers.
+// State lives locally under `.portal/agent/` and replicates across the mesh via
+// Portal Autobase KV (`agent/node/*`, `agent/task/*`, `agent/req/*`, `agent/inject/*`)
+// plus Portal rolling feeds (`agent_logs`).
+
+priv const AGENT_DIR:str=".portal/agent"
+priv const TASKS_DIR:str=".portal/agent/tasks"
+priv const LOGS_DIR:str=".portal/agent/logs"
+priv const CMD_TIMEOUT_NS:u64=15000000000
+priv const AGENT_TIMEOUT_NS:u64=600000000000
+
+priv fn host_os_label() -> str {
+    if std.os.macos() {"macos"}
+    else if std.os.linux() {"linux"}
+    else if std.os.windows() {"windows"}
+    else {"unknown"}
+}
+
+priv fn host_arch_label() -> str needs {std.sys.Env} {
+    match std.os.host_arch() {
+        .Some(.Aarch64)=>"arm64",
+        .Some(.X86_64)=>"x64",
+        .None=>if std.os.windows() {"x64"} else {"unknown"}
+    }
+}
+
+priv fn run_cmd(prog:str,args:[str],cwd:str,timeout_ns:u64) -> (bool,i64,str,str) needs {std.sys.Process} {
+    let cmd=std.sys.command(prog)
+    cmd.timeout_ns=timeout_ns
+    if !cwd.is_empty() {cmd.cwd=cwd.clone()}
+    for a in args {cmd.args.push(a.clone())}
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {..}=>return (false,-1,"","failed to spawn $prog")
+    }
+    let code:i64=match out.status {
+        .Code {code}=>code.to_i64(),
+        _=>-1
+    }
+    let ok=(code==0) && !out.timed_out
+    (ok,code,out.stdout,out.stderr)
+}
+
+priv fn detect_hostname() -> str needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_NODE") {
+        .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("COMPUTERNAME") {
+            .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+            .None=>{}
+        }
+    }
+    let (ok,_,out,_)=run_cmd("hostname",["-s"],"",CMD_TIMEOUT_NS)
+    if ok && !out.trim().is_empty() {return sanitize_name(out)}
+    let (ok2,_,out2,_)=run_cmd("hostname",[],"",CMD_TIMEOUT_NS)
+    if ok2 && !out2.trim().is_empty() {return sanitize_name(out2)}
+    "host"
+}
+
+priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if !explicit.is_empty() {return explicit.clone()}
+    match std.sys.Env.var("PORTAL_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    if !std.os.windows() {
+        match std.sys.Env.var("HOME") {
+            .Some(h)=>{
+                let local="$h/.local/bin/portal"
+                if std.sys.Fs.exists(local) ?? false {return local}
+            },
+            .None=>{}
+        }
+    } else {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d)=>{
+                let p="$d\\Programs\\Portal\\bin\\portal.exe"
+                if std.sys.Fs.exists(p) ?? false {return p}
+            },
+            .None=>{}
+        }
+    }
+    exe
+}
+
+priv fn has_cli(bin:str) -> bool needs {std.sys.Process} {
+    if std.os.windows() {
+        let (ok,_,out,_)=run_cmd("where.exe",[bin.clone()],"",CMD_TIMEOUT_NS)
+        return ok && !out.trim().is_empty()
+    }
+    let (ok,_,out,_)=run_cmd("/bin/sh",["-c","command -v $bin >/dev/null 2>&1 && echo ok"],"",CMD_TIMEOUT_NS)
+    ok && out.contains("ok")
+}
+
+priv fn discover_clis() -> (Vec<str>,bool) needs {std.sys.Process} {
+    let clis=Vec.new<str>()
+    let check:[str;4]=["agy","claude","codex","grok"]
+    for c in check {
+        if has_cli(c) {clis.push(c.clone())}
+    }
+    let auth_ok=has_cli("auth")
+    (clis,auth_ok)
+}
+
+priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    let (ok,_,out,_)=run_cmd(portal_bin,args,"",CMD_TIMEOUT_NS)
+    (ok,out)
+}
+
+priv fn portal_kv_put(portal_bin:str,key:str,value:str) -> bool needs {std.sys.Process} {
+    let (ok,_)=run_portal(portal_bin,["put",key.clone(),value.clone()])
+    ok
+}
+
+priv fn portal_kv_ls(portal_bin:str,prefix:str) -> Vec<(str,str)> needs {std.sys.Process} {
+    let rows=Vec.new<(str,str)>()
+    let (ok,out)=run_portal(portal_bin,["ls",prefix.clone()])
+    if !ok {return rows}
+    for line in split_lines(out) {
+        if line.is_empty() {continue}
+        let tab=find_substr(line,"\t",0) ?? continue
+        let k=line[0..tab].clone()
+        let v=line[tab+1..line.len()].clone()
+        rows.push((k,v))
+    }
+    rows
+}
+
+priv fn ensure_agent_dirs() needs {std.sys.Fs} {
+    let _=try {std.sys.Fs.make_dir_all(TASKS_DIR)?;true} catch {std.sys.IoError {..}=>false}
+    let _=try {std.sys.Fs.make_dir_all(LOGS_DIR)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn task_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.json" }
+priv fn log_file_path(run_id:str) -> str { "$LOGS_DIR/$run_id.log" }
+priv fn inbox_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.inbox.jsonl" }
+
+priv fn save_local_task(t:AgentTask) needs {std.sys.Fs} {
+    ensure_agent_dirs()
+    let text="${std.json.encode(t)}\n"
+    let _=try {std.sys.write_text(task_file_path(t.run_id),text)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn save_task_everywhere(portal_bin:str,t:AgentTask) needs {std.sys.Fs,std.sys.Process} {
+    save_local_task(t)
+    let compact=compact_task_for_kv(t)
+    let _=portal_kv_put(portal_bin,"agent/task/${t.run_id}",std.json.encode(compact))
+}
+
+priv fn read_text_opt(path:str) -> std.Option<str> needs {std.sys.Fs} {
+    try {std.Option.Some(std.sys.Fs.read_text(path)?)} catch {
+        std.sys.IoError {..}=>std.Option.None,
+        std.Malformed {..}=>std.Option.None
+    }
+}
+
+priv fn append_local_log(run_id:str,node:str,text:str) needs {std.sys.Fs,std.sys.Clock} {
+    ensure_agent_dirs()
+    let p=log_file_path(run_id)
+    let existing=read_text_opt(p) ?? ""
+    let ts=unix_now()
+    let next=if existing.is_empty() {"[$ts $node] $text\n"} else {"$existing[$ts $node] $text\n"}
+    let _=try {std.sys.write_text(p,next)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn publish_log_line(portal_bin:str,entry:AgentLogEntry) needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let clean=trunc_str(clean_control(entry.text),320)
+    if clean.is_empty() {return}
+    append_local_log(entry.run_id,entry.node,clean)
+    let payload=AgentLogEntry {run_id:entry.run_id.clone(),node:entry.node.clone(),ts:entry.ts,text:clean}
+    let _=run_portal(portal_bin,["feed","append",LOG_FEED,std.json.encode(payload),"--retain","$DEFAULT_RETAIN_SEC"])
+}
+
+priv fn load_all_tasks(portal_bin:str) -> Vec<AgentTask> needs {std.sys.Fs,std.sys.Process} {
+    let by_id=Map.new<str,AgentTask>()
+
+    // 1. Replicated tasks from Portal KV (`agent/task/*`)
+    let rows=portal_kv_ls(portal_bin,"agent/task/")
+    for r in rows {
+        let (_,v)=r
+        let parsed:std.Option<AgentTask>=try {std.Option.Some(std.json.decode<AgentTask>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(t)=>{by_id.insert(t.run_id.clone(),t)},
+            .None=>{}
+        }
+    }
+
+    // 2. Local task records (merge newest updated_at)
+    let entries=try {std.sys.Fs.list(TASKS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+    for e in entries {
+        if !e.name.ends_with(".json") {continue}
+        let p="$TASKS_DIR/${e.name}"
+        let txt=try {std.sys.Fs.read_text(p)?} catch {
+            std.sys.IoError {..}=>continue,
+            std.Malformed {..}=>continue
+        }
+        let parsed:std.Option<AgentTask>=try {std.Option.Some(std.json.decode<AgentTask>(txt)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(t)=>{
+                let keep=match by_id.lookup(t.run_id) {
+                    .Some(old)=>prefer_task(t,old),
+                    .None=>true
+                }
+                if keep {by_id.insert(t.run_id.clone(),t)}
+            },
+            .None=>{}
+        }
+    }
+
+    let out=Vec.new<AgentTask>()
+    for k in by_id.keys_view() {
+        if by_id.lookup(k) is .Some(t) {out.push(t)}
+    }
+    out.sort_by { (a:AgentTask,b:AgentTask) -> Ordering =>
+        if a.started_at!=b.started_at {b.started_at.cmp(a.started_at)}
+        else {std.text.cmp(b.run_id,a.run_id)}
+    }
+    out
+}
+
+priv fn load_all_nodes(portal_bin:str) -> Vec<AgentNodeInfo> needs {std.sys.Process} {
+    let out=Vec.new<AgentNodeInfo>()
+    let rows=portal_kv_ls(portal_bin,"agent/node/")
+    for r in rows {
+        let (_,v)=r
+        let parsed:std.Option<AgentNodeInfo>=try {std.Option.Some(std.json.decode<AgentNodeInfo>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(n)=>out.push(n),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:AgentNodeInfo,b:AgentNodeInfo) -> Ordering => std.text.cmp(a.host,b.host) }
+    out
+}
+
+priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let (clis,has_auth)=discover_clis()
+    let info=AgentNodeInfo {
+        schema:NODE_SCHEMA,host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        clis,has_auth,updated_at:unix_now()
+    }
+    let _=portal_kv_put(portal_bin,"agent/node/$host",std.json.encode(info))
+}
+
+priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<AgentRequest> needs {std.sys.Process} {
+    let out=Vec.new<AgentRequest>()
+    let prefix="agent/req/$host/"
+    let rows=portal_kv_ls(portal_bin,prefix)
+    for r in rows {
+        let (_,v)=r
+        let parsed:std.Option<AgentRequest>=try {std.Option.Some(std.json.decode<AgentRequest>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(req)=>out.push(req),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:AgentRequest,b:AgentRequest) -> Ordering => a.created_at.cmp(b.created_at) }
+    out
+}
+
+priv fn load_injections_for(portal_bin:str,run_id:str) -> Vec<InjectedMsg> needs {std.sys.Process} {
+    let out=Vec.new<InjectedMsg>()
+    let rows=portal_kv_ls(portal_bin,"agent/inject/$run_id/")
+    for r in rows {
+        let (_,v)=r
+        let parsed:std.Option<InjectedMsg>=try {std.Option.Some(std.json.decode<InjectedMsg>(v)?)} catch {
+            std.json.Bad {..}=>std.Option.None
+        }
+        match parsed {
+            .Some(m)=>out.push(m),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:InjectedMsg,b:InjectedMsg) -> Ordering => a.at.cmp(b.at) }
+    out
+}
+
+priv fn read_log_lines(portal_bin:str,run_id:str,limit:u64) -> Vec<str> needs {std.sys.Fs,std.sys.Process} {
+    let out=Vec.new<str>()
+    let p=log_file_path(run_id)
+    let local_txt=read_text_opt(p) ?? ""
+    if !local_txt.is_empty() {
+        for l in split_lines(local_txt) {
+            if !l.is_empty() {out.push(l.clone())}
+        }
+    } else {
+        // Pull from Portal's rolling `agent_logs` feed
+        let (ok,feed_out)=run_portal(portal_bin,["feed","read",LOG_FEED,"--since","$DEFAULT_RETAIN_SEC"])
+        if ok {
+            for line in split_lines(feed_out) {
+                let parts=split_char(line,9)
+                if parts.len()<4 {continue}
+                let entry_opt:std.Option<AgentLogEntry>=try {std.Option.Some(std.json.decode<AgentLogEntry>(parts[3])?)} catch {
+                    std.json.Bad {..}=>std.Option.None
+                }
+                match entry_opt {
+                    .Some(e)=>{
+                        if run_id.is_empty() || e.run_id==run_id {
+                            out.push("[${e.ts} ${e.node} ${e.run_id}] ${e.text}")
+                        }
+                    },
+                    .None=>{}
+                }
+            }
+        }
+        // Also fall back to recent_output from replicated task record
+        if out.is_empty() && !run_id.is_empty() {
+            let tasks=load_all_tasks(portal_bin)
+            for t in tasks {
+                if t.run_id==run_id {
+                    for l in t.recent_output {out.push(l.clone())}
+                    break
+                }
+            }
+        }
+    }
+    if limit>0 && out.len()>limit {
+        let trimmed=Vec.new<str>()
+        for i in (out.len()-limit)..out.len() {trimmed.push(out[i].clone())}
+        return trimmed
+    }
+    out
+}
+
+priv fn execute_task_local(
+    portal_bin:str,run_id:str,node:str,spec:LaunchSpec
+) -> (i64,AgentTask) needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let cli=spec.cli
+    let argv=build_agent_argv(spec)
+    let started=unix_now()
+    let eff_model=if spec.model.is_empty() {default_model_for_cli(cli)} else {spec.model.clone()}
+    let eff_effort=if spec.effort.is_empty() {default_effort_for_cli(cli)} else {spec.effort.clone()}
+    let task=AgentTask {
+        schema:TASK_SCHEMA,run_id:run_id.clone(),node:node.clone(),status:"running",
+        provider:provider_for_cli(cli),cli:cli.clone(),model:eff_model,effort:eff_effort,
+        keys:spec.keys.clone(),workdir:spec.workdir.clone(),prompt:spec.prompt.clone(),system_prompt:spec.system_prompt.clone(),
+        started_at:started,updated_at:started,ended_at:0,exit_code:0,has_exit:false,
+        session_log:log_file_path(run_id),recent_output:Vec.new<str>(),injected:Vec.new<InjectedMsg>()
+    }
+    save_task_everywhere(portal_bin,task)
+    publish_log_line(portal_bin,AgentLogEntry {
+        run_id:run_id.clone(),node:node.clone(),ts:started,
+        text:"start cli=$cli model=${task.model} effort=${task.effort}"
+    })
+
+    let prog=if argv.is_empty() {cli.clone()} else {argv[0].clone()}
+    let rest=Vec.new<str>()
+    for i in 1..argv.len() {rest.push(argv[i].clone())}
+
+    let (ok,code,stdout,stderr)=run_cmd(prog,rest,spec.workdir,AGENT_TIMEOUT_NS)
+    let combined=if stderr.is_empty() {stdout.clone()} else if stdout.is_empty() {stderr.clone()} else {"$stdout\n$stderr"}
+    let lines=split_lines(combined)
+    let recent=Vec.new<str>()
+    let log_start=if lines.len()>40 {lines.len()-40} else {0}
+    for i in log_start..lines.len() {
+        let l=lines[i].trim()
+        if l.is_empty() {continue}
+        publish_log_line(portal_bin,AgentLogEntry {run_id:run_id.clone(),node:node.clone(),ts:unix_now(),text:l.clone()})
+        recent.push(trunc_str(clean_control(l),MAX_LINE_LEN))
+    }
+    if recent.len()>MAX_RECENT_LINES {
+        let keep=Vec.new<str>()
+        for i in (recent.len()-MAX_RECENT_LINES)..recent.len() {keep.push(recent[i].clone())}
+        recent=keep
+    }
+
+    let ended=unix_now()
+    task.status=if ok {"completed"} else {"failed"}
+    task.updated_at=ended
+    task.ended_at=ended
+    task.exit_code=code
+    task.has_exit=true
+    task.recent_output=recent
+    task.injected=load_injections_for(portal_bin,run_id)
+    save_task_everywhere(portal_bin,task)
+    publish_log_line(portal_bin,AgentLogEntry {
+        run_id:run_id.clone(),node:node.clone(),ts:ended,
+        text:"done status=${task.status} exit_code=$code"
+    })
+    (code,task)
+}

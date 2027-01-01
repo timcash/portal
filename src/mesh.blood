@@ -409,7 +409,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             }
             poll=now+if now<active_until {10000000} else {100000000}
         }
-        supervise_plugins(mut sup,now)
+        supervise_plugins(mut sup,journal.room,now)
         let before=journal.room.events.len()
         let online:u64=0
         let lan:u64=0

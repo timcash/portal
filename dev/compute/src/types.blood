@@ -1,0 +1,291 @@
+namespace compute
+
+// Portal Distributed Compute Plugin (`portal-compute`):
+// Pure-Blood distributed task runner over Portal's signed multiwriter KV.
+// Splits verifiable CPU workloads (`primes`, `pi`, `hash`) into shards across
+// every active peer in a Portal room, executes them natively on each host, and
+// aggregates & verifies the signed results.
+
+priv const PLUGIN_NAME:str="compute"
+priv const PLUGIN_VERSION:str="0.1.0"
+priv const NODE_SCHEMA:str="portal.compute.node.v1"
+priv const JOB_SCHEMA:str="portal.compute.job.v1"
+priv const SHARD_SCHEMA:str="portal.compute.shard.v1"
+priv const RES_SCHEMA:str="portal.compute.res.v1"
+priv const SIEVE_SEG:u64=65536
+
+@derive(std.Json,std.Eq)
+priv struct ComputeNode {
+    schema:str,
+    host:str,
+    os:str,
+    arch:str,
+    cores:u64,
+    updated_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct ComputeJob {
+    schema:str,
+    job_id:str,
+    kind:str,
+    total_start:u64,
+    total_end:u64,
+    shards:u64,
+    submitter:str,
+    created_at:u64,
+    nodes:Vec<str>
+}
+
+@derive(std.Json,std.Eq)
+priv struct ComputeShard {
+    schema:str,
+    job_id:str,
+    idx:u64,
+    total_shards:u64,
+    target_node:str,
+    kind:str,
+    start:u64,
+    end:u64,
+    seed:u64,
+    created_at:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct ComputeResult {
+    schema:str,
+    job_id:str,
+    idx:u64,
+    node:str,
+    kind:str,
+    status:str,
+    value:u64,
+    count:u64,
+    checksum:u64,
+    elapsed_ms:u64,
+    ops_per_sec:u64,
+    completed_at:u64
+}
+
+@derive(Copy)
+priv struct KernelOutput {
+    value:u64,
+    count:u64,
+    checksum:u64
+}
+
+priv fn is_supported_kind(k:str) -> bool {
+    k=="primes" || k=="pi" || k=="hash"
+}
+
+priv fn isqrt_u64(n:u64) -> u64 {
+    if n<2 {return n}
+    let lo:u64=1
+    let hi:u64=if n<4294967295 {n} else {4294967295}
+    let ans:u64=1
+    while lo<=hi {
+        let mid=lo+(hi-lo)/2
+        if mid<=n/mid {
+            ans=mid
+            lo=mid+1
+        } else {
+            hi=mid-1
+        }
+    }
+    ans
+}
+
+// Deterministic SplitMix64 mixing function (fast, zero-allocation, portable).
+priv fn splitmix64(x:u64) -> u64 {
+    let z=x.wrapping_add(0x9e3779b97f4a7c15)
+    z=(z^(z>>30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z=(z^(z>>27)).wrapping_mul(0x94d049bb133111eb)
+    z^(z>>31)
+}
+
+// Kernel 1: Segmented Sieve of Eratosthenes counting exact primes in [start, end).
+// Returns (prime_count, range_size, xor_mix_checksum).
+priv fn kernel_primes(start:u64,end:u64) -> KernelOutput {
+    let lo=if start<2 {2} else {start}
+    if end<=lo {return KernelOutput {value:0,count:0,checksum:0}}
+
+    let limit=isqrt_u64(end-1)
+    let small=Vec.filled<u8>(limit+1,0)
+    let base_primes=Vec.new<u64>()
+    let p:u64=2
+    while p<=limit {
+        if small[p]==0 {
+            base_primes.push(p)
+            let m=p*p
+            while m<=limit {
+                small[m]=1
+                m+=p
+            }
+        }
+        p+=1
+    }
+
+    let seg=Vec.filled<u8>(SIEVE_SEG,0)
+    let total_primes:u64=0
+    let checksum:u64=0
+    let seg_lo=lo
+    while seg_lo<end {
+        let seg_hi=std.num.min(seg_lo+SIEVE_SEG,end)
+        let len=seg_hi-seg_lo
+        for i in 0..len {seg[i]=0}
+        for bp in base_primes {
+            let first=bp*bp
+            if first<seg_lo {
+                let rem=seg_lo%bp
+                first=if rem==0 {seg_lo} else {seg_lo+(bp-rem)}
+            }
+            let cur=first
+            while cur<seg_hi {
+                seg[cur-seg_lo]=1
+                cur+=bp
+            }
+        }
+        for i in 0..len {
+            if seg[i]==0 {
+                let prime=seg_lo+i
+                total_primes+=1
+                checksum=checksum^splitmix64(prime)
+            }
+        }
+        seg_lo=seg_hi
+    }
+    KernelOutput {value:total_primes,count:end-lo,checksum}
+}
+
+// Kernel 2: Deterministic Monte Carlo Pi estimation for sample indices [start, end).
+// Uses upper 32 bits of two SplitMix64 draws as (x, y) in [0, 2^32) and tests
+// x^2 + y^2 < 2^64 (exact integer geometry, identical across x64 & ARM64!).
+priv fn kernel_pi(start:u64,end:u64,seed:u64) -> KernelOutput {
+    if end<=start {return KernelOutput {value:0,count:0,checksum:0}}
+    let n=end-start
+    let inside:u64=0
+    let s=seed^0x243f6a8885a308d3
+    let i=start
+    while i<end {
+        let r=splitmix64(i^s)
+        let x=(r>>32)&0x7fffffff
+        let y=r&0x7fffffff
+        // Test x^2 + y^2 < (2^31)^2 = 4611686018427387904
+        if x*x+y*y<4611686018427387904 {inside+=1}
+        i+=1
+    }
+    let chk=splitmix64(inside^n^start)
+    KernelOutput {value:inside,count:n,checksum:chk}
+}
+
+// Kernel 3: Iterated 64-bit SplitMix hash chain over [start, end) (CPU throughput bench).
+priv fn kernel_hash(start:u64,end:u64,seed:u64) -> KernelOutput {
+    if end<=start {return KernelOutput {value:0,count:0,checksum:0}}
+    let acc=seed^start^0x517cc1b727220a95
+    let i=start
+    while i<end {
+        acc=splitmix64(acc^i)
+        i+=1
+    }
+    KernelOutput {value:end-start,count:end-start,checksum:acc}
+}
+
+priv fn run_kernel(kind:str,start:u64,end:u64,seed:u64) -> KernelOutput {
+    if kind=="primes" {return kernel_primes(start,end)}
+    if kind=="pi" {return kernel_pi(start,end,seed)}
+    kernel_hash(start,end,seed)
+}
+
+// Format Monte Carlo Pi to 6 decimal places using pure integer math: 4 * inside / total.
+priv fn format_pi_6(inside:u64,total:u64) -> str {
+    if total==0 {return "0.000000"}
+    let scaled=(inside*4000000+total/2)/total
+    let whole=scaled/1000000
+    let frac=scaled%1000000
+    let f=std.bytes.Bytes.new()
+    f.push_u64(frac)
+    let fs=f.to_str() ?? "0"
+    let pad=std.bytes.Bytes.new()
+    pad.push_u64(whole)
+    pad.push_byte(46)
+    for _ in fs.len()..6 {pad.push_byte(48)}
+    pad.push_str(fs)
+    pad.to_str() ?? "0.000000"
+}
+
+priv fn sanitize_name(s:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(s.trim()) {
+        if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95 || ch==46 {
+            b.push_byte(ch)
+        } else if ch>=65 && ch<=90 {
+            b.push_byte(ch+32)
+        } else if ch==32 {
+            b.push_byte(45)
+        }
+    }
+    let out=b.to_str() ?? ""
+    if out.is_empty() {"host"} else if out.len()>48 {out[0..48].clone()} else {out}
+}
+
+priv fn split_lines(text:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==10 {
+            let end=if i>start && bs[i-1]==13 {i-1} else {i}
+            out.push(text[start..end].clone())
+            start=i+1
+        }
+    }
+    if start<bs.len() {
+        let end=if bs[bs.len()-1]==13 {bs.len()-1} else {bs.len()}
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn split_char(text:str,sep:u8) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==sep {
+            out.push(text[start..i].clone())
+            start=i+1
+        }
+    }
+    out.push(text[start..bs.len()].clone())
+    out
+}
+
+priv fn parse_u64_digits(s:str) -> u64 {
+    let t=s.trim()
+    if t.is_empty() {return 0}
+    let v:u64=0
+    for ch in std.bytes.of_str(t) {
+        if ch>=48 && ch<=57 {v=v*10+(ch-48).to_u64()}
+        else {break}
+    }
+    v
+}
+
+priv fn find_substr(hay:str,needle:str,from:u64) -> std.Option<u64> {
+    let pos=hay.find_from(needle,from) ?? return .None
+    .Some(pos)
+}
+
+priv fn unix_now() -> u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<=0 {0} else {(ns/1000000000).to_u64()}
+}
+
+priv fn new_job_id() -> str needs {std.sys.Clock,std.sys.Random} {
+    let ts=unix_now()
+    let rand=std.sys.Random.bytes(3) ?? [0,0,0]
+    let hex=std.bytes.Bytes.new()
+    for b in rand {hex.push_hex(b.to_u64(),2,.Lower)}
+    let suffix=hex.to_str() ?? "000000"
+    "j-${ts}-${suffix}"
+}

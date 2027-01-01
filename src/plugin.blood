@@ -6,6 +6,8 @@ namespace portal
 
 priv const PLUGINS_CONFIG:str=".portal/plugins.json"
 priv const PLUGINS_DIR:str=".portal/plugins"
+priv const PLUGINS_KV_INDEX:str="plugins/index"
+priv const PLUGINS_KV_DESIRED:str="plugins/desired/"
 priv const PLUGIN_INDEX_DOMAIN:str="portal-plugin-index-v1\n"
 priv const PLUGIN_PROMOTE_NS:u64=3*SECOND_NS
 priv const PLUGIN_SYNC_NS:u64=500000000
@@ -61,6 +63,13 @@ priv struct PluginsConfig {
     signing_key:str,
     check_interval_sec:u64,
     plugins:Vec<PluginSpec>
+}
+
+@derive(std.Json,std.Eq)
+priv struct MeshPluginIndex {
+    index:str,
+    signing_key:str,
+    check_interval_sec:u64
 }
 
 @derive(std.Json,std.Eq)
@@ -480,7 +489,7 @@ priv fn plugin_args(a:[str]) -> bool {
     if a.len()<2 {return false}
     let sub=a[1]
     if sub=="index" || sub=="status" {return a.len()==2}
-    if sub=="init" {
+    if sub=="init" || sub=="mesh-init" {
         if a.len()<3 {return false}
         let i:u64=3
         while i<a.len() {
@@ -497,20 +506,140 @@ priv fn plugin_args(a:[str]) -> bool {
         }
         return true
     }
-    if sub=="install" || sub=="disable" || sub=="rollback" {
+    if sub=="install" || sub=="disable" || sub=="mesh-disable" || sub=="rollback" {
         return a.len()==3 && valid_plugin_name(a[2])
     }
     if sub=="update" {
         if a.len()==2 {return true}
         return a.len()==3 && valid_plugin_name(a[2])
     }
-    if sub=="enable" || sub=="run" {
+    if sub=="enable" || sub=="mesh-enable" || sub=="run" {
         return a.len()>=3 && valid_plugin_name(a[2])
     }
     if sub=="sign" {
         return a.len()==3 && !a[2].is_empty()
     }
     false
+}
+
+priv fn empty_plugins_config() -> PluginsConfig {
+    PluginsConfig {index:"",signing_key:"",check_interval_sec:DEFAULT_CHECK_INTERVAL_SEC,plugins:Vec.new<PluginSpec>()}
+}
+
+priv fn upsert_plugin_spec(mut list:Vec<PluginSpec>,spec:PluginSpec) {
+    for i in 0..list.len() {
+        if list[i].name==spec.name {
+            list[i]=PluginSpec {
+                name:spec.name.clone(),enabled:spec.enabled,autoupdate:spec.autoupdate,args:spec.args.clone()
+            }
+            return
+        }
+    }
+    list.push(PluginSpec {
+        name:spec.name.clone(),enabled:spec.enabled,autoupdate:spec.autoupdate,args:spec.args.clone()
+    })
+}
+
+// Overlay replicated mesh KV (`plugins/index` and `plugins/desired/<name>`) onto
+// any local `.portal/plugins.json`. If a local file pinned a signing_key, keep it.
+priv fn merge_mesh_plugins_config(base:PluginsConfig,room:Room) -> (PluginsConfig,bool) {
+    let cfg=PluginsConfig {
+        index:base.index.clone(),
+        signing_key:base.signing_key.clone(),
+        check_interval_sec:base.check_interval_sec,
+        plugins:Vec.new<PluginSpec>()
+    }
+    for p in base.plugins {
+        cfg.plugins.push(PluginSpec {
+            name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,args:p.args.clone()
+        })
+    }
+    let idx_opt:std.Option<std.BTreeMap<str,str>>=try {std.Option.Some(kv_index(room,"")?)} catch {
+        SyncError {..}=>std.Option.None
+    }
+    let used_kv=false
+    match idx_opt {
+        .Some(idx)=>{
+            if idx.get_view(PLUGINS_KV_INDEX) is .Some(raw_idx) {
+                let parsed:std.Option<MeshPluginIndex>=try {std.Option.Some(std.json.decode<MeshPluginIndex>(raw_idx)?)} catch {
+                    std.json.Bad {..}=>std.Option.None
+                }
+                match parsed {
+                    .Some(mi)=>{
+                        if !mi.index.is_empty() {cfg.index=mi.index.clone()}
+                        if cfg.signing_key.is_empty() && !mi.signing_key.is_empty() {
+                            cfg.signing_key=mi.signing_key.clone()
+                        }
+                        if mi.check_interval_sec>0 {cfg.check_interval_sec=mi.check_interval_sec}
+                        used_kv=true
+                    },
+                    .None=>{}
+                }
+            }
+            let lo=std.Bound.Included {value:PLUGINS_KV_DESIRED.clone()}
+            let hi=prefix_end(PLUGINS_KV_DESIRED)
+            idx.for_each_range(lo,hi,|k:str,v:str| {
+                let name=k[PLUGINS_KV_DESIRED.len()..k.len()]
+                if valid_plugin_name(name) {
+                    let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
+                        std.json.Bad {..}=>std.Option.None
+                    }
+                    match spec_opt {
+                        .Some(sp)=>{
+                            if sp.name==name {
+                                upsert_plugin_spec(mut cfg.plugins,sp)
+                                used_kv=true
+                            }
+                        },
+                        .None=>{}
+                    }
+                }
+            })
+        },
+        .None=>{}
+    }
+    (cfg,used_kv)
+}
+
+priv fn load_effective_plugins_config() -> (PluginsConfig,str) needs {Box,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let has_file=std.sys.Fs.exists(PLUGINS_CONFIG)?
+    let base=if has_file {load_plugins_config()?} else {empty_plugins_config()}
+    let room_opt:std.Option<Room>=try {std.Option.Some(load_room()?)} catch {
+        SyncError {..}=>std.Option.None,
+        std.sys.IoError {..}=>std.Option.None
+    }
+    match room_opt {
+        .Some(room)=>{
+            let (merged,used_kv)=merge_mesh_plugins_config(base,room)
+            let src=if has_file && used_kv {"file+mesh-kv"} else if used_kv {"mesh-kv"} else if has_file {"file"} else {"none"}
+            (merged,src)
+        },
+        .None=>(base,if has_file {"file"} else {"none"})
+    }
+}
+
+priv fn plugin_write_kv(key:str,value:str) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.Random} fails {SyncError,std.sys.IoError} {
+    let seed=identity()
+    if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
+    let opts=Options {bootstrap:0}
+    for i in 0..32 {opts.seed[i]=seed[i]}
+    let ev=Dht.event_loop()
+    let d=Dht.create(ev,opts)
+    if d==0 {fail SyncError {message:"Cannot initialize signing identity"}}
+    defer {
+        Dht.destroy(d,0,0)
+        let _=Dht.run(ev,0)
+        Dht.release(d)
+    }
+    let pair:[u8;96]=[0;96]
+    Dht.keys(d,mut pair)
+    defer Dht.wipe(mut pair)
+    let journal=open_journal()?
+    let lock=room_lock(1000)?
+    defer std.sys.close_quiet(move lock)
+    let _=refresh(mut journal)?
+    let _=append_record(["put",key.clone(),value.clone()],pair,mut journal.room)?
+    commit_last(mut journal)?
 }
 
 priv fn plugin_sign_cmd(index_path:str) needs {Dht,Box,std.sys.Fs,std.sys.Random,std.sys.Stdio}
@@ -565,7 +694,7 @@ priv fn plugin_run_cmd(a:[str]) -> u8 needs {std.sys.Fs,std.sys.Process}
     }
 }
 
-priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random,std.sys.Stdio}
+priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,std.sys.Stdio}
     fails {SyncError,std.sys.IoError} {
     let sub=a[1]
     if sub=="sign" {
@@ -574,6 +703,43 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
     }
     if sub=="run" {
         return plugin_run_cmd(a)?
+    }
+    if sub=="mesh-init" {
+        let index_src=a[2].clone()
+        let signing_key=""
+        let interval:u64=DEFAULT_CHECK_INTERVAL_SEC
+        let (existing,_)=load_effective_plugins_config()?
+        if !existing.signing_key.is_empty() {signing_key=existing.signing_key}
+        if existing.check_interval_sec>0 {interval=existing.check_interval_sec}
+        let i:u64=3
+        while i<a.len() {
+            if a[i]=="--signing-key" {signing_key=a[i+1].clone(); i+=2}
+            else if a[i]=="--interval" {
+                interval=parse_u64_strict(a[i+1]) ?? DEFAULT_CHECK_INTERVAL_SEC
+                i+=2
+            } else {i+=1}
+        }
+        let mi=MeshPluginIndex {index:index_src.clone(),signing_key:signing_key.clone(),check_interval_sec:interval}
+        plugin_write_kv(PLUGINS_KV_INDEX,std.json.encode(mi))?
+        let sig_label=if signing_key.is_empty() {"none"} else {signing_key[0..12]}
+        std.sys.Stdio.write_out("mesh-configured index=$index_src signing_key=$sig_label check_interval_sec=$interval\n")?
+        return 0
+    }
+    if sub=="mesh-enable" {
+        let name=a[2]
+        let run_args=Vec.new<str>()
+        for i in 3..a.len() {run_args.push(a[i].clone())}
+        let spec=PluginSpec {name:name.clone(),enabled:true,autoupdate:true,args:run_args}
+        plugin_write_kv("${PLUGINS_KV_DESIRED}$name",std.json.encode(spec))?
+        std.sys.Stdio.write_out("mesh-enabled name=$name autoupdate=true\n")?
+        return 0
+    }
+    if sub=="mesh-disable" {
+        let name=a[2]
+        let spec=PluginSpec {name:name.clone(),enabled:false,autoupdate:false,args:Vec.new<str>()}
+        plugin_write_kv("${PLUGINS_KV_DESIRED}$name",std.json.encode(spec))?
+        std.sys.Stdio.write_out("mesh-disabled name=$name\n")?
+        return 0
     }
     if sub=="init" {
         let index_src=a[2].clone()
@@ -601,7 +767,10 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         return 0
     }
     if sub=="index" {
-        let cfg=load_plugins_config()?
+        let (cfg,src)=load_effective_plugins_config()?
+        if src=="none" || cfg.index.is_empty() {
+            fail SyncError {message:"No plugin index configured. Run: portal plugin init <URL> or portal plugin mesh-init <URL>"}
+        }
         let idx=fetch_verified_index(cfg)?
         let plat=host_platform()?
         for p in idx.plugins {
@@ -612,7 +781,10 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         return 0
     }
     if sub=="install" {
-        let cfg=load_plugins_config()?
+        let (cfg,src)=load_effective_plugins_config()?
+        if src=="none" || cfg.index.is_empty() {
+            fail SyncError {message:"No plugin index configured. Run: portal plugin init <URL> or portal plugin mesh-init <URL>"}
+        }
         let idx=fetch_verified_index(cfg)?
         let line=install_from_index(cfg,idx,a[2],false)?
         std.sys.Stdio.write_out("$line\n")?
@@ -659,7 +831,10 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         return 0
     }
     if sub=="update" {
-        let cfg=load_plugins_config()?
+        let (cfg,src)=load_effective_plugins_config()?
+        if src=="none" || cfg.index.is_empty() {
+            fail SyncError {message:"No plugin index configured. Run: portal plugin init <URL> or portal plugin mesh-init <URL>"}
+        }
         let idx=fetch_verified_index(cfg)?
         if a.len()==3 {
             let line=install_from_index(cfg,idx,a[2],false)?
@@ -688,13 +863,13 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         return 0
     }
     // status
-    if !std.sys.Fs.exists(PLUGINS_CONFIG)? {
+    let (cfg,src)=load_effective_plugins_config()?
+    if src=="none" {
         std.sys.Stdio.write_out("unconfigured\n")?
         return 0
     }
-    let cfg=load_plugins_config()?
     let sig_label=if cfg.signing_key.is_empty() {"none"} else {cfg.signing_key[0..12]}
-    std.sys.Stdio.write_out("index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
+    std.sys.Stdio.write_out("source=$src index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
     for spec in cfg.plugins {
         let st=load_slot_state(spec.name)?
         let slot=if st.active.is_empty() {"none"} else {st.active}
@@ -705,7 +880,7 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
     0
 }
 
-priv fn plugin_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Random,std.sys.Stdio} {
+priv fn plugin_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Random,std.sys.Stdio} {
     try {plugin_command(a)?} catch {
         SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
         std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Plugin error at $path ($kind)");41}
@@ -800,7 +975,7 @@ priv fn handle_child_exit(mut mp:ManagedPlugin,now:u64) needs {std.sys.Fs,std.sy
     mp.wait_ns=std.num.min(mp.wait_ns*2,15*SECOND_NS)
 }
 
-priv fn supervise_plugins(mut sup:PluginSupervisor,now:u64)
+priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
     needs {Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
     if now<sup.last_sync+PLUGIN_SYNC_NS {return}
     sup.last_sync=now
@@ -852,14 +1027,18 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,now:u64)
         }
     }
 
-    // 2. Fast-path exit when no plugins.json exists.
-    if !(std.sys.Fs.exists(PLUGINS_CONFIG) ?? false) {
+    // 2. Build effective config from optional local plugins.json + replicated mesh KV.
+    let has_file=std.sys.Fs.exists(PLUGINS_CONFIG) ?? false
+    let base=if has_file {
+        try {load_plugins_config()?} catch {
+            SyncError {..}=>empty_plugins_config(),
+            std.sys.IoError {..}=>empty_plugins_config()
+        }
+    } else {empty_plugins_config()}
+    let (cfg,used_kv)=merge_mesh_plugins_config(base,room)
+    if !has_file && !used_kv {
         if !sup.managed.is_empty() {stop_all_plugins(mut sup)}
         return
-    }
-    let cfg=try {load_plugins_config()?} catch {
-        SyncError {..}=>return,
-        std.sys.IoError {..}=>return
     }
 
     // 3. Periodic A/B auto-update + first-boot install of missing enabled plugins.

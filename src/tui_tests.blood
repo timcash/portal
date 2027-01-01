@@ -68,7 +68,7 @@ test "tui: renders all 6 tabs with exact frame borders and navigation" {
     })
     snap.telemetry.push(TuiTelemetryRow {
         host:"rosie",platform:"macos-arm64",cpu_pct:18,mem_used_mb:9000,mem_total_mb:24576,
-        disk_pct:67,gpu_name:"Apple M3",gpu_pct:12,usb_count:3,age_sec:5
+        mem_pct:37,disk_pct:67,gpu_name:"Apple M3",gpu_pct:12,usb_count:3,ts:1800000095,age_sec:5
     })
 
     let st=TuiState {

@@ -1,0 +1,504 @@
+namespace agent
+
+// CLI entrypoint for `portal-agent` (signed Portal plugin `agent`).
+
+priv fn write_stdout(s:[u8]) needs {std.sys.Stdio} {
+    let _=try {std.sys.Stdio.write_out(s)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn usage() -> str {
+    "usage: portal-agent --self-check
+       portal-agent <agy|codex|claude|grok> --prompt <text> [--system-prompt <text>] [--system-prompt-file <path>]
+                    [--effort <level>] [--keys svc1,svc2|none] [--model <id>] [--workdir <dir>]
+                    [--node <peer>] [--host <name>] [--dry-run] [--portal <bin>]
+       portal-agent worker [--host <name>] [--interval SEC] [--once] [--portal <bin>]
+       portal-agent nodes [--json] [--portal <bin>]
+       portal-agent ps [--all] [--node <peer|all>] [--json] [--portal <bin>]
+       portal-agent inspect <run-id|last> [--lines N] [--json] [--portal <bin>]
+       portal-agent status [<run-id|last> | --all] [--node <peer|all>] [--json] [--portal <bin>]
+       portal-agent inject <run-id|last> [--message <text> | <text...>] [--portal <bin>]
+       portal-agent logs [<run-id|last>] [--lines N] [--json] [--portal <bin>]
+       portal-agent doctor [--json] [--portal <bin>]
+       portal-agent version
+"
+}
+
+priv fn resolve_run_id(tasks:[AgentTask],spec:str) -> std.Option<AgentTask> {
+    if tasks.is_empty() {return .None}
+    if spec.is_empty() || spec=="last" {return .Some(clone_task(tasks[0]))}
+    for t in tasks {
+        if t.run_id==spec || t.run_id.starts_with(spec) {return .Some(clone_task(t))}
+    }
+    .None
+}
+
+priv fn pad_right(s:str,w:u64) -> str {
+    let t=trunc_str(clean_control(s),w)
+    if t.len()>=w {return t}
+    let b=std.bytes.Bytes.with_capacity(w)
+    b.push_str(t)
+    for _ in 0..(w-t.len()) {b.push_byte(32)}
+    b.to_str() ?? t
+}
+
+priv fn cmd_self_check() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let host=detect_hostname()
+    let (clis,has_auth)=discover_clis()
+    let leaks=leaked_secret_vars()
+    if !leaks.is_empty() {
+        std.sys.Stdio.eprintln("FAIL portal-agent leaked secret env vars: ${std.text.join(leaks,",")}")
+        return 1
+    }
+    let cli_list=if clis.is_empty() {"none"} else {std.text.join(clis,",")}
+    write_stdout(
+        "OK portal-agent host=$host platform=${host_os_label()}-${host_arch_label()} clis=$cli_list auth=$has_auth\n"
+    )
+    0
+}
+
+priv fn cmd_doctor(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-agent doctor: unknown flag ${args[i]}"); return 2}
+    }
+    let host=detect_hostname()
+    let pbin=find_portal_bin(portal_override)
+    let (portal_ok,_)=run_portal(pbin,["--help"])
+    let (clis,has_auth)=discover_clis()
+    let leaks=leaked_secret_vars()
+    let ok=portal_ok && leaks.is_empty()
+    let rep=DoctorReport {
+        plugin:PLUGIN_NAME,version:PLUGIN_VERSION,runtime:PLUGIN_RUNTIME,
+        host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        portal_bin:pbin.clone(),portal_ok,available_clis:clis,has_auth,
+        leaked_secret_vars:leaks,ok
+    }
+    if as_json {
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        let cli_s=if rep.available_clis.is_empty() {"(none)"} else {std.text.join(rep.available_clis,", ")}
+        write_stdout(
+            "plugin:         ${rep.plugin} ${rep.version} (${rep.os}/${rep.arch}, ${rep.runtime})\nhost:           ${rep.host}\nportal:         ${rep.portal_bin} (ok=${rep.portal_ok})\nauth_cli:       ${rep.has_auth}\nsecret_leaks:   ${rep.leaked_secret_vars.len()}\navailable_clis: $cli_s\n"
+        )
+    }
+    if !rep.leaked_secret_vars.is_empty() {return 1}
+    if !rep.portal_ok {return 3}
+    0
+}
+
+priv fn cmd_nodes(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-agent nodes: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let nodes=load_all_nodes(pbin)
+    if as_json {
+        write_stdout("${std.json.encode(nodes)}\n")
+        return 0
+    }
+    if nodes.is_empty() {
+        write_stdout("No Portal agent workers advertised yet. Run: portal-agent worker\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("HOST",18)} ${pad_right("PLATFORM",14)} ${pad_right("AUTH",6)} CLIS\n")
+    for n in nodes {
+        let cs=if n.clis.is_empty() {"none"} else {std.text.join(n.clis,",")}
+        let au=if n.has_auth {"yes"} else {"no"}
+        out.push_str("${pad_right(n.host,18)} ${pad_right("${n.os}/${n.arch}",14)} ${pad_right(au,6)} $cs\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn cmd_ps(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let show_all=false
+    let as_json=false
+    let node_filter="all"
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--all" || args[i]=="--full" {show_all=true; i+=1}
+        else if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--node" && i+1<args.len() {node_filter=args[i+1].clone(); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-agent ps: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let all=load_all_tasks(pbin)
+    let filtered=Vec.new<AgentTask>()
+    for t in all {
+        if node_filter!="all" && t.node!=node_filter {continue}
+        if !show_all && t.status!="running" && t.status!="queued" {continue}
+        filtered.push(clone_task(t))
+    }
+    if as_json {
+        write_stdout("${std.json.encode(filtered)}\n")
+        return 0
+    }
+    if filtered.is_empty() {
+        let hint=if show_all {"No agent tasks recorded in this room."} else {"No running/queued agents. Pass --all to include completed runs."}
+        write_stdout("$hint\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("RUN_ID",22)} ${pad_right("NODE",14)} ${pad_right("CLI",8)} ${pad_right("STATUS",10)} ${pad_right("MODEL",20)} PROMPT\n")
+    for t in filtered {
+        let mdl=if t.model.is_empty() {"default"} else {t.model}
+        out.push_str("${pad_right(t.run_id,22)} ${pad_right(t.node,14)} ${pad_right(t.cli,8)} ${pad_right(t.status,10)} ${pad_right(mdl,20)} ${trunc_str(clean_control(t.prompt),44)}\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn cmd_inspect(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let lines_n:u64=20
+    let target="last"
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--lines" && i+1<args.len() {lines_n=parse_u64_digits(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--node" && i+1<args.len() {i+=2}
+        else if !args[i].starts_with("-") {target=args[i].clone(); i+=1}
+        else {std.sys.Stdio.eprintln("portal-agent inspect: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let tasks=load_all_tasks(pbin)
+    let found=resolve_run_id(tasks,target)
+    match found {
+        .None=>{std.sys.Stdio.eprintln("portal-agent: task '$target' not found"); return 1},
+        .Some(t)=>{
+            let injs=load_injections_for(pbin,t.run_id)
+            if injs.len()>t.injected.len() {t.injected=injs}
+            if as_json {
+                write_stdout("${std.json.encode(t)}\n")
+                return 0
+            }
+            let out=std.bytes.Bytes.new()
+            out.push_str("run_id:        ${t.run_id}\n")
+            out.push_str("node:          ${t.node}\n")
+            out.push_str("status:        ${t.status}\n")
+            out.push_str("provider/cli:  ${t.provider} / ${t.cli}\n")
+            out.push_str("model/effort:  ${if t.model.is_empty() {"default"} else {t.model}} / ${t.effort}\n")
+            out.push_str("keys:          ${if t.keys.is_empty() {"none"} else {std.text.join(t.keys,",")}}\n")
+            if !t.workdir.is_empty() {out.push_str("workdir:       ${t.workdir}\n")}
+            if t.has_exit {out.push_str("exit_code:     ${t.exit_code}\n")}
+            out.push_str("prompt:        ${t.prompt}\n")
+            if !t.system_prompt.is_empty() {out.push_str("system_prompt: ${t.system_prompt}\n")}
+            if !t.injected.is_empty() {
+                out.push_str("injected (${t.injected.len()}):\n")
+                for m in t.injected {out.push_str("  - [${m.at}] (${m.delivery}) ${m.message}\n")}
+            }
+            let log_lines=read_log_lines(pbin,t.run_id,lines_n)
+            if !log_lines.is_empty() {
+                out.push_str("recent_output (${log_lines.len()}):\n")
+                for l in log_lines {out.push_str("  $l\n")}
+            }
+            write_stdout(out)
+            0
+        }
+    }
+}
+
+priv fn cmd_status(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    for a in args {
+        if a=="--all" || a=="--full" || a=="--node" {return cmd_ps(args)}
+        if !a.starts_with("-") && a!="status" {return cmd_inspect(args)}
+    }
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-agent status: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let all=load_all_tasks(pbin)
+    let running:u64=0
+    let active=Vec.new<AgentTask>()
+    for t in all {
+        if t.status=="running" || t.status=="queued" {
+            running+=1
+            active.push(clone_task(t))
+        }
+    }
+    let node=detect_hostname()
+    let summary=StatusSummary {
+        plugin:PLUGIN_NAME,version:PLUGIN_VERSION,runtime:PLUGIN_RUNTIME,
+        node:node.clone(),os:host_os_label(),arch:host_arch_label(),
+        running,total:all.len(),tasks:active
+    }
+    if as_json {
+        write_stdout("${std.json.encode(summary)}\n")
+    } else {
+        write_stdout(
+            "portal-agent ${summary.version} on ${summary.node} (${summary.os}/${summary.arch}): running=${summary.running} total=${summary.total}\n"
+        )
+    }
+    0
+}
+
+priv fn cmd_inject(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let portal_override=""
+    let target=""
+    let msg_parts=Vec.new<str>()
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--message" && i+1<args.len() {msg_parts.push(args[i+1].clone()); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--node" && i+1<args.len() {i+=2}
+        else if args[i]=="--deliver-now" || args[i]=="--json" {i+=1}
+        else if target.is_empty() && !args[i].starts_with("-") {target=args[i].clone(); i+=1}
+        else {msg_parts.push(args[i].clone()); i+=1}
+    }
+    let message=std.text.join(msg_parts," ").trim()
+    if target.is_empty() || message.is_empty() {
+        std.sys.Stdio.eprintln("usage: portal-agent inject <run-id|last> [--message <text> | <text...>]")
+        return 2
+    }
+    let pbin=find_portal_bin(portal_override)
+    let tasks=load_all_tasks(pbin)
+    let found=resolve_run_id(tasks,target)
+    match found {
+        .None=>{std.sys.Stdio.eprintln("portal-agent: task '$target' not found"); return 1},
+        .Some(t)=>{
+            let mid=new_run_id()
+            let inj=InjectedMsg {id:mid.clone(),at:unix_now(),message:message.clone(),delivered:false,delivery:"queued"}
+            let encoded=std.json.encode(inj)
+            let ok=portal_kv_put(pbin,"agent/inject/${t.run_id}/$mid",encoded)
+            ensure_agent_dirs()
+            let inbox=inbox_file_path(t.run_id)
+            let prev=read_text_opt(inbox) ?? ""
+            let _=try {std.sys.write_text(inbox,"$prev$encoded\n")?;true} catch {std.sys.IoError {..}=>false}
+            t.injected.push(inj)
+            t.updated_at=unix_now()
+            save_task_everywhere(pbin,t)
+            write_stdout("INJECTED run_id=${t.run_id} msg_id=$mid kv=$ok\n")
+            0
+        }
+    }
+}
+
+priv fn cmd_logs(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let as_json=false
+    let portal_override=""
+    let limit:u64=50
+    let target=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--json" {as_json=true; i+=1}
+        else if args[i]=="--lines" && i+1<args.len() {limit=parse_u64_digits(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--no-follow" {i+=1}
+        else if !args[i].starts_with("-") && target.is_empty() {target=args[i].clone(); i+=1}
+        else {i+=1}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let run_id=if target=="last" {
+        let tasks=load_all_tasks(pbin)
+        if tasks.is_empty() {""} else {tasks[0].run_id.clone()}
+    } else {target}
+    let lines=read_log_lines(pbin,run_id,limit)
+    if as_json {
+        write_stdout("${std.json.encode(lines)}\n")
+        return 0
+    }
+    if lines.is_empty() {
+        write_stdout("(no agent logs found)\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    for l in lines {out.push_str("$l\n")}
+    write_stdout(out)
+    0
+}
+
+priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let prompt=""
+    let system_prompt=""
+    let model=""
+    let effort=""
+    let keys_raw=""
+    let has_keys_flag=false
+    let workdir=""
+    let target_node=""
+    let host_override=""
+    let portal_override=""
+    let dry_run=false
+
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--prompt" && i+1<args.len() {prompt=args[i+1].clone(); i+=2}
+        else if f=="--system-prompt" && i+1<args.len() {system_prompt=args[i+1].clone(); i+=2}
+        else if f=="--system-prompt-file" && i+1<args.len() {
+            let txt=try {std.sys.Fs.read_text(args[i+1])?} catch {
+                std.sys.IoError {..}=>{std.sys.Stdio.eprintln("Cannot read --system-prompt-file ${args[i+1]}"); return 2},
+                std.Malformed {..}=>{std.sys.Stdio.eprintln("Invalid UTF-8 in --system-prompt-file"); return 2}
+            }
+            system_prompt=txt.trim().clone()
+            i+=2
+        }
+        else if f=="--model" && i+1<args.len() {model=args[i+1].clone(); i+=2}
+        else if f=="--effort" && i+1<args.len() {effort=args[i+1].clone(); i+=2}
+        else if f=="--keys" && i+1<args.len() {keys_raw=args[i+1].clone(); has_keys_flag=true; i+=2}
+        else if f=="--workdir" && i+1<args.len() {workdir=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--dry-run" {dry_run=true; i+=1}
+        else if f=="--stream" || f=="--detach" {i+=1}
+        else {std.sys.Stdio.eprintln("portal-agent $cli: unknown flag $f"); return 2}
+    }
+    if prompt.trim().is_empty() {
+        std.sys.Stdio.eprintln("portal-agent $cli: --prompt is required")
+        return 2
+    }
+    let keys=parse_keys_flag(keys_raw,cli,has_keys_flag)
+    let spec=LaunchSpec {
+        cli:cli.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
+        model:model.clone(),effort:effort.clone(),keys:keys.clone(),workdir:workdir.clone()
+    }
+    let argv=build_agent_argv(spec)
+    if dry_run {
+        write_stdout("${std.json.encode(argv)}\n")
+        return 0
+    }
+
+    let leaks=leaked_secret_vars()
+    if !leaks.is_empty() {
+        std.sys.Stdio.eprintln("Refusing to launch with leaked secret env vars: ${std.text.join(leaks,",")}. Use `auth exec` via --keys.")
+        return 1
+    }
+
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let run_id=new_run_id()
+
+    // Remote dispatch over Portal Autobase KV!
+    if !target_node.is_empty() && target_node!=local_host {
+        let now=unix_now()
+        let req=AgentRequest {
+            schema:REQ_SCHEMA,run_id:run_id.clone(),target_node:target_node.clone(),from_node:local_host.clone(),
+            cli:cli.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
+            model:model.clone(),effort:effort.clone(),keys:keys.clone(),workdir:workdir.clone(),created_at:now
+        }
+        let eff_model=if model.is_empty() {default_model_for_cli(cli)} else {model.clone()}
+        let eff_effort=if effort.is_empty() {default_effort_for_cli(cli)} else {effort.clone()}
+        let queued=AgentTask {
+            schema:TASK_SCHEMA,run_id:run_id.clone(),node:target_node.clone(),status:"queued",
+            provider:provider_for_cli(cli),cli:cli.clone(),model:eff_model,effort:eff_effort,
+            keys,workdir:workdir.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
+            started_at:now,updated_at:now,ended_at:0,exit_code:0,has_exit:false,
+            session_log:"",recent_output:Vec.new<str>(),injected:Vec.new<InjectedMsg>()
+        }
+        let ok_req=portal_kv_put(pbin,"agent/req/$target_node/$run_id",std.json.encode(req))
+        save_task_everywhere(pbin,queued)
+        if !ok_req {
+            std.sys.Stdio.eprintln("portal-agent: failed to queue remote request via $pbin")
+            return 1
+        }
+        write_stdout("QUEUED run_id=$run_id node=$target_node cli=$cli\n")
+        return 0
+    }
+
+    let (code,task)=execute_task_local(pbin,run_id,local_host,spec)
+    for l in task.recent_output {
+        write_stdout("$l\n")
+    }
+    write_stdout("DONE run_id=${task.run_id} status=${task.status} exit_code=$code\n")
+    if code==0 {0} else {1}
+}
+
+priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    publish_node_info(pbin,host)
+    let tasks=load_all_tasks(pbin)
+    let status_by_id=Map.new<str,str>()
+    for t in tasks {status_by_id.insert(t.run_id.clone(),t.status.clone())}
+
+    let reqs=load_pending_requests(pbin,host)
+    let executed:u64=0
+    for req in reqs {
+        if !is_supported_cli(req.cli) {continue}
+        let cur=status_by_id.lookup(req.run_id) ?? ""
+        if cur=="running" || cur=="completed" || cur=="failed" {continue}
+        let _=execute_task_local(
+            pbin,req.run_id,host,LaunchSpec {
+                cli:req.cli.clone(),prompt:req.prompt.clone(),system_prompt:req.system_prompt.clone(),
+                model:req.model.clone(),effort:req.effort.clone(),keys:req.keys.clone(),workdir:req.workdir.clone()
+            }
+        )
+        executed+=1
+    }
+    executed
+}
+
+priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let host_override=""
+    let portal_override=""
+    let interval:u64=5
+    let once=false
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--interval" && i+1<args.len() {
+            let v=parse_u64_digits(args[i+1])
+            interval=if v<2 {2} else if v>60 {60} else {v}
+            i+=2
+        }
+        else if args[i]=="--once" {once=true; i+=1}
+        else {std.sys.Stdio.eprintln("portal-agent worker: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    write_stdout("portal-agent worker host=$host interval=${interval}s once=$once\n")
+    while true {
+        let _=worker_tick(pbin,host)
+        if once {break}
+        std.time.sleep(std.time.seconds(interval.to_i64()))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.is_empty() {return cmd_worker([])}
+        let sub=a[0]
+        if sub=="-h" || sub=="--help" || sub=="help" {
+            write_stdout(usage())
+            return 0
+        }
+        if sub=="version" || sub=="--version" || sub=="-V" {
+            write_stdout("portal-agent $PLUGIN_VERSION\n")
+            return 0
+        }
+        if sub=="--self-check" {return cmd_self_check()}
+        let rest=a.view_of()[1..a.len()]
+        if sub=="doctor" {return cmd_doctor(rest)}
+        if sub=="nodes" {return cmd_nodes(rest)}
+        if sub=="ps" || sub=="list" {return cmd_ps(rest)}
+        if sub=="inspect" || sub=="task" {return cmd_inspect(rest)}
+        if sub=="status" {return cmd_status(rest)}
+        if sub=="inject" || sub=="send" {return cmd_inject(rest)}
+        if sub=="logs" {return cmd_logs(rest)}
+        if sub=="worker" {return cmd_worker(rest)}
+        if is_supported_cli(sub) {return cmd_launch(sub,rest)}
+        std.sys.Stdio.eprintln("portal-agent: unknown command '$sub'. See portal-agent --help")
+        2
+    }
+}

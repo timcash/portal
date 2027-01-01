@@ -20,3 +20,9 @@ vendor/
 /dev/video/out/
 /portal-media
 /portal-media.exe
+/portal-telemetry
+/portal-telemetry.exe
+/portal-agent
+/portal-agent.exe
+/portal-compute
+/portal-compute.exe

@@ -102,9 +102,9 @@ video() (
     json_only=0
     if [ "$#" -gt 0 ]; then
         case "$1" in
-            wide|square|tall|all) shape=$1; shift ;;
+            wide|square|tall|explain|all) shape=$1; shift ;;
             -h|--help)
-                echo "Usage: ./portal-dev video [wide|square|tall|all] [--still fN] [--sheet] [--json-only] [--out DIR]"
+                echo "Usage: ./portal-dev video [wide|square|tall|explain|all] [--still fN] [--sheet] [--json-only] [--out DIR]"
                 exit 0 ;;
         esac
     fi
@@ -152,7 +152,13 @@ video() (
             "$bs" project render "$json" --out "$mp4" --codec h264 --no-audio --replace
             "$bs" qa --video "$mp4" --seam
             if [ "$sheet" = 1 ]; then
-                "$bs" sheet --in "$mp4" --frames 110,220,260,330,490,640,760,820 --cols 4 --tile-w 440 --labels --out "$out_abs/portal-$s-sheet.png"
+                frames="110,220,260,330,490,640,760,820"
+                cols=4
+                if [ "$s" = explain ]; then
+                    frames="150,390,630,870,1110,1370"
+                    cols=3
+                fi
+                "$bs" sheet --in "$mp4" --frames "$frames" --cols "$cols" --tile-w 480 --labels --out "$out_abs/portal-$s-sheet.png"
             fi
         fi
     done
@@ -268,7 +274,7 @@ case "${1:-help}" in
         (cd dev/markdown && blood test --release && blood check && blood lint)
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
-       ./portal-dev video [wide|square|tall|all] [--still fN] [--sheet] [--json-only] [--out DIR]
+       ./portal-dev video [wide|square|tall|explain|all] [--still fN] [--sheet] [--json-only] [--out DIR]
        ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only | --require-lan] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
        ./portal-dev media-build | media-test [--node NAME --bin-dir DIR [--require-lan]]
        ./portal-dev telemetry-build | telemetry-test | agent-build | agent-test | compute-build | compute-test | markdown-build | markdown-test

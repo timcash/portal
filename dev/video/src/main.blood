@@ -10,14 +10,14 @@ priv fn parse_args(args:[str]) -> (str,str) fails {BadArgs} {
         if args[i]=="--shape" && i+1<args.len() {
             i+=1
             shape=args[i].clone()
-            if shape!="wide" && shape!="square" && shape!="tall" {
-                fail BadArgs {msg:"Use --shape wide, square or tall"}
+            if shape!="wide" && shape!="square" && shape!="tall" && shape!="explain" {
+                fail BadArgs {msg:"Use --shape wide, square, tall or explain"}
             }
         } else if args[i]=="--out" && i+1<args.len() {
             i+=1
             out=args[i].clone()
         } else {
-            fail BadArgs {msg:"Usage: video --shape wide|square|tall --out FILE.json"}
+            fail BadArgs {msg:"Usage: video --shape wide|square|tall|explain --out FILE.json"}
         }
         i+=1
     }
@@ -29,10 +29,10 @@ pub fn main() -> u8 {
     provide {std.sys.Host} {
         try {
             let (shape,out)=parse_args(std.os.args())?
-            let p=build_film(shape)
+            let p=if shape=="explain" {build_explainer()} else {build_film(shape)}
             let json=project_json(p)
             std.sys.write_text(out,json)?
-            std.sys.Stdio.write_out("wrote $shape (${p.w}x${p.h}, ${TOTAL_FRAMES} frames, ${p.clips.len()} clips) -> $out\n")?
+            std.sys.Stdio.write_out("wrote $shape (${p.w}x${p.h}, ${p.total_frames} frames, ${p.clips.len()} clips) -> $out\n")?
             0
         } catch {
             BadArgs {msg}=>{std.sys.Stdio.eprintln(msg);1},
@@ -41,7 +41,7 @@ pub fn main() -> u8 {
     }
 }
 
-test "video: all three shapes generate valid Bloodshot projects within frame limits" {
+test "video: all shapes including 6-chapter explainer generate valid Bloodshot projects" {
     for shape in ["wide","square","tall"] {
         let p=build_film(shape)
         assert p.w%2==0 && p.h%2==0
@@ -53,6 +53,13 @@ test "video: all three shapes generate valid Bloodshot projects within frame lim
         assert text.contains("act3_automerge_kv")
         assert text.contains("act5_fleet")
     }
+    let ex=build_explainer()
+    assert ex.w==1920 && ex.h==1080 && ex.total_frames==1440
+    assert ex.markers.len()==6 && ex.clips.len()>80
+    let ex_text=project_json(ex)
+    assert ex_text.contains("ch1_overview_clis")
+    assert ex_text.contains("ch4_data_structures")
+    assert ex_text.contains("ch6_ab_plugin_rollout")
 }
 
 test "video: argument validation rejects invalid shapes and missing output" {

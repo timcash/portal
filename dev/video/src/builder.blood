@@ -49,12 +49,16 @@ priv fn fmt_f1(v:f64) -> str {
 }
 
 priv struct Project {
-    w:i64, h:i64, seq:u64=0, track:i64=0,
+    w:i64, h:i64, total_frames:i64=TOTAL_FRAMES, seq:u64=0, track:i64=0,
     media:Vec<str>, clips:Vec<str>, markers:Vec<str>
 }
 
 priv fn project_new(w:i64,h:i64) -> Project {
-    Project {w:even_pos(w),h:even_pos(h),media:[],clips:[],markers:[]}
+    Project {w:even_pos(w),h:even_pos(h),total_frames:TOTAL_FRAMES,media:[],clips:[],markers:[]}
+}
+
+priv fn project_new_len(w:i64,h:i64,frames:i64) -> Project {
+    Project {w:even_pos(w),h:even_pos(h),total_frames:frames,media:[],clips:[],markers:[]}
 }
 
 priv fn next_id(mut p:Project,prefix:str) -> str {
@@ -193,7 +197,7 @@ priv fn add_burst(mut p:Project,seed:i64,ox:f64,oy:f64,color:str,mid:str,end_c:s
 priv fn add_starfield(mut p:Project) {
     let body="{\"type\":\"particles\",\"seed\":2026,\"rate\":18,\"burst\":55,\"life_ms\":12000,\"life_random\":0.4,\"shape\":\"box\",\"origin\":[0.5,0.5],\"extent\":[${p.w},${p.h}],\"angle\":-20,\"spread\":35,\"speed\":14,\"speed_random\":0.6,\"color\":\"#FFFFFF66\",\"mid_color\":\"#9AC6FF44\",\"end_color\":\"#FFDA5600\",\"size\":[1.5,2.5,1],\"fade\":[0,0.85,0],\"blend\":\"add\"}"
     let m=add_media_raw(mut p,"stars",body)
-    add_clip_raw(mut p,m,0,TOTAL_FRAMES,.None,12,18,"add","1")
+    add_clip_raw(mut p,m,0,p.total_frames,.None,12,18,"add","1")
 }
 
 priv fn project_json(p:Project) -> str {

@@ -1,0 +1,432 @@
+namespace video
+
+// Portal Architecture Explainer Film (60 s · 1,440 frames @ 24 fps · 1920x1080)
+// Generated purely in Blood 0.0.30 and rendered deterministically by Bloodshot.
+// Stays well below Bloodshot Metal's 64 simultaneous-layer cap (~25-40 layers/ch).
+
+priv const EXPLAIN_W:i64=1920
+priv const EXPLAIN_H:i64=1080
+priv const EXPLAIN_CH_LEN:i64=240
+priv const EXPLAIN_FRAMES:i64=1440
+
+priv const C_PURPLE:str="#B78BFF"
+priv const C_PURPLE_BORDER:str="#B78BFF99"
+priv const C_BLUE_BORDER:str="#5AB4FF99"
+priv const C_CARD_DARK:str="#0E141EF5"
+priv const C_SUB_PANEL:str="#111927F2"
+
+priv struct ExplainChrome {
+    ch_idx:i64,
+    eyebrow:str,
+    title:str,
+    takeaway:str,
+    accent:str
+}
+
+priv struct BoxCard {
+    title:str,
+    badge:str,
+    body:str,
+    accent:str,
+    border:str
+}
+
+priv fn add_explain_chrome(mut p:Project,ch:ExplainChrome,s:i64,d:i64) {
+    // Compact top progress bar (4 layers total instead of 14!)
+    let bar_x:i64=64
+    let bar_w:i64=EXPLAIN_W-128
+    let seg_w=bar_w/6
+    add_solid(mut p,"#FFFFFF18",3,.Some(r_new(bar_x,30,bar_w,6)),s,d,8,8,"normal")
+    add_solid(mut p,ch.accent,3,.Some(r_new(bar_x,30,seg_w*(ch.ch_idx+1),6)),s,d,8,8,"normal")
+    let ch_strip="01 OVERVIEW & CLIs                 02 NETWORK & CHORD                 03 CLI & 7-TAB TUI                 04 DATA STRUCTURES                 05 FAILURE DEFENSE                 06 A/B PLUGIN ROLLOUT"
+    add_text(mut p,ch_strip,"Menlo-Bold",14,C_MUTED,"left","center",r_new(bar_x,42,bar_w,22),s,d,8,8)
+
+    // Chapter eyebrow + main title
+    add_text(mut p,"■  ${ch.eyebrow}","Menlo-Bold",16,ch.accent,"left","center",r_new(64,74,1000,26),s,d,8,10)
+    add_text(mut p,ch.title,"HelveticaNeue-Bold",46,C_INK,"left","top",r_new(64,104,EXPLAIN_W-128,58),s+2,d-2,8,10)
+
+    // Bottom key-takeaway bar
+    let by:i64=EXPLAIN_H-98
+    add_card(mut p,r_new(64,by,EXPLAIN_W-128,66),12,C_PANEL,"#FFFFFF28",s+4,d-4,8,10)
+    add_text(mut p,">  ${ch.takeaway}","HelveticaNeue-Medium",22,C_INK,"left","center",r_new(88,by+8,EXPLAIN_W-176,50),s+6,d-6,8,10)
+}
+
+// 4-layer clean card (solid + border + header + body)
+priv fn add_box_card(mut p:Project,rc:Rect,c:BoxCard,at:i64,dur:i64) {
+    add_card(mut p,rc,14,C_CARD_DARK,c.border,at,dur,8,10)
+    let hdr=if c.badge.is_empty() {"●  ${c.title}"} else {"●  ${c.title}   [${c.badge}]"}
+    add_text(mut p,hdr,"Menlo-Bold",17,c.accent,"left","center",r_new(rc.x+20,rc.y+12,rc.w-40,28),at,dur,8,10)
+    add_text(mut p,c.body,"Menlo-Regular",16,C_INK,"left","top",r_new(rc.x+22,rc.y+48,rc.w-44,rc.h-60),at+4,dur-4,8,10)
+}
+
+priv fn add_arrow_h(mut p:Project,x0:i64,x1:i64,y:i64,col:str,at:i64,dur:i64,draw_f:i64) {
+    let dir:i64=if x1>=x0 {1} else {-1}
+    let ax=x1-dir*14
+    let cmds="[\"M\",${fmt_f1(x0.to_f64())},${fmt_f1(y.to_f64())}],[\"L\",${fmt_f1(x1.to_f64())},${fmt_f1(y.to_f64())}],[\"M\",${fmt_f1(ax.to_f64())},${fmt_f1((y-9).to_f64())}],[\"L\",${fmt_f1(x1.to_f64())},${fmt_f1(y.to_f64())}],[\"L\",${fmt_f1(ax.to_f64())},${fmt_f1((y+9).to_f64())}]"
+    let te="[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":$draw_f,\"value\":100}]"
+    add_path(mut p,cmds,col,3.2,"","",te,at,dur,2,8,"normal")
+}
+
+priv fn add_arrow_v(mut p:Project,x:i64,y0:i64,y1:i64,col:str,at:i64,dur:i64,draw_f:i64) {
+    let dir:i64=if y1>=y0 {1} else {-1}
+    let ay=y1-dir*14
+    let cmds="[\"M\",${fmt_f1(x.to_f64())},${fmt_f1(y0.to_f64())}],[\"L\",${fmt_f1(x.to_f64())},${fmt_f1(y1.to_f64())}],[\"M\",${fmt_f1((x-9).to_f64())},${fmt_f1(ay.to_f64())}],[\"L\",${fmt_f1(x.to_f64())},${fmt_f1(y1.to_f64())}],[\"L\",${fmt_f1((x+9).to_f64())},${fmt_f1(ay.to_f64())}]"
+    let te="[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":$draw_f,\"value\":100}]"
+    add_path(mut p,cmds,col,3.2,"","",te,at,dur,2,8,"normal")
+}
+
+// ── CHAPTER 1 (f0..f240): System Overview & Two Separate CLIs ───────────────
+priv fn explain_ch1_overview(mut p:Project) {
+    let s:i64=0
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch1_overview_clis",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:0,eyebrow:"CHAPTER 1 OF 6  ·  ARCHITECTURE",
+        title:"One Small Host Binary + Signed Plugin Ecosystem",
+        takeaway:"Keep `portal` tiny (2.1 MB) for every machine; extend it via KV-deployed signed Blood plugins.",
+        accent:C_RED
+    },s,d)
+
+    add_box_card(mut p,r_new(64,186,860,418),BoxCard {
+        title:"HOST EXECUTABLE: portal",badge:"2.1 MB · ZERO DEPS",
+        body:"Written in Blood 0.0.30 · macOS ARM64 · Linux x64/ARM64 · Windows x64\n\n• Identity & Transport   HyperDHT + Noise/UDX + Auto LAN\n• Multiwriter Rooms      Ed25519 signed DAG (up to 64 writers)\n• Auto-Merging KV        BTreeMap + batch + --at time-travel\n• Rolling Sparse Feeds   1h bounded streams · 0 KV log bloat\n• Built-in Mesh Logs     Secret-redacted `portal logs query/tail`\n• Live Folder Sync       64 KiB block reuse + conflict guard\n• Operations             7-tab `portal tui` · `portal service`\n• Plugin Supervisor      KV-only defaults + A/B crash rollback",
+        accent:C_RED,border:C_RED_BORDER
+    },s+8,d-8)
+
+    add_box_card(mut p,r_new(956,186,900,196),BoxCard {
+        title:"DEVELOPER CLI: ./portal-dev",badge:"REPO ONLY",
+        body:"Never shipped to hosts — stays in the Git checkout:\n  ./portal-dev verify       95 Blood tests + lint --dead + system-test\n  ./portal-dev plugin-test  8-act A/B rollout, rollback & sig checks\n  ./portal-dev compare      Live benchmark vs upstream Holepunch",
+        accent:C_YELLOW,border:C_YELLOW_BORDER
+    },s+24,d-24)
+
+    add_box_card(mut p,r_new(956,404,900,200),BoxCard {
+        title:"5 SIGNED PLUGINS (PURE BLOOD 0.0.30 / QUIC)",badge:"459 KB – 2.1 MB",
+        body:"• video      (portal-media)      End-to-end QUIC H.264/Opus stream\n• telemetry  (portal-telemetry)  1h metrics, GPU/USB, lazy `portal top`\n• agent      (portal-agent)      Distributed AI coding agents (0-secret)\n• compute    (portal-compute)    Sharded primes / Monte Carlo pi / hash\n• markdown   (portal-markdown)   Fugue CRDT live Markdown (2305.00583)",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+44,d-44)
+
+    // Bottom measured benchmark strip (4 compact 3-layer cards)
+    add_card(mut p,r_new(64,626,1792,318),14,C_SUB_PANEL,"#FFFFFF24",s+64,d-64,8,10)
+    add_text(mut p,"MEASURED ON BLOOD 0.0.30  (APPLE SILICON MAC vs UPSTREAM HOLEPUNCH STACK)","Menlo-Bold",16,C_BLUE,"left","center",
+        r_new(90,642,1740,28),s+66,d-66,8,10)
+
+    let metrics:[(str,str,str,str);4]=[
+        ("4.0x LOWER RTT","6 ms vs 24 ms","Chat p50 round-trip vs Holepunch",C_MINT),
+        ("3.6x THROUGHPUT","1,080 msg/s","Confirmed burst vs 300 msg/s",C_YELLOW),
+        ("14.8x FASTER OPEN","25.1 ms","8,192-event checkpoint vs 370 ms audit",C_BLUE),
+        ("8.0 MB RSS / PEER","24 LIVE WRITERS","111 ms Chord convergence · 79 links",C_RED)
+    ]
+    let mw:i64=418
+    for i in 0..4 {
+        let (lbl,val,sub,col)=metrics[i]
+        let mx=90+i.to_i64()*(mw+20)
+        add_solid(mut p,C_PANEL,12,.Some(r_new(mx,686,mw,230)),s+78+i.to_i64()*10,d-78-i.to_i64()*10,8,10,"normal")
+        add_text(mut p,lbl,"Menlo-Bold",16,col,"left","top",r_new(mx+22,704,mw-44,28),s+80+i.to_i64()*10,d-80-i.to_i64()*10,8,10)
+        add_text(mut p,val,"HelveticaNeue-Bold",40,C_INK,"left","center",r_new(mx+22,750,mw-44,64),s+84+i.to_i64()*10,d-84-i.to_i64()*10,8,10)
+        add_text(mut p,sub,"Menlo-Regular",14,C_MUTED,"left","top",r_new(mx+22,838,mw-44,58),s+88+i.to_i64()*10,d-88-i.to_i64()*10,8,10)
+    }
+}
+
+// ── CHAPTER 2 (f240..f480): Network Layer — HyperDHT, LAN & Chord Ring ──────
+priv fn explain_ch2_network(mut p:Project) {
+    let s:i64=240
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch2_network_chord",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:1,eyebrow:"CHAPTER 2 OF 6  ·  PEER-TO-PEER NETWORKING",
+        title:"HyperDHT Discovery, Auto LAN Shortest Path & Chord Overlay",
+        takeaway:"Peers connect directly via Noise/UDX (preferring LAN), and scale to 64 writers via O(log N) Chord hops.",
+        accent:C_YELLOW
+    },s,d)
+
+    // Left panel: Direct P2P + NAT Punch + Auto LAN
+    add_card(mut p,r_new(64,186,890,758),14,C_CARD_DARK,C_YELLOW_BORDER,s+6,d-6,8,10)
+    add_text(mut p,"●  1. CONNECTION SETUP  [PUBLIC-KEY PINNED NOISE/UDX]","Menlo-Bold",17,C_YELLOW,"left","center",
+        r_new(88,202,840,28),s+8,d-8,8,10)
+
+    let ax:f64=206.0; let ay:f64=368.0
+    let bx:f64=806.0; let by:f64=368.0
+    let dx:f64=506.0; let dy:f64=516.0
+    let lx:f64=506.0; let ly:f64=304.0
+
+    let rings="${circle_cmds(ax,ay,42.0,42.0)},${circle_cmds(bx,by,42.0,42.0)}"
+    add_path(mut p,rings,"#FFFFFF3A",1.8,"","","",s+10,d-10,8,10,"normal")
+    add_dot(mut p,ax,ay,13.0,C_RED,C_RED_GLOW,s+10,d-10,8,10)
+    add_dot(mut p,bx,by,13.0,C_YELLOW,C_YELLOW_GLOW,s+10,d-10,8,10)
+    add_dot(mut p,dx,dy,11.0,C_BLUE,C_BLUE_GLOW,s+18,d-18,8,10)
+    add_dot(mut p,lx,ly,11.0,C_MINT,C_MINT_GLOW,s+88,d-88,8,10)
+
+    add_text(mut p,"rosie (NAT)","Menlo-Bold",14,C_RED,"center","center",r_new(136,418,140,24),s+10,d-10,8,10)
+    add_text(mut p,"vm-eu (WAN)","Menlo-Bold",14,C_YELLOW,"center","center",r_new(736,418,140,24),s+10,d-10,8,10)
+    add_text(mut p,"HyperDHT","Menlo-Bold",14,C_BLUE,"center","center",r_new(436,538,140,24),s+18,d-18,8,10)
+    add_text(mut p,"build-1 (LAN · 0 relays)","Menlo-Bold",14,C_MINT,"center","center",r_new(376,244,260,24),s+88,d-88,8,10)
+
+    // Batched HyperDHT lookup arcs (1 path layer!)
+    let dht_arcs="[\"M\",${fmt_f1(ax)},${fmt_f1(ay)}],[\"C\",${fmt_f1(ax+80.0)},${fmt_f1(dy)},${fmt_f1(dx-90.0)},${fmt_f1(dy)},${fmt_f1(dx)},${fmt_f1(dy)}],[\"M\",${fmt_f1(bx)},${fmt_f1(by)}],[\"C\",${fmt_f1(bx-80.0)},${fmt_f1(dy)},${fmt_f1(dx+90.0)},${fmt_f1(dy)},${fmt_f1(dx)},${fmt_f1(dy)}]"
+    add_path(mut p,dht_arcs,C_BLUE,2.4,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":28,\"value\":100}]",s+22,d-22,4,10,"normal")
+
+    // Direct punched beam + LAN shortcut
+    add_arc(mut p,ax,ay,ax+160.0,ay+44.0,bx-160.0,by+44.0,bx,by,"#FFFFFF",C_YELLOW_GLOW,3.6,s+58,d-58,22,0,0,4,10)
+    add_burst(mut p,201,(ax+bx)*0.5,ay+30.0,"#FFFFFF",C_YELLOW,C_RED_GLOW,28,150,s+78,28)
+    add_arc(mut p,ax,ay,ax+90.0,ly-8.0,lx-90.0,ly-8.0,lx,ly,C_MINT,C_MINT_GLOW,3.8,s+94,d-94,18,0,0,4,10)
+
+    add_box_card(mut p,r_new(92,598,834,322),BoxCard {
+        title:"HOW ROUTING DECIDES",badge:"ZERO TRUST BROKERS",
+        body:"1. Identity      Every dir holds a 32-byte Ed25519 `.peer-seed`.\n                 Peers pin exact 64-hex public keys.\n2. Discovery     HyperDHT locates peer endpoints (IP + UDP port).\n3. LAN Shortcut  If peer IPv4 matches a local interface subnet,\n                 Portal selects `route=lan` directly (0 relays).\n4. WAN Direct    Simultaneous UDP hole punch (`route=direct`).\n5. Relay Option  `--via RELAY_KEY` forwards encrypted checks\n                 when strict symmetric NATs block UDP punch.",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+30,d-30)
+
+    // Right panel: Chord Overlay Ring (<=16 full mesh, 17..64 Chord)
+    add_card(mut p,r_new(980,186,876,758),14,C_CARD_DARK,C_BLUE_BORDER,s+12,d-12,8,10)
+    add_text(mut p,"●  2. MULTIWRITER SCALING  [CHORD OVERLAY UP TO 64 PEERS]","Menlo-Bold",17,C_BLUE,"left","center",
+        r_new(1004,202,824,28),s+14,d-14,8,10)
+
+    let rcx:f64=1418.0; let rcy:f64=440.0; let rr:f64=144.0
+    let pts_x:Vec<f64>=[]
+    let pts_y:Vec<f64>=[]
+    for i in 0..8 {
+        let ang=(-90.0+i.to_f64()*45.0)*PI/180.0
+        pts_x.push(rcx+rr*std.f64.cos(ang))
+        pts_y.push(rcy+rr*std.f64.sin(ang))
+    }
+    let chords=std.bytes.Bytes.new()
+    chords.push_str(circle_cmds(rcx,rcy,rr,rr))
+    for i in 0..8 {
+        let nxt=(i+1)%8
+        chords.push_str(",[\"M\",${fmt_f1(pts_x[i])},${fmt_f1(pts_y[i])}],[\"L\",${fmt_f1(pts_x[nxt])},${fmt_f1(pts_y[nxt])}]")
+    }
+    add_path(mut p,chords.to_str() ?? "","#4AFFDC66",2.2,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":30,\"value\":100}]",s+26,d-26,4,10,"normal")
+
+    let fingers="[\"M\",${fmt_f1(pts_x[0])},${fmt_f1(pts_y[0])}],[\"L\",${fmt_f1(pts_x[2])},${fmt_f1(pts_y[2])}],[\"M\",${fmt_f1(pts_x[0])},${fmt_f1(pts_y[0])}],[\"L\",${fmt_f1(pts_x[4])},${fmt_f1(pts_y[4])}],[\"M\",${fmt_f1(pts_x[1])},${fmt_f1(pts_y[1])}],[\"L\",${fmt_f1(pts_x[5])},${fmt_f1(pts_y[5])}]"
+    add_path(mut p,fingers,C_YELLOW,2.8,"","","[{\"at\":0,\"value\":0,\"ease\":\"smooth\"},{\"at\":26,\"value\":100}]",s+62,d-62,4,10,"normal")
+
+    // Batch all 8 node dots as ONE filled path (2 layers instead of 24!)
+    let node_circles=std.bytes.Bytes.new()
+    for i in 0..8 {
+        if i>0 {node_circles.push_str(",")}
+        node_circles.push_str(circle_cmds(pts_x[i],pts_y[i],11.0,11.0))
+    }
+    add_path(mut p,node_circles.to_str() ?? "",C_MINT,2.0,C_PANEL_HI,"","",s+22,d-22,6,10,"normal")
+    add_dot(mut p,pts_x[0],pts_y[0],12.0,C_RED,C_RED_GLOW,s+28,d-28,6,10)
+    add_text(mut p,"OWNER (OFFLINE OK!)","Menlo-Bold",13,C_RED,"center","center",r_new(r_i64(pts_x[0])-96,r_i64(pts_y[0])-36,192,22),s+32,d-32,8,10)
+    add_text(mut p,"O(log N)\nfingers","Menlo-Bold",16,C_YELLOW,"center","center",r_new(r_i64(rcx)-65,r_i64(rcy)-24,130,48),s+74,d-74,8,10)
+
+    add_box_card(mut p,r_new(1008,614,820,306),BoxCard {
+        title:"CHORD OVERLAY PROPERTIES",badge:"VERIFIED AT 24–64 PEERS",
+        body:"• <= 16 writers: Full mesh (every peer dials every peer).\n• 17..64 writers: Sorted public-key ring + finger table\n  at offsets +1, +2, +4, +8, +16, +32 + predecessor.\n• 24-writer live test: only 79 links (vs 276 full-mesh).\n• Owner-offline resilience: stopping the room owner does\n  NOT stop gossip — remaining peers converged in 104 ms,\n  and the owner caught up automatically on reconnect.",
+        accent:C_BLUE,border:C_BLUE_BORDER
+    },s+46,d-46)
+}
+
+// ── CHAPTER 3 (f480..f720): CLI Tools, Live TUI & Agent --stdio API ─────────
+priv fn explain_ch3_cli_tui(mut p:Project) {
+    let s:i64=480
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch3_cli_tui",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:2,eyebrow:"CHAPTER 3 OF 6  ·  CLI & OPERATOR WORKFLOW",
+        title:"Zero-Config CLI, Interactive 7-Tab TUI & Agent Pipe API",
+        takeaway:"Run one CLI for humans (`portal tui`), shell scripts (`put`/`logs`/`top`), or piped agents (`watch --stdio`).",
+        accent:C_MINT
+    },s,d)
+
+    add_terminal(mut p,r_new(64,186,890,424),
+        TermChrome {title:"OPERATOR TERMINAL  ·  KV-ONLY ROOM WORKFLOW",badge:"ZERO CONFIG FILES",accent:C_MINT,border:C_MINT_BORDER},
+        ["> portal init --defaults",
+         "ROOM c41ed52d...  Seeded index=latest + default=telemetry",
+         "> portal invite BUILD1_KEY && portal watch start",
+         "running listening=1 connected=7 peers=10 lan=1 direct=6",
+         "> portal plugin enable video --host build-1 send ROSIE_KEY",
+         "enabled name=video target=build-1 autoupdate=true",
+         "> portal top --host build-1 --limit 4",
+         "TOP build-1 (windows/x64) CPU now=22% p95=18% MEM=25%",
+         "> portal logs tail --app plugin",
+         "INFO build-1/plugin promoted video slot=b version=0.5.4"],
+        [C_INK,C_MINT,C_INK,C_YELLOW,C_INK,C_MINT,C_INK,C_BLUE,C_INK,C_MINT],s+8,d-8,12)
+
+    add_box_card(mut p,r_new(64,630,890,314),BoxCard {
+        title:"EMBEDDED AGENT API: portal watch --stdio",badge:"JSON LINES",
+        body:"Programs & AI agents spawn ONE worker and speak framed JSONL:\n\n  stdin  -> {\"id\":1,\"args\":[\"batch\",\"put\",\"jobs/7/state\",\"running\"]}\n  stdout <- {\"id\":1,\"ok\":true,\"event\":\"9f21ab...\"}\n  stdout <- {\"type\":\"kv\",\"key\":\"jobs/7/result\",\"value\":\"done\"}\n\n• Single persistent worker: no polling, instant push events.\n• Same Ed25519 signing, verification & Chord replication.",
+        accent:C_YELLOW,border:C_YELLOW_BORDER
+    },s+72,d-72)
+
+    // Right: Crisp rendered 7-Tab `portal tui` mockup (only 8 layers total!)
+    add_card(mut p,r_new(980,186,876,758),14,"#070B11F8",C_MINT_BORDER,s+20,d-20,8,10)
+    add_text(mut p,"+- PORTAL TUI -------------------------- ● WATCH ON (7/10) -+","Menlo-Bold",16,C_MINT,"left","center",
+        r_new(1004,204,828,28),s+22,d-22,8,10)
+    add_solid(mut p,C_MINT,5,.Some(r_new(1004,242,114,28)),s+26,d-26,6,10,"normal")
+    add_text(mut p," 1 Overview   2 Peers(11)   3 KV(498)   4 Chat   5 Feeds   6 Plugins   7 Logs","Menlo-Bold",14,C_INK,"left","center",
+        r_new(1004,242,828,28),s+26,d-26,6,10)
+    add_text(mut p," 1 Overview ","Menlo-Bold",14,C_BG,"left","center",
+        r_new(1004,242,114,28),s+26,d-26,6,10)
+
+    let tui_top="LIVE FLEET TELEMETRY (8 HOSTS · ROLLING FEED + KV)\n\nrosie     CPU [##........] 18%  RAM [####......] 37%  macOS arm64  2s\nbuild-1   CPU [##........] 22%  RAM [###.......] 25%  Win RTX5090  1s\nvm-us     CPU [#.........]  9%  RAM [##........] 19%  Linux US     3s\nvm-eu     CPU [#.........] 11%  RAM [##........] 21%  Linux EU     2s\nvm-asia   CPU [#.........]  8%  RAM [##........] 18%  Linux Asia   4s\njetson-9  CPU [#.........] 14%  RAM [###.......] 31%  Linux arm64  2s"
+    add_text(mut p,tui_top,"Menlo-Regular",15,C_INK,"left","top",
+        r_new(1004,288,828,270),s+34,d-34,8,10)
+    add_solid(mut p,"#243548FF",1,.Some(r_new(1004,568,828,2)),s+38,d-38,6,10,"normal")
+    let tui_bot="TAB 6 PLUGINS (KV)  &  TAB 7 SIGNED LOGS (LIVE)\n\n@default   telemetry  enabled  a:0.5.4  run --interval auto\n@default   markdown   enabled  a:0.5.4  sync live-notes ./fleet-notes.md\n@build-1   video      enabled  b:0.5.4  send c41ed52d...\n\nINFO  build-1/plugin  promoted video slot=b version=0.5.4\nINFO  vm-eu/plugin    promoted markdown slot=a version=0.5.4\nINFO  rosie/plugin    promoted telemetry slot=a version=0.5.4"
+    add_text(mut p,tui_bot,"Menlo-Regular",15,C_MINT,"left","top",
+        r_new(1004,588,828,295),s+42,d-42,8,10)
+    add_text(mut p,"1-7/Tab tabs · j/k move · w watch · m chat · a put KV · d del · q quit","Menlo-Bold",14,C_BLUE,"left","center",
+        r_new(1004,900,828,28),s+30,d-30,8,10)
+}
+
+// ── CHAPTER 4 (f720..f960): Four Purpose-Built Data Structures ──────────────
+priv fn explain_ch4_data(mut p:Project) {
+    let s:i64=720
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch4_data_structures",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:3,eyebrow:"CHAPTER 4 OF 6  ·  DATA STRUCTURES",
+        title:"Four Purpose-Built Data Planes (Pick the Right Tool)",
+        takeaway:"Permanent state lives in signed DAG + KV; high-rate streams use rolling feeds; text uses Fugue CRDT.",
+        accent:C_BLUE
+    },s,d)
+
+    add_box_card(mut p,r_new(64,186,880,366),BoxCard {
+        title:"1. SIGNED CAUSAL DAG (.portal/cores)",badge:"PCR1 · PERMANENT",
+        body:"Format: PCR1 | owner | writer | seq | parents[] | topic | body | Ed25519\n\n• Each writer appends a hash-chained sequence citing observed tips.\n• Topological sort by (height, id) gives 100% deterministic order.\n• Local authenticated checkpoint (`portal checkpoint`) caches state:\n  reopening 8,192 events drops from 370 ms -> 25.1 ms (14.8x).\n• `portal audit` independently re-verifies every Ed25519 signature.\n• Limits: 64 writers · 65,536 events · 16 MiB per room.",
+        accent:C_RED,border:C_RED_BORDER
+    },s+8,d-8)
+
+    add_box_card(mut p,r_new(976,186,880,366),BoxCard {
+        title:"2. AUTO-MERGING BTREEMAP KV",badge:"DETERMINISTIC LWW",
+        body:"Projected directly from `@kv1` events in the signed DAG:\n\n• Atomic multi-key updates: `portal batch put k1 v1 put k2 v2`\n• Ordered range & prefix queries: `ls plugins/`, `range a z`\n• Full time-travel & diffs: `get key --at EVENT`, `diff E1 E2`\n• Zero locks needed: concurrent offline edits merge cleanly.\n• Single source of truth for plugin config (`plugins/index`,\n  `plugins/defaults/*`, `plugins/desired/@<host>/*`).",
+        accent:C_YELLOW,border:C_YELLOW_BORDER
+    },s+28,d-28)
+
+    add_box_card(mut p,r_new(64,574,880,368),BoxCard {
+        title:"3. ROLLING SPARSE FEEDS (.portal/feeds)",badge:"0 KV LOG GROWTH",
+        body:"Per-writer signed 64-record `.fseg` chunks with monotonic `seq`:\n\n• Bounded retention (default 1 hour): old chunks prune locally.\n• Eager 30-second hot window gossips live across Chord overlay.\n• Dynamic mesh budget: 4 KB/s/node (cadence scales 2 s -> 30 s).\n• Lazy on-demand backfill: `portal feed pull` fetches older 1h data\n  only when requested — never floods the mesh.\n• Powers `portal-telemetry` metrics AND built-in `portal logs`.",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+48,d-48)
+
+    add_box_card(mut p,r_new(976,574,880,368),BoxCard {
+        title:"4. FUGUE TREE CRDT (arXiv:2305.00583)",badge:"ZERO INTERLEAVING",
+        body:"Built into `portal-markdown` over signed `core` log (`md-<doc>`):\n\n  Parent '\\n' -> right_children sorted by (replica, counter):\n    |-- [build-1:1] \"- build-1: RTX 5090 ready\\n\"\n    |-- [rosie:106] \"- rosie: edited live on disk\\n\"\n    `-- [vm-eu:1]   \"- vm-eu: concurrent check-in\\n\"\n\n• Concurrent inserts at the SAME offset form disjoint subtrees.\n• Line-LCS diff -> surgical ops; 8/8 hosts converged byte-identical!",
+        accent:C_PURPLE,border:C_PURPLE_BORDER
+    },s+68,d-68)
+}
+
+// ── CHAPTER 5 (f960..f1200): Failure Protection & Security Defenses ─────────
+priv fn explain_ch5_defense(mut p:Project) {
+    let s:i64=960
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch5_failure_defense",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:4,eyebrow:"CHAPTER 5 OF 6  ·  FAILURE PROTECTION & SECURITY",
+        title:"Fail-Closed Verification, Self-Healing Storage & Privacy Guards",
+        takeaway:"Untrusted bytes never execute; corrupt caches auto-heal; secrets are redacted before leaving any host.",
+        accent:C_RED
+    },s,d)
+
+    let gw:i64=410
+    let gy:i64=190
+    let gh:i64=248
+    let gates:[(str,str,str,str,str);4]=[
+        ("GATE 1 · ED25519","SIGNATURES","Every room event & index sig\n(`plugins-index.json.sig`) is\nverified with pinned 32B keys.\n\nTampered -> REJECTED",C_RED,C_RED_BORDER),
+        ("GATE 2 · SHA-256","DIGEST","Downloaded plugin archive must\nmatch the signed SHA-256 hex\ndigest byte-for-byte.\n\nMismatch -> DELETED",C_YELLOW,C_YELLOW_BORDER),
+        ("GATE 3 · CHECK","PROBE","Staged binary runs\n`<bin> --self-check` (10 s cap)\nBEFORE any slot flip occurs.\n\nNon-zero -> ABORTED",C_BLUE,C_BLUE_BORDER),
+        ("GATE 4 · PROMOTE","HEALTH","New slot starts with\n`pending: true`. An early exit\ntriggers instant rollback.\n\nCrash -> ROLL BACK",C_MINT,C_MINT_BORDER)
+    ]
+    for i in 0..4 {
+        let (t,b,body,acc,brd)=gates[i]
+        let gx=64+i.to_i64()*(gw+50)
+        add_box_card(mut p,r_new(gx,gy,gw,gh),BoxCard {
+            title:t.clone(),badge:b.clone(),body:body.clone(),accent:acc.clone(),border:brd.clone()
+        },s+10+i.to_i64()*16,d-10-i.to_i64()*16)
+        if i<3 {
+            add_arrow_h(mut p,gx+gw+6,gx+gw+44,gy+gh/2,acc,s+22+i.to_i64()*16,d-22-i.to_i64()*16,12)
+        }
+    }
+
+    let pw:i64=576
+    add_box_card(mut p,r_new(64,468,pw,472),BoxCard {
+        title:"STORAGE & NETWORK RECOVERY",badge:"11 HOSTS TESTED",
+        body:"• Corrupt checkpoint?\n  Portal detects bad index MAC/hash and\n  automatically replays signed `.portal/cores`\n  with zero data loss.\n\n• Interrupted write?\n  Truncated journal tail is repaired safely.\n\n• Tampered signed grant/event?\n  Fails closed on both startup & `audit`.\n\n• Offline peers or dead owner?\n  Writes commit locally and merge on sync.",
+        accent:C_BLUE,border:C_BLUE_BORDER
+    },s+68,d-68)
+
+    add_box_card(mut p,r_new(672,468,pw,472),BoxCard {
+        title:"SECRET & PRIVACY GUARDS",badge:"DEFENSE IN DEPTH",
+        body:"• `portal logs` redacts at emission:\n  `Bearer ...`, `token=`, `secret=`,\n  `password=`, `api_key=`, `sk-`, `ghp_`\n  -> `[REDACTED]` before disk or wire.\n\n• `portal top` reports ONLY process\n  executable basenames (`comm`) — NEVER\n  full command-line `argv` secrets.\n\n• `portal-agent` wraps credentials via\n  external `auth exec` (zero secret env).",
+        accent:C_YELLOW,border:C_YELLOW_BORDER
+    },s+82,d-82)
+
+    add_box_card(mut p,r_new(1280,468,pw,472),BoxCard {
+        title:"RUNTIME & BOOT SURVIVABILITY",badge:"ALWAYS ON",
+        body:"• `portal service install` registers:\n  launchd (macOS) · systemd (Linux)\n  Task Scheduler (Windows) -> auto-restarts\n  after reboot or crash.\n\n• Automatic `PORTAL_BIN` injection from\n  `self_path()` guarantees plugins find\n  `portal` even in minimal daemon PATHs.\n\n• Folder sync refuses to overwrite\n  conflicting local edits on receivers.",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+96,d-96)
+}
+
+// ── CHAPTER 6 (f1200..f1440): KV-Driven Plugins & A/B Slot Rollout ──────────
+priv fn explain_ch6_ab_rollout(mut p:Project) {
+    let s:i64=1200
+    let d:i64=EXPLAIN_CH_LEN
+    add_marker(mut p,"ch6_ab_plugin_rollout",s)
+    add_explain_chrome(mut p,ExplainChrome {
+        ch_idx:5,eyebrow:"CHAPTER 6 OF 6  ·  FLEET DEPLOYMENT",
+        title:"Zero-Config KV Desired State & Automatic A/B Rollouts",
+        takeaway:"Declare desired plugins in Portal KV; every host verifies, A/B-swaps, promotes, or auto-rolls back safely.",
+        accent:C_MINT
+    },s,d)
+
+    add_box_card(mut p,r_new(64,186,1792,162),BoxCard {
+        title:"STEP 1 · DECLARE DESIRED STATE IN PORTAL KV  (ZERO .portal/plugins.json ON ANY HOST)",badge:"REPLICATED TO ALL PEERS",
+        body:"  plugins/index                     ->  https://github.com/timcash/portal/releases/latest/download/plugins-index.json  (key 29e2a663...)\n  plugins/defaults/telemetry        ->  ALL hosts automatically install & run `telemetry` (and `markdown sync live-notes ./fleet-notes.md`)\n  plugins/desired/@build-1/video    ->  ONLY `build-1` downloads & runs `video` (other 7 hosts ignore it; `unset --host` reverts to default)",
+        accent:C_YELLOW,border:C_YELLOW_BORDER
+    },s+8,d-8)
+
+    add_arrow_v(mut p,420,352,396,C_YELLOW,s+22,d-22,10)
+    add_arrow_v(mut p,1460,352,396,C_YELLOW,s+22,d-22,10)
+
+    add_box_card(mut p,r_new(64,400,850,252),BoxCard {
+        title:"STEP 2 · STAGE INTO INACTIVE SLOT (.portal/plugins/)",badge:"ZERO DOWNTIME",
+        body:"  +-------------------------+       +-------------------------+\n  |  SLOT A  (v0.5.3)       |       |  SLOT B  (v0.5.4 NEW)   |\n  |  RUNNING · KNOWN GOOD   |  ==>  |  verify sig + sha256    |\n  |  untouched during stage |       |  run --self-check -> OK |\n  +-------------------------+       +-------------------------+\n\n  Flip `state.json`: active=\"b\", prev=\"a:0.5.3\", pending=true",
+        accent:C_BLUE,border:C_BLUE_BORDER
+    },s+30,d-30)
+
+    add_arrow_h(mut p,922,980,478,C_MINT,s+56,d-56,14)
+    add_arrow_h(mut p,922,980,616,C_RED,s+72,d-72,14)
+
+    add_box_card(mut p,r_new(988,400,868,166),BoxCard {
+        title:"PATH A · HEALTHY START -> PROMOTE SLOT B",badge:"PENDING -> FALSE",
+        body:"New child stays healthy past promotion window:\n  • `state.json`: pending=false, failures=0, prev=a:0.5.3\n  • Emits signed mesh log: `INFO promoted <plugin> slot=b version=0.5.4`",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+64,d-64)
+
+    add_box_card(mut p,r_new(988,586,868,186),BoxCard {
+        title:"PATH B · EARLY CRASH -> AUTO-ROLLBACK TO SLOT A",badge:"NO CRASH LOOPS",
+        body:"New child exits before promotion window:\n  • Immediately flips `active` back to `a` (v0.5.3) and restarts Slot A\n  • Records `failed_sha256` -> refuses to re-install broken build\n  • Emits signed mesh log: `WARN rolled-back <plugin> b:0.5.4 -> a:0.5.3`",
+        accent:C_RED,border:C_RED_BORDER
+    },s+82,d-82)
+
+    add_box_card(mut p,r_new(64,672,850,270),BoxCard {
+        title:"VERIFIED LIVE ACROSS 8 REAL HOSTS (3 CONTINENTS)",badge:"v0.5.4 · BLOOD 0.0.30",
+        body:"• macOS ARM64 (rosie) · Windows x64 (build-1 · RTX 5090)\n• Linux x64 (vm-us · vm-eu · vm-asia) · ARM64 (jetson-9/13 · revpi)\n• 8/8 hosts auto-installed `markdown` + A/B-swapped `telemetry`\n• 8/8 hosts converged `fleet-notes.md` to identical SHA-256\n• Zero servers · Zero config files · Pure Blood 0.0.30",
+        accent:C_MINT,border:C_MINT_BORDER
+    },s+104,d-104)
+
+    add_card(mut p,r_new(988,792,868,150),14,C_SUB_PANEL,C_PURPLE_BORDER,s+110,d-110,8,10)
+    add_text(mut p,"OBSERVE EVERY ROLLOUT FROM ANY PEER:","Menlo-Bold",16,C_PURPLE,"left","center",
+        r_new(1012,808,820,24),s+112,d-112,8,10)
+    add_typing_text(mut p,"> portal logs query --app plugin --since 10m","Menlo-Bold",19,C_INK,
+        r_new(1012,844,820,30),s+118,d-118,24,10)
+    add_text(mut p,"github.com/timcash/portal  ·  Built with Blood 0.0.30 & Bloodshot","Menlo-Bold",16,C_MINT,"left","center",
+        r_new(1012,894,820,28),s+132,d-132,8,10)
+    add_burst(mut p,601,1810.0,906.0,C_MINT,C_YELLOW,C_BLUE_GLOW,32,160,s+136,36)
+}
+
+priv fn build_explainer() -> Project {
+    let p=project_new_len(EXPLAIN_W,EXPLAIN_H,EXPLAIN_FRAMES)
+    add_gradient(mut p,"#05070B","#0C1320",135,.None,0,EXPLAIN_FRAMES,0,0)
+    add_starfield(mut p)
+    explain_ch1_overview(mut p)
+    explain_ch2_network(mut p)
+    explain_ch3_cli_tui(mut p)
+    explain_ch4_data(mut p)
+    explain_ch5_defense(mut p)
+    explain_ch6_ab_rollout(mut p)
+    p
+}

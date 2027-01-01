@@ -2,7 +2,7 @@
 
 Connect two computers by exchanging public keys. Portal uses HyperDHT to find the other machine and prefers a reachable LAN connection when it detects a shared network. Each machine runs one native executable.
 
-[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v054) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
+[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v054) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md) · [Video](docs/video.md)
 
 | Choose a build | What you can do |
 |---|---|

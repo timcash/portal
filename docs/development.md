@@ -40,7 +40,7 @@ cd portal
 | `./portal-dev workflow-test` | Run the end-to-end 6-act [Planner → Worker → Audit storyline](workflows.md) locally or against a remote `#metal` peer |
 | `./portal-dev fleet-test` | Join all online `#metal` hosts into one shared multiwriter KV room, write concurrently + offline, and audit identical `VIEW` hashes |
 | `./portal-dev scale-test` | Spawn 4–64 live `portal watch --stdio` peers locally to test Chord overlay formation, concurrent KV convergence, owner-offline resilience, and RSS |
-| `./portal-dev video` | Generate and render the Bloodshot overview video (`wide`, `square`, `tall`, or `all`) plus optional contact sheets and QA |
+| `./portal-dev video` | Generate and render Bloodshot overview/explainer videos (`wide`, `square`, `tall`, `explain`, or `all`) plus contact sheets and QA (see [docs/video.md](video.md)) |
 | `./portal-dev storage-test` | Measure local write speed, reopen 8,192 records, test recovery and migrate a legacy room |
 | `./portal-dev verify` | Run tests, checks, build, CLI smoke test and offline system test |
 | `./portal-dev system-test` | Exercise the release binary with concurrent writers and a live KV reader |

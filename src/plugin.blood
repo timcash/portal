@@ -506,15 +506,26 @@ priv fn plugin_args(a:[str]) -> bool {
         }
         return true
     }
-    if sub=="install" || sub=="disable" || sub=="mesh-disable" || sub=="rollback" {
+    if sub=="install" || sub=="disable" || sub=="rollback" {
         return a.len()==3 && valid_plugin_name(a[2])
+    }
+    if sub=="mesh-disable" {
+        if a.len()==3 {return valid_plugin_name(a[2])}
+        return a.len()==5 && valid_plugin_name(a[2]) && (a[3]=="--host" || a[3]=="--node") && valid_host_label(a[4])
     }
     if sub=="update" {
         if a.len()==2 {return true}
         return a.len()==3 && valid_plugin_name(a[2])
     }
-    if sub=="enable" || sub=="mesh-enable" || sub=="run" {
+    if sub=="enable" || sub=="run" {
         return a.len()>=3 && valid_plugin_name(a[2])
+    }
+    if sub=="mesh-enable" {
+        if a.len()<3 || !valid_plugin_name(a[2]) {return false}
+        if a.len()>=4 && (a[3]=="--host" || a[3]=="--node") {
+            return a.len()>=5 && valid_host_label(a[4])
+        }
+        return true
     }
     if sub=="sign" {
         return a.len()==3 && !a[2].is_empty()
@@ -540,9 +551,11 @@ priv fn upsert_plugin_spec(mut list:Vec<PluginSpec>,spec:PluginSpec) {
     })
 }
 
-// Overlay replicated mesh KV (`plugins/index` and `plugins/desired/<name>`) onto
-// any local `.portal/plugins.json`. If a local file pinned a signing_key, keep it.
-priv fn merge_mesh_plugins_config(base:PluginsConfig,room:Room) -> (PluginsConfig,bool) {
+// Overlay replicated mesh KV (`plugins/index`, fleet-wide `plugins/desired/<name>`,
+// and host-specific `plugins/desired/@<host>/<name>`) onto any local `.portal/plugins.json`.
+// Host-specific desired entries override fleet-wide ones for that host only.
+// If a local file pinned a signing_key, keep it.
+priv fn merge_mesh_plugins_config(base:PluginsConfig,room:Room,host:str) -> (PluginsConfig,bool) {
     let cfg=PluginsConfig {
         index:base.index.clone(),
         signing_key:base.signing_key.clone(),
@@ -578,15 +591,16 @@ priv fn merge_mesh_plugins_config(base:PluginsConfig,room:Room) -> (PluginsConfi
             }
             let lo=std.Bound.Included {value:PLUGINS_KV_DESIRED.clone()}
             let hi=prefix_end(PLUGINS_KV_DESIRED)
+            // Pass 1: fleet-wide desired plugins (`plugins/desired/<name>`)
             idx.for_each_range(lo,hi,|k:str,v:str| {
-                let name=k[PLUGINS_KV_DESIRED.len()..k.len()]
-                if valid_plugin_name(name) {
+                let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
+                if !rest.starts_with("@") && valid_plugin_name(rest) {
                     let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
                         std.json.Bad {..}=>std.Option.None
                     }
                     match spec_opt {
                         .Some(sp)=>{
-                            if sp.name==name {
+                            if sp.name==rest {
                                 upsert_plugin_spec(mut cfg.plugins,sp)
                                 used_kv=true
                             }
@@ -595,13 +609,36 @@ priv fn merge_mesh_plugins_config(base:PluginsConfig,room:Room) -> (PluginsConfi
                     }
                 }
             })
+            // Pass 2: host-specific desired plugins (`plugins/desired/@<host>/<name>`)
+            if !host.is_empty() {
+                let host_prefix="${PLUGINS_KV_DESIRED}@$host/"
+                let hlo=std.Bound.Included {value:host_prefix.clone()}
+                let hhi=prefix_end(host_prefix)
+                idx.for_each_range(hlo,hhi,|k:str,v:str| {
+                    let name=k[host_prefix.len()..k.len()]
+                    if valid_plugin_name(name) {
+                        let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
+                            std.json.Bad {..}=>std.Option.None
+                        }
+                        match spec_opt {
+                            .Some(sp)=>{
+                                if sp.name==name {
+                                    upsert_plugin_spec(mut cfg.plugins,sp)
+                                    used_kv=true
+                                }
+                            },
+                            .None=>{}
+                        }
+                    }
+                })
+            }
         },
         .None=>{}
     }
     (cfg,used_kv)
 }
 
-priv fn load_effective_plugins_config() -> (PluginsConfig,str) needs {Box,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+priv fn load_effective_plugins_config() -> (PluginsConfig,str) needs {Box,std.sys.Env,std.sys.Process,std.sys.Fs} fails {SyncError,std.sys.IoError} {
     let has_file=std.sys.Fs.exists(PLUGINS_CONFIG)?
     let base=if has_file {load_plugins_config()?} else {empty_plugins_config()}
     let room_opt:std.Option<Room>=try {std.Option.Some(load_room()?)} catch {
@@ -610,7 +647,8 @@ priv fn load_effective_plugins_config() -> (PluginsConfig,str) needs {Box,std.sy
     }
     match room_opt {
         .Some(room)=>{
-            let (merged,used_kv)=merge_mesh_plugins_config(base,room)
+            let host=local_host_name()
+            let (merged,used_kv)=merge_mesh_plugins_config(base,room,host)
             let src=if has_file && used_kv {"file+mesh-kv"} else if used_kv {"mesh-kv"} else if has_file {"file"} else {"none"}
             (merged,src)
         },
@@ -727,18 +765,29 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
     }
     if sub=="mesh-enable" {
         let name=a[2]
+        let target_host=""
+        let arg_start:u64=3
+        if a.len()>=5 && (a[3]=="--host" || a[3]=="--node") {
+            target_host=sanitize_host_label(a[4])
+            arg_start=5
+        }
         let run_args=Vec.new<str>()
-        for i in 3..a.len() {run_args.push(a[i].clone())}
+        for i in arg_start..a.len() {run_args.push(a[i].clone())}
         let spec=PluginSpec {name:name.clone(),enabled:true,autoupdate:true,args:run_args}
-        plugin_write_kv("${PLUGINS_KV_DESIRED}$name",std.json.encode(spec))?
-        std.sys.Stdio.write_out("mesh-enabled name=$name autoupdate=true\n")?
+        let kv_key=if target_host.is_empty() {"${PLUGINS_KV_DESIRED}$name"} else {"${PLUGINS_KV_DESIRED}@$target_host/$name"}
+        plugin_write_kv(kv_key,std.json.encode(spec))?
+        let scope=if target_host.is_empty() {"all"} else {target_host}
+        std.sys.Stdio.write_out("mesh-enabled name=$name target=$scope autoupdate=true\n")?
         return 0
     }
     if sub=="mesh-disable" {
         let name=a[2]
+        let target_host=if a.len()==5 {sanitize_host_label(a[4])} else {""}
         let spec=PluginSpec {name:name.clone(),enabled:false,autoupdate:false,args:Vec.new<str>()}
-        plugin_write_kv("${PLUGINS_KV_DESIRED}$name",std.json.encode(spec))?
-        std.sys.Stdio.write_out("mesh-disabled name=$name\n")?
+        let kv_key=if target_host.is_empty() {"${PLUGINS_KV_DESIRED}$name"} else {"${PLUGINS_KV_DESIRED}@$target_host/$name"}
+        plugin_write_kv(kv_key,std.json.encode(spec))?
+        let scope=if target_host.is_empty() {"all"} else {target_host}
+        std.sys.Stdio.write_out("mesh-disabled name=$name target=$scope\n")?
         return 0
     }
     if sub=="init" {
@@ -869,7 +918,8 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         return 0
     }
     let sig_label=if cfg.signing_key.is_empty() {"none"} else {cfg.signing_key[0..12]}
-    std.sys.Stdio.write_out("source=$src index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
+    let host=local_host_name()
+    std.sys.Stdio.write_out("source=$src host=$host index=${cfg.index} signing_key=$sig_label check_interval_sec=${cfg.check_interval_sec}\n")?
     for spec in cfg.plugins {
         let st=load_slot_state(spec.name)?
         let slot=if st.active.is_empty() {"none"} else {st.active}
@@ -975,8 +1025,8 @@ priv fn handle_child_exit(mut mp:ManagedPlugin,now:u64) needs {std.sys.Fs,std.sy
     mp.wait_ns=std.num.min(mp.wait_ns*2,15*SECOND_NS)
 }
 
-priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
-    needs {Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,pair:[u8],host:str,now:u64)
+    needs {Box,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
     if now<sup.last_sync+PLUGIN_SYNC_NS {return}
     sup.last_sync=now
 
@@ -1000,7 +1050,16 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
             .None=>false
         }
         if exited {
+            let pname=sup.managed[i].name.clone()
+            let pslot=sup.managed[i].slot.clone()
+            let pver=sup.managed[i].version.clone()
             handle_child_exit(mut sup.managed[i],now)
+            let after=try {load_slot_state(pname)?} catch {SyncError {..}=>empty_slot_state(),std.sys.IoError {..}=>empty_slot_state()}
+            if after.active!=pslot && !after.active.is_empty() {
+                emit_mesh_log(room,pair,LogEvent {host:host.clone(),app:"plugin",level:"warn",msg:"rolled-back $pname $pslot:$pver -> ${after.active}:${after.active_version}"})
+            } else {
+                emit_mesh_log(room,pair,LogEvent {host:host.clone(),app:"plugin",level:"warn",msg:"exited $pname slot=$pslot version=$pver (restarting)"})
+            }
             continue
         }
         let running=match sup.managed[i].child {.Some(_)=>true,.None=>false}
@@ -1021,13 +1080,15 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
                 }
                 if saved {
                     sup.managed[i].wait_ns=SECOND_NS
-                    std.sys.Stdio.eprintln("Plugin ${sup.managed[i].name}: promoted slot ${sup.managed[i].slot} (${sup.managed[i].version})")
+                    let pmsg="promoted ${sup.managed[i].name} slot=${sup.managed[i].slot} version=${sup.managed[i].version}"
+                    std.sys.Stdio.eprintln("Plugin $pmsg")
+                    emit_mesh_log(room,pair,LogEvent {host:host.clone(),app:"plugin",level:"info",msg:pmsg})
                 }
             }
         }
     }
 
-    // 2. Build effective config from optional local plugins.json + replicated mesh KV.
+    // 2. Build effective config from optional local plugins.json + replicated mesh KV (fleet + per-host).
     let has_file=std.sys.Fs.exists(PLUGINS_CONFIG) ?? false
     let base=if has_file {
         try {load_plugins_config()?} catch {
@@ -1035,7 +1096,7 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
             std.sys.IoError {..}=>empty_plugins_config()
         }
     } else {empty_plugins_config()}
-    let (cfg,used_kv)=merge_mesh_plugins_config(base,room)
+    let (cfg,used_kv)=merge_mesh_plugins_config(base,room,host)
     if !has_file && !used_kv {
         if !sup.managed.is_empty() {stop_all_plugins(mut sup)}
         return
@@ -1067,9 +1128,13 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
                             let msg=install_from_index(cfg,idx,s.name,true)?
                             if msg.starts_with("installed ") {
                                 std.sys.Stdio.eprintln("Plugin auto-update: $msg")
+                                emit_mesh_log(room,pair,LogEvent {host:host.clone(),app:"plugin",level:"info",msg})
                             }
                         } catch {
-                            SyncError {message}=>std.sys.Stdio.eprintln("Plugin auto-update ${s.name}: $message"),
+                            SyncError {message}=>{
+                                std.sys.Stdio.eprintln("Plugin auto-update ${s.name}: $message")
+                                emit_mesh_log(room,pair,LogEvent {host:host.clone(),app:"plugin",level:"error",msg:"${s.name}: $message"})
+                            },
                             std.sys.IoError {path,kind}=>std.sys.Stdio.eprintln("Plugin auto-update ${s.name} I/O error at $path ($kind)")
                         }
                     }
@@ -1134,7 +1199,12 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,now:u64)
         sup.managed[idx_found].version=st.active_version.clone()
         sup.managed[idx_found].args=s.args.clone()
         sup.managed[idx_found].started_at=now
-        if !ok {
+        if ok {
+            emit_mesh_log(room,pair,LogEvent {
+                host:host.clone(),app:"plugin",level:"info",
+                msg:"started ${s.name} slot=${st.active} version=${st.active_version}"
+            })
+        } else {
             sup.managed[idx_found].retry_at=now+sup.managed[idx_found].wait_ns
             sup.managed[idx_found].wait_ns=std.num.min(sup.managed[idx_found].wait_ns*2,15*SECOND_NS)
         }

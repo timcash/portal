@@ -1,0 +1,479 @@
+namespace portal
+
+// Built-in Mesh Logs (`portal logs`):
+// Structured, secret-redacted, signed log streaming & querying backed directly
+// by Portal's rolling sparse signed feeds (`logs` feed, 1h retention default,
+// 30s eager hot tail, lazy on-demand backfill, ZERO Autobase KV log growth).
+// Built into the core `portal` binary so daemon & plugin failures are always
+// observable even before any plugin is installed.
+
+priv const LOGS_FEED_NAME:str="logs"
+priv const LOGS_DEFAULT_SINCE_SEC:u64=3600
+priv const LOGS_DEFAULT_LIMIT:u64=50
+
+@derive(std.Json,std.Eq)
+priv struct LogRecord {
+    host:str,
+    app:str,
+    level:str,
+    ts:u64,
+    msg:str
+}
+
+priv fn valid_host_label(name:str) -> bool {
+    if name.len()==0 || name.len()>48 {return false}
+    let first=name.byte(0)
+    if !(first>=97 && first<=122 || first>=48 && first<=57) {return false}
+    for b in std.bytes.of_str(name) {
+        if !(b>=97 && b<=122 || b>=48 && b<=57 || b==45 || b==95) {return false}
+    }
+    true
+}
+
+priv fn sanitize_host_label(raw:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(raw.trim()) {
+        if ch>=65 && ch<=90 {b.push_byte(ch+32)}
+        else if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95 {b.push_byte(ch)}
+        else if ch==46 {break}
+        if b.len()>=48 {break}
+    }
+    let out=b.to_str() ?? ""
+    if out.is_empty() {"host"} else {out}
+}
+
+priv fn local_host_name() -> str needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_NODE") {
+        .Some(v)=>{if !v.trim().is_empty() {return sanitize_host_label(v)}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("COMPUTERNAME") {
+            .Some(v)=>{if !v.trim().is_empty() {return sanitize_host_label(v)}},
+            .None=>{}
+        }
+        return "host"
+    }
+    let cmd=std.sys.command("hostname")
+    cmd.args.push("-s")
+    cmd.timeout_ns=2000000000
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {..}=>return "host"
+    }
+    if out.status==(std.sys.Exit.Code {code:0}) && !out.stdout.trim().is_empty() {
+        return sanitize_host_label(out.stdout)
+    }
+    "host"
+}
+
+priv fn parse_duration_sec(raw:str) -> std.Option<u64> {
+    let s=raw.trim()
+    if s.is_empty() {return .None}
+    let last=s.byte(s.len()-1)
+    if last==115 { // 's'
+        return parse_u64_strict(s[0..s.len()-1])
+    }
+    if last==109 { // 'm'
+        let v=parse_u64_strict(s[0..s.len()-1]) ?? return .None
+        return .Some(v*60)
+    }
+    if last==104 { // 'h'
+        let v=parse_u64_strict(s[0..s.len()-1]) ?? return .None
+        return .Some(v*3600)
+    }
+    if last==100 { // 'd'
+        let v=parse_u64_strict(s[0..s.len()-1]) ?? return .None
+        return .Some(v*86400)
+    }
+    parse_u64_strict(s)
+}
+
+priv fn to_ascii_lower(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for ch in std.bytes.of_str(s) {
+        if ch>=65 && ch<=90 {b.push_byte(ch+32)}
+        else {b.push_byte(ch)}
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn is_secret_token_char(b:u8) -> bool {
+    (b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==45 || b==95 || b==46 || b==47 || b==43 || b==61
+}
+
+// Redact common bearer/API-key/token patterns before any log leaves the host.
+priv fn redact_log_msg(raw:str) -> str {
+    let clean=std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.chars() {
+        if c==10 || c==13 || c==9 {clean.push_byte(32)}
+        else if c>=32 && c!=127 && !(c>=128 && c<=159) {clean.push_str(std.text.from_scalar(c))}
+    }
+    let s=clean.to_str() ?? ""
+    let lower=to_ascii_lower(s)
+    let out=std.bytes.Bytes.with_capacity(s.len())
+    let i:u64=0
+    while i<s.len() {
+        let rest_lo=lower[i..lower.len()]
+        let prefix_len:u64=if rest_lo.starts_with("bearer ") {7}
+            else if rest_lo.starts_with("token=") {6}
+            else if rest_lo.starts_with("secret=") {7}
+            else if rest_lo.starts_with("password=") {9}
+            else if rest_lo.starts_with("api_key=") {8}
+            else if rest_lo.starts_with("sk-") {0}
+            else if rest_lo.starts_with("ghp_") {0}
+            else {999}
+        if prefix_len!=999 {
+            if prefix_len>0 {
+                out.push_str(s[i..i+prefix_len])
+                i+=prefix_len
+            }
+            out.push_str("[REDACTED]")
+            while i<s.len() && is_secret_token_char(s.byte(i)) {i+=1}
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i+=1
+    }
+    let res=out.to_str() ?? ""
+    if res.len()>600 {res[0..res.floor_char_boundary(600)].clone()} else {res}
+}
+
+priv struct LogEvent {
+    host:str,
+    app:str,
+    level:str,
+    msg:str
+}
+
+priv fn emit_mesh_log(room:Room,pair:[u8],ev:LogEvent)
+    needs {Box,std.sys.Fs,std.sys.Clock} {
+    let clean_msg=redact_log_msg(ev.msg)
+    if clean_msg.is_empty() {return}
+    let now=wall_now_sec()
+    let rec=LogRecord {
+        host:sanitize_host_label(ev.host),
+        app:if valid_topic(ev.app) {ev.app.clone()} else {"portal"},
+        level:if ev.level=="error" || ev.level=="warn" || ev.level=="debug" {ev.level.clone()} else {"info"},
+        ts:now,
+        msg:clean_msg
+    }
+    let _=try {
+        let _=append_local_feed(room,pair,LOGS_FEED_NAME,std.json.encode(rec),FEED_DEFAULT_RETAIN_SEC,now)?
+        true
+    } catch {
+        SyncError {..}=>false,
+        std.sys.IoError {..}=>false
+    }
+}
+
+priv struct LogFilter {
+    host:str,
+    app:str,
+    level:str,
+    grep:str,
+    ignore_case:bool,
+    since_sec:u64,
+    limit:u64,
+    as_json:bool,
+    timeout_sec:u64
+}
+
+priv fn default_log_filter() -> LogFilter {
+    LogFilter {
+        host:"",app:"",level:"",grep:"",ignore_case:false,
+        since_sec:LOGS_DEFAULT_SINCE_SEC,limit:LOGS_DEFAULT_LIMIT,as_json:false,timeout_sec:0
+    }
+}
+
+priv fn log_matches_filter(r:LogRecord,f:LogFilter) -> bool {
+    if !f.host.is_empty() && r.host!=f.host {return false}
+    if !f.app.is_empty() && r.app!=f.app {return false}
+    if !f.level.is_empty() && r.level!=f.level {return false}
+    if !f.grep.is_empty() {
+        if f.ignore_case {
+            if !to_ascii_lower(r.msg).contains(to_ascii_lower(f.grep)) &&
+                !to_ascii_lower(r.app).contains(to_ascii_lower(f.grep)) &&
+                !to_ascii_lower(r.host).contains(to_ascii_lower(f.grep)) {return false}
+        } else {
+            if !r.msg.contains(f.grep) && !r.app.contains(f.grep) && !r.host.contains(f.grep) {return false}
+        }
+    }
+    true
+}
+
+priv fn load_mesh_logs(room:Room,f:LogFilter,now:u64) -> Vec<(str,u64,LogRecord)>
+    needs {Box,std.sys.Fs} fails {SyncError,std.sys.IoError} {
+    let cutoff=if f.since_sec==0 || now<=f.since_sec {0} else {now-f.since_sec}
+    let out=Vec.new<(str,u64,LogRecord)>()
+    let ws=list_feed_writers(LOGS_FEED_NAME)
+    for w in ws {
+        if !room.writers.contains(w) {continue}
+        let recs=read_writer_feed(LOGS_FEED_NAME,w,room.owner,cutoff,0)?
+        for r in recs {
+            let parsed:std.Option<LogRecord>=try {std.Option.Some(std.json.decode<LogRecord>(r.payload)?)} catch {
+                std.json.Bad {..}=>std.Option.None
+            }
+            match parsed {
+                .Some(lr)=>{
+                    if log_matches_filter(lr,f) {out.push((w.clone(),r.seq,lr))}
+                },
+                .None=>{}
+            }
+        }
+    }
+    out.sort_by { (a:(str,u64,LogRecord),b:(str,u64,LogRecord)) -> Ordering =>
+        let (aw,asq,ar)=a
+        let (bw,bsq,br)=b
+        if ar.ts!=br.ts {ar.ts.cmp(br.ts)}
+        else if aw!=bw {std.text.cmp(aw,bw)}
+        else {asq.cmp(bsq)}
+    }
+    out
+}
+
+priv fn format_log_row(lr:LogRecord,as_json:bool) -> str {
+    if as_json {return "${std.json.encode(lr)}\n"}
+    let lvl=if lr.level=="error" {"ERROR"} else if lr.level=="warn" {"WARN "} else if lr.level=="debug" {"DEBUG"} else {"INFO "}
+    "${lr.ts}  $lvl  ${lr.host}/${lr.app}  ${lr.msg}\n"
+}
+
+priv fn logs_filter_args_ok(a:[str],start:u64) -> bool {
+    let i=start
+    while i<a.len() {
+        let f=a[i]
+        if f=="-i" || f=="--ignore-case" || f=="--json" {
+            i+=1
+        } else if f=="--host" || f=="--node" {
+            if i+1>=a.len() || !valid_host_label(a[i+1]) {return false}
+            i+=2
+        } else if f=="--app" {
+            if i+1>=a.len() || !valid_topic(a[i+1]) {return false}
+            i+=2
+        } else if f=="--level" {
+            if i+1>=a.len() {return false}
+            let l=a[i+1]
+            if l!="info" && l!="warn" && l!="error" && l!="debug" {return false}
+            i+=2
+        } else if f=="--since" || f=="--timeout" {
+            if i+1>=a.len() || parse_duration_sec(a[i+1]).is_none() {return false}
+            i+=2
+        } else if f=="--grep" {
+            if i+1>=a.len() || a[i+1].is_empty() {return false}
+            i+=2
+        } else if f=="--limit" || f=="-n" {
+            if i+1>=a.len() || parse_u64_strict(a[i+1]).is_none() {return false}
+            i+=2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn logs_args(a:[str]) -> bool {
+    if a.len()==0 || a[0]!="logs" {return false}
+    if a.len()==1 {return true}
+    let sub=a[1]
+    if sub=="query" || sub=="tail" {return logs_filter_args_ok(a,2)}
+    if sub=="pull" {
+        if a.len()==2 {return true}
+        return a.len()==4 && a[2]=="--since" && parse_duration_sec(a[3]).is_some()
+    }
+    if sub=="local" {
+        if a.len()==2 {return true}
+        if a.len()==3 {return valid_plugin_name(a[2])}
+        if a.len()==5 && a[3]=="-n" {return valid_plugin_name(a[2]) && parse_u64_strict(a[4]).is_some()}
+        return false
+    }
+    if sub=="emit" {
+        if a.len()<5 {return false}
+        if !valid_topic(a[2]) {return false}
+        let lvl=a[3]
+        if lvl!="info" && lvl!="warn" && lvl!="error" && lvl!="debug" {return false}
+        return true
+    }
+    // Shorthand: `portal logs --host ... --grep ...`
+    logs_filter_args_ok(a,1)
+}
+
+priv fn parse_log_filter(a:[str],start:u64) -> LogFilter {
+    let f=default_log_filter()
+    let i=start
+    while i<a.len() {
+        let arg=a[i]
+        if arg=="-i" || arg=="--ignore-case" {f.ignore_case=true; i+=1}
+        else if arg=="--json" {f.as_json=true; i+=1}
+        else if (arg=="--host" || arg=="--node") && i+1<a.len() {f.host=a[i+1].clone(); i+=2}
+        else if arg=="--app" && i+1<a.len() {f.app=a[i+1].clone(); i+=2}
+        else if arg=="--level" && i+1<a.len() {f.level=a[i+1].clone(); i+=2}
+        else if arg=="--since" && i+1<a.len() {f.since_sec=parse_duration_sec(a[i+1]) ?? LOGS_DEFAULT_SINCE_SEC; i+=2}
+        else if arg=="--timeout" && i+1<a.len() {f.timeout_sec=parse_duration_sec(a[i+1]) ?? 0; i+=2}
+        else if arg=="--grep" && i+1<a.len() {f.grep=a[i+1].clone(); i+=2}
+        else if (arg=="--limit" || arg=="-n") && i+1<a.len() {f.limit=parse_u64_strict(a[i+1]) ?? LOGS_DEFAULT_LIMIT; i+=2}
+        else {i+=1}
+    }
+    f
+}
+
+priv fn logs_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio}
+    fails {SyncError,std.sys.IoError} {
+    let sub=if a.len()>1 {a[1]} else {"query"}
+    if sub=="local" {
+        if a.len()==2 {
+            let entries=try {std.sys.Fs.list(PLUGINS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+            for e in entries {
+                let p=plugin_log_path(e.name)
+                if std.sys.Fs.exists(p) ?? false {
+                    std.sys.Stdio.write_out("${e.name}\t$p\n")?
+                }
+            }
+            return
+        }
+        let name=a[2]
+        let max_lines:u64=if a.len()==5 {parse_u64_strict(a[4]) ?? 50} else {50}
+        let p=plugin_log_path(name)
+        if !std.sys.Fs.exists(p)? {fail SyncError {message:"No local log at $p"}}
+        let txt=std.sys.Fs.read_text(p) catch {
+            std.sys.IoError {path,kind}=>fail std.sys.IoError {path,kind},
+            std.Malformed {..}=>fail SyncError {message:"Invalid UTF-8 in $p"}
+        }
+        let lines=txt.lines()
+        let start=if max_lines>0 && lines.len()>max_lines {lines.len()-max_lines} else {0}
+        let out=std.bytes.Bytes.new()
+        for idx in start..lines.len() {
+            out.push_str("${redact_log_msg(lines[idx])}\n")
+        }
+        if !out.is_empty() {std.sys.Stdio.write_out(out)?}
+        return
+    }
+
+    let room=load_room()?
+    if sub=="emit" {
+        let app=a[2]
+        let lvl=a[3]
+        let msg_parts=Vec.new<str>()
+        let host_override=""
+        let i:u64=4
+        while i<a.len() {
+            if (a[i]=="--host" || a[i]=="--node") && i+1<a.len() {
+                host_override=sanitize_host_label(a[i+1])
+                i+=2
+            } else {
+                msg_parts.push(a[i].clone())
+                i+=1
+            }
+        }
+        let msg=std.text.join(msg_parts," ")
+        let host=if host_override.is_empty() {local_host_name()} else {host_override}
+        let seed=identity()
+        if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
+        let opts=Options {bootstrap:0}
+        for j in 0..32 {opts.seed[j]=seed[j]}
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,opts)
+        if d==0 {fail SyncError {message:"Cannot initialize signing identity"}}
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let pair:[u8;96]=[0;96]
+        Dht.keys(d,mut pair)
+        defer Dht.wipe(mut pair)
+        let now=wall_now_sec()
+        let rec=LogRecord {host:host.clone(),app:app.clone(),level:lvl.clone(),ts:now,msg:redact_log_msg(msg)}
+        let fr=append_local_feed(room,pair,LOGS_FEED_NAME,std.json.encode(rec),FEED_DEFAULT_RETAIN_SEC,now)?
+        std.sys.Stdio.write_out("LOGGED $host/$app seq=${fr.seq} ts=${fr.ts}\n")?
+        return
+    }
+
+    if sub=="pull" {
+        let since_sec=if a.len()==4 {parse_duration_sec(a[3]) ?? LOGS_DEFAULT_SINCE_SEC} else {LOGS_DEFAULT_SINCE_SEC}
+        if !lease_active()? {fail SyncError {message:"Start portal watch before pulling remote logs"}}
+        let seed=identity()
+        let me=""
+        if seed.len()==32 {
+            let opts=Options {bootstrap:0}
+            for j in 0..32 {opts.seed[j]=seed[j]}
+            let ev=Dht.event_loop()
+            let d=Dht.create(ev,opts)
+            if d!=0 {
+                let pair:[u8;96]=[0;96]
+                Dht.keys(d,mut pair)
+                me=hex(pair[0..32])
+                Dht.wipe(mut pair)
+                Dht.destroy(d,0,0)
+                let _=Dht.run(ev,0)
+                Dht.release(d)
+            }
+        }
+        let pulled_total:u64=0
+        let now=wall_now_sec()
+        let cutoff=if since_sec==0 || now<=since_sec {0} else {now-since_sec}
+        for w in room.writers.keys_view() {
+            if w==me {continue}
+            let id=std.sys.Clock.now()
+            let req=FeedPullRequest {id,name:LOGS_FEED_NAME,writer:w.clone(),since_ts:cutoff,after_seq:0,hops:2}
+            std.sys.Fs.make_dir_all(FEEDS_DIR)?
+            let _=remove_quiet(FEED_PULL_DONE)
+            publish(FEED_PULL_FILE,"${std.json.encode(req)}\n")?
+            for _ in 0..30 {
+                std.time.sleep(std.time.millis(50))
+                if std.sys.Fs.exists(FEED_PULL_DONE)? {
+                    let txt=std.sys.Fs.read_text(FEED_PULL_DONE) catch {std.sys.IoError {..}=>continue,std.Malformed {..}=>continue}
+                    let st=std.json.decode<FeedPullStatus>(txt) ?? continue
+                    if st.id==id && st.done {
+                        pulled_total+=st.added
+                        let _=remove_quiet(FEED_PULL_FILE)
+                        let _=remove_quiet(FEED_PULL_DONE)
+                        break
+                    }
+                }
+            }
+        }
+        let _=remove_quiet(FEED_PULL_FILE)
+        std.sys.Stdio.write_out("PULLED logs added=$pulled_total\n")?
+        return
+    }
+
+    let is_tail=sub=="tail"
+    let start_idx:u64=if sub=="query" || sub=="tail" {2} else {1}
+    let f=parse_log_filter(a,start_idx)
+    let rows=load_mesh_logs(room,f,wall_now_sec())?
+    let seen=Map.new<str,u64>()
+    let from_i=if f.limit>0 && rows.len()>f.limit {rows.len()-f.limit} else {0}
+    let out=std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        let (w,seq,lr)=rows[i]
+        let prev=seen.lookup(w) ?? 0
+        if seq>prev {seen.insert(w.clone(),seq)}
+        if i>=from_i {out.push_str(format_log_row(lr,f.as_json))}
+    }
+    if !out.is_empty() {std.sys.Stdio.write_out(out)?}
+    if !is_tail {return}
+
+    let end_ts=if f.timeout_sec>0 {wall_now_sec()+f.timeout_sec} else {0}
+    while true {
+        if end_ts>0 && wall_now_sec()>=end_ts {break}
+        std.time.sleep(std.time.millis(250))
+        let fresh_room=try {load_room()?} catch {SyncError {..}=>continue,std.sys.IoError {..}=>continue}
+        let next_rows=try {load_mesh_logs(fresh_room,f,wall_now_sec())?} catch {SyncError {..}=>continue,std.sys.IoError {..}=>continue}
+        let batch=std.bytes.Bytes.new()
+        for row in next_rows {
+            let (w,seq,lr)=row
+            let prev=seen.lookup(w) ?? 0
+            if seq>prev {
+                seen.insert(w.clone(),seq)
+                batch.push_str(format_log_row(lr,f.as_json))
+            }
+        }
+        if !batch.is_empty() {std.sys.Stdio.write_out(batch)?}
+    }
+}
+
+priv fn logs_cli(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Stdio} {
+    try {logs_command(a)?;0} catch {
+        SyncError {message}=>{std.sys.Stdio.eprintln(message);40},
+        std.sys.IoError {path,kind}=>{std.sys.Stdio.eprintln("Logs error at $path ($kind)");41}
+    }
+}

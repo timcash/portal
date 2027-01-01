@@ -10,6 +10,7 @@ test "tui: CLI arguments validation" {
     assert tui_args(["tui","--tab","chat"])
     assert tui_args(["tui","--tab","feeds"])
     assert tui_args(["tui","--tab","plugins"])
+    assert tui_args(["tui","--tab","logs"])
     assert tui_args(["tui","--once","--tab","kv","--width","100","--height","28","--no-color"])
     assert request_ok(["tui","--once","--tab","feeds"])
     assert !tui_args(["tui","--tab","bogus"])
@@ -42,9 +43,10 @@ test "tui: text fitting, meters, and tolerant telemetry JSON parsing" {
     assert tui_json_u64(sample,"usb_count")==5
 }
 
-test "tui: renders all 6 tabs with exact frame borders and navigation" {
+test "tui: renders all 7 tabs with exact frame borders and navigation" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     let snap=tui_empty_snapshot(key)
+    snap.host_name="rosie"
     snap.has_room=true
     snap.owner=key.clone()
     snap.is_writer=true
@@ -66,13 +68,15 @@ test "tui: renders all 6 tabs with exact frame borders and navigation" {
         name:"telemetry",enabled:true,autoupdate:true,slot:"a",version:"0.5.0",
         prev_slot:"",prev_version:"",pending:false,failures:0,args:"run"
     })
+    snap.desired_mesh.push(TuiDesiredRow {target:"@build-1",name:"video",enabled:true,args:"--self-check"})
+    snap.logs.push(LogRecord {host:"build-1",app:"plugin",level:"info",ts:1800000095,msg:"promoted video slot=a version=0.5.1"})
     snap.telemetry.push(TuiTelemetryRow {
         host:"rosie",platform:"macos-arm64",cpu_pct:18,mem_used_mb:9000,mem_total_mb:24576,
         mem_pct:37,disk_pct:67,gpu_name:"Apple M3",gpu_pct:12,usb_count:3,ts:1800000095,age_sec:5
     })
 
     let st=TuiState {
-        tab:TUI_TAB_OVERVIEW,sel:[0;6],mode:TUI_MODE_NORMAL,input:"",toast:"",toast_is_err:false,
+        tab:TUI_TAB_OVERVIEW,sel:[0;7],mode:TUI_MODE_NORMAL,input:"",toast:"",toast_is_err:false,
         width:96,height:24,color:false,once:true,quit:false,dirty:true,esc_state:0
     }
     for t in 0..TUI_TAB_COUNT {

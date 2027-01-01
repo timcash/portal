@@ -371,6 +371,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
         let _=project(mut api,journal.room,false)?
     }
     let membership=journal.room.writers.len()
+    let local_host=local_host_name()
     let last=""
     let poll:u64=0
     let active_until:u64=0
@@ -409,7 +410,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             }
             poll=now+if now<active_until {10000000} else {100000000}
         }
-        supervise_plugins(mut sup,journal.room,now)
+        supervise_plugins(mut sup,journal.room,pair,local_host,now)
         let before=journal.room.events.len()
         let online:u64=0
         let lan:u64=0

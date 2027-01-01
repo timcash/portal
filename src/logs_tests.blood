@@ -1,0 +1,41 @@
+namespace portal
+
+test "logs: duration parsing, secret redaction, and query filtering" {
+    assert parse_duration_sec("30s")==.Some(30)
+    assert parse_duration_sec("5m")==.Some(300)
+    assert parse_duration_sec("2h")==.Some(7200)
+    assert parse_duration_sec("1d")==.Some(86400)
+    assert parse_duration_sec("45")==.Some(45)
+    assert parse_duration_sec("bad").is_none()
+
+    let red1=redact_log_msg("Authorization: Bearer eyJhbGciOi.secret123 ok")
+    assert red1.contains("Bearer [REDACTED]")
+    assert !red1.contains("secret123")
+
+    let red2=redact_log_msg("key=sk-proj-abc123XYZ token=deadbeef99 done")
+    assert !red2.contains("abc123XYZ")
+    assert !red2.contains("deadbeef99")
+    assert red2.contains("[REDACTED]")
+
+    assert logs_args(["logs"])
+    assert logs_args(["logs","query","--host","build-1","--app","plugin","--level","warn","--since","5m","--grep","swap","-i","--limit","20","--json"])
+    assert logs_args(["logs","tail","--app","plugin","--timeout","3s"])
+    assert logs_args(["logs","emit","plugin","info","promoted","video","slot=a"])
+    assert logs_args(["logs","pull","--since","1h"])
+    assert logs_args(["logs","local","video","-n","20"])
+    assert !logs_args(["logs","query","--level","bogus"])
+    assert request_ok(["logs","query","--since","5m"])
+
+    let r1=LogRecord {host:"build-1",app:"plugin",level:"info",ts:100,msg:"Swapped video a->b"}
+    let f=default_log_filter()
+    f.host="build-1"
+    f.app="plugin"
+    f.grep="swapped"
+    f.ignore_case=true
+    assert log_matches_filter(r1,f)
+    f.ignore_case=false
+    assert !log_matches_filter(r1,f)
+    f.grep="Swapped"
+    f.host="vm-eu"
+    assert !log_matches_filter(r1,f)
+}

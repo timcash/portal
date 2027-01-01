@@ -11,7 +11,8 @@ priv const TUI_TAB_KV:u64=2
 priv const TUI_TAB_CHAT:u64=3
 priv const TUI_TAB_FEEDS:u64=4
 priv const TUI_TAB_PLUGINS:u64=5
-priv const TUI_TAB_COUNT:u64=6
+priv const TUI_TAB_LOGS:u64=6
+priv const TUI_TAB_COUNT:u64=7
 
 priv const TUI_MODE_NORMAL:u64=0
 priv const TUI_MODE_CHAT:u64=1
@@ -68,6 +69,13 @@ priv struct TuiPluginRow {
     args:str
 }
 
+priv struct TuiDesiredRow {
+    target:str,
+    name:str,
+    enabled:bool,
+    args:str
+}
+
 priv struct TuiTelemetryRow {
     host:str,
     platform:str,
@@ -104,19 +112,22 @@ priv struct TuiSnapshot {
     plugin_index:str,
     plugin_signing_key:str,
     plugin_interval:u64,
+    host_name:str,
     peers:Vec<TuiPeerRow>,
     kvs:Vec<TuiKvRow>,
     chats:Vec<TuiChatRow>,
     feed_heads:Vec<TuiFeedHeadRow>,
     feed_recs:Vec<TuiFeedRecRow>,
     plugins:Vec<TuiPluginRow>,
+    desired_mesh:Vec<TuiDesiredRow>,
+    logs:Vec<LogRecord>,
     telemetry:Vec<TuiTelemetryRow>,
     now_sec:u64
 }
 
 priv struct TuiState {
     tab:u64,
-    sel:[u64;6],
+    sel:[u64;7],
     mode:u64,
     input:str,
     toast:str,
@@ -152,12 +163,15 @@ priv fn tui_empty_snapshot(me:str) -> TuiSnapshot {
         plugin_index:"",
         plugin_signing_key:"",
         plugin_interval:DEFAULT_CHECK_INTERVAL_SEC,
+        host_name:"",
         peers:Vec.new<TuiPeerRow>(),
         kvs:Vec.new<TuiKvRow>(),
         chats:Vec.new<TuiChatRow>(),
         feed_heads:Vec.new<TuiFeedHeadRow>(),
         feed_recs:Vec.new<TuiFeedRecRow>(),
         plugins:Vec.new<TuiPluginRow>(),
+        desired_mesh:Vec.new<TuiDesiredRow>(),
+        logs:Vec.new<LogRecord>(),
         telemetry:Vec.new<TuiTelemetryRow>(),
         now_sec:0
     }
@@ -170,6 +184,7 @@ priv fn tui_tab_from_name(name:str) -> std.Option<u64> {
     if name=="chat" {return .Some(TUI_TAB_CHAT)}
     if name=="feeds" {return .Some(TUI_TAB_FEEDS)}
     if name=="plugins" {return .Some(TUI_TAB_PLUGINS)}
+    if name=="logs" {return .Some(TUI_TAB_LOGS)}
     .None
 }
 
@@ -367,9 +382,10 @@ priv fn tui_list_feed_topics() -> Vec<str> needs {std.sys.Fs} {
     out
 }
 
-priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Fs,std.sys.Clock} {
+priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     let snap=tui_empty_snapshot(me)
     snap.now_sec=wall_now_sec()
+    snap.host_name=local_host_name()
 
     // Watcher status
     let active=try {lease_active()?} catch {std.sys.IoError {..}=>false}
@@ -418,7 +434,24 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Fs,std.sy
                     let hi:std.Bound<str>=std.Bound.Unbounded
                     idx.for_each_range(lo,hi,|k:str,v:str| {
                         snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
-                        if k.starts_with("telemetry/") && k.ends_with("/hw") {
+                        if k.starts_with(PLUGINS_KV_DESIRED) {
+                            let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
+                            let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
+                                std.json.Bad {..}=>std.Option.None
+                            }
+                            match spec_opt {
+                                .Some(sp)=>{
+                                    let target=if rest.starts_with("@") {
+                                        let slash=rest.find("/") ?? rest.len()
+                                        rest[0..slash].clone()
+                                    } else {"@all"}
+                                    snap.desired_mesh.push(TuiDesiredRow {
+                                        target,name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
+                                    })
+                                },
+                                .None=>{}
+                            }
+                        } else if k.starts_with("telemetry/") && k.ends_with("/hw") {
                             let h=tui_json_str(v,"host")
                             if !h.is_empty() {
                                 let plat=tui_json_str(v,"platform")
@@ -580,6 +613,24 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Fs,std.sy
             for k in thosts {
                 if latest_telem.lookup(k) is .Some(row) {snap.telemetry.push(row)}
             }
+
+            // Built-in mesh logs (newest first, last 100 entries)
+            let lf=default_log_filter()
+            lf.limit=100
+            let lrows=try {load_mesh_logs(room,lf,snap.now_sec)?} catch {
+                SyncError {..}=>Vec.new<(str,u64,LogRecord)>(),
+                std.sys.IoError {..}=>Vec.new<(str,u64,LogRecord)>()
+            }
+            let lstart=if lrows.len()>100 {lrows.len()-100} else {0}
+            let li=lrows.len()
+            while li>lstart {
+                li-=1
+                let (_,_,lr)=lrows[li]
+                snap.logs.push(LogRecord {
+                    host:lr.host.clone(),app:lr.app.clone(),level:lr.level.clone(),
+                    ts:lr.ts,msg:lr.msg.clone()
+                })
+            }
         },
         .None=>{}
     }
@@ -621,6 +672,7 @@ priv fn tui_list_len(snap:TuiSnapshot,tab:u64) -> u64 {
     if tab==TUI_TAB_CHAT {return snap.chats.len()}
     if tab==TUI_TAB_FEEDS {return snap.feed_recs.len()}
     if tab==TUI_TAB_PLUGINS {return snap.plugins.len()}
+    if tab==TUI_TAB_LOGS {return snap.logs.len()}
     snap.telemetry.len()
 }
 
@@ -711,19 +763,20 @@ priv fn tui_render_tabs(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot) {
     let w=st.width
     let c=st.color
     let inner=if w>=4 {w-4} else {0}
-    let labels:[str;6]=[
+    let labels:[str;7]=[
         "1 Overview",
         "2 Peers(${snap.peers.len()})",
         "3 KV(${snap.kvs.len()})",
         "4 Chat(${snap.chats.len()})",
         "5 Feeds(${snap.feed_heads.len()})",
-        "6 Plugins(${snap.plugins.len()})"
+        "6 Plugins(${snap.plugins.len()})",
+        "7 Logs(${snap.logs.len()})"
     ]
     tui_sgr(mut out,c,"90")
     out.push_str("│ ")
     let used:u64=0
     for t in 0..TUI_TAB_COUNT {
-        let lbl=" ${labels[t]} "
+        let lbl=if t==st.tab {" ${labels[t]} "} else {labels[t]}
         let need=tui_char_count(lbl)+1
         if used+need>inner {break}
         if t==st.tab {
@@ -1051,23 +1104,25 @@ priv fn tui_render_plugins(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,
     let w=st.width
     let c=st.color
     let drawn:u64=0
-    let idx_label=if snap.plugin_index.is_empty() {"(not configured — run: portal plugin init <INDEX_URL>)"} else {snap.plugin_index}
+    let idx_label=if snap.plugin_index.is_empty() {"(not configured — run: portal plugin mesh-init <INDEX_URL>)"} else {snap.plugin_index}
     let sig_label=if snap.plugin_signing_key.is_empty() {"none"} else {tui_short_key(snap.plugin_signing_key)}
     if drawn<rows {tui_row_kv(mut out,w,c,"Plugin Index",idx_label,"0"); drawn+=1}
-    if drawn<rows {tui_row_kv(mut out,w,c,"Signing Key","$sig_label   check_interval=${snap.plugin_interval}s","90"); drawn+=1}
+    if drawn<rows {tui_row_kv(mut out,w,c,"Signing Key","$sig_label   host=${snap.host_name}   check_interval=${snap.plugin_interval}s","90"); drawn+=1}
     if drawn<rows {tui_border_mid(mut out,w,c); drawn+=1}
     if drawn<rows {
-        tui_row_plain(mut out,w,c,"1;36","  NAME          STATE     SLOT  VERSION   PREV      AUTO   ARGS")
+        tui_row_plain(mut out,w,c,"1;36","  LOCAL EFFECTIVE PLUGINS (NAME · STATE · SLOT · VERSION · PREV · ARGS)")
         drawn+=1
     }
-    let list_rows=if rows>drawn {rows-drawn} else {0}
+    let mesh_rows:u64=if !snap.desired_mesh.is_empty() && rows>=10 {std.num.min(snap.desired_mesh.len()+2,rows/2)} else {0}
+    let list_rows=if rows>drawn+mesh_rows {rows-drawn-mesh_rows} else {0}
     if snap.plugins.is_empty() {
-        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no plugins configured in .portal/plugins.json)"); drawn+=1}
+        if drawn<rows && list_rows>0 {tui_row_plain(mut out,w,c,"90","  (no plugins active on this host)"); drawn+=1}
     } else {
         let sel=st.sel[TUI_TAB_PLUGINS]
         let start=tui_window(snap.plugins.len(),sel,list_rows)
+        let list_end=drawn+list_rows
         for i in start..snap.plugins.len() {
-            if drawn>=rows {break}
+            if drawn>=list_end {break}
             let p=snap.plugins[i]
             let mark=if i==sel {">"} else {" "}
             let state=if !p.enabled {"disabled"} else if p.pending {"pending"} else if p.slot.is_empty() {"missing"} else {"enabled"}
@@ -1079,6 +1134,69 @@ priv fn tui_render_plugins(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,
             let sgr=if i==sel {"1;30;46"} else if p.enabled && !p.slot.is_empty() {"0;32"} else {"90"}
             tui_row_plain(mut out,w,c,sgr,line)
             drawn+=1
+        }
+    }
+    while drawn+mesh_rows<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if mesh_rows>0 && drawn<rows {
+        tui_border_mid(mut out,w,c)
+        drawn+=1
+        if drawn<rows {
+            tui_row_plain(mut out,w,c,"1;36","  MESH DESIRED STATE IN KV (TARGET · PLUGIN · DESIRED · ARGS)")
+            drawn+=1
+        }
+        for d in snap.desired_mesh {
+            if drawn>=rows {break}
+            let want=if d.enabled {"enabled"} else {"disabled"}
+            let sgr=if d.enabled {"0;32"} else {"90"}
+            let line="  ${tui_fit(d.target,14)}  ${tui_fit(d.name,12)}  ${tui_fit(want,8)}  ${d.args}"
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+}
+
+priv fn tui_render_logs(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
+    let w=st.width
+    let c=st.color
+    if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
+    let drawn:u64=0
+    let detail_rows:u64=if rows>=9 {3} else {0}
+    let list_rows=if rows>detail_rows+1 {rows-detail_rows-1} else {0}
+    if drawn<rows {
+        tui_row_plain(mut out,w,c,"1;36","  AGE    LVL    HOST/APP               MESSAGE  (newest first · signed rolling feed)")
+        drawn+=1
+    }
+    if snap.logs.is_empty() {
+        if drawn<1+list_rows {
+            tui_row_plain(mut out,w,c,"90","  (no mesh logs yet — try: portal logs emit demo info \"hello from mesh\")")
+            drawn+=1
+        }
+    } else {
+        let sel=st.sel[TUI_TAB_LOGS]
+        let start=tui_window(snap.logs.len(),sel,list_rows)
+        for i in start..snap.logs.len() {
+            if drawn>=1+list_rows {break}
+            let lr=snap.logs[i]
+            let mark=if i==sel {">"} else {" "}
+            let age=tui_fmt_age(snap.now_sec,lr.ts)
+            let lvl=if lr.level=="error" {"ERROR"} else if lr.level=="warn" {"WARN "} else if lr.level=="debug" {"DEBUG"} else {"INFO "}
+            let src="${lr.host}/${lr.app}"
+            let line="$mark ${tui_fit(age,5)}  $lvl  ${tui_fit(src,21)}  ${lr.msg}"
+            let sgr=if i==sel {"1;30;46"} else if lr.level=="error" {"1;31"} else if lr.level=="warn" {"1;33"} else {"0"}
+            tui_row_plain(mut out,w,c,sgr,line)
+            drawn+=1
+        }
+    }
+    while drawn<1+list_rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    if detail_rows>0 && drawn<rows {
+        tui_border_mid(mut out,w,c)
+        drawn+=1
+        let sel=st.sel[TUI_TAB_LOGS]
+        if !snap.logs.is_empty() && sel<snap.logs.len() {
+            let lr=snap.logs[sel]
+            if drawn<rows {tui_row_kv(mut out,w,c,"Source","${lr.host}/${lr.app}  level=${lr.level}  ts=${lr.ts}","1;36"); drawn+=1}
+            if drawn<rows {tui_row_kv(mut out,w,c,"Message",lr.msg,"0"); drawn+=1}
         }
     }
     while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
@@ -1105,7 +1223,8 @@ priv fn tui_render_frame(st:TuiState,snap:TuiSnapshot) -> std.bytes.Bytes {
     else if st.tab==TUI_TAB_KV {tui_render_kv(mut out,st,snap,body_rows)}
     else if st.tab==TUI_TAB_CHAT {tui_render_chat(mut out,st,snap,body_rows)}
     else if st.tab==TUI_TAB_FEEDS {tui_render_feeds(mut out,st,snap,body_rows)}
-    else {tui_render_plugins(mut out,st,snap,body_rows)}
+    else if st.tab==TUI_TAB_PLUGINS {tui_render_plugins(mut out,st,snap,body_rows)}
+    else {tui_render_logs(mut out,st,snap,body_rows)}
 
     tui_border_mid(mut out,w,c)
     if st.mode==TUI_MODE_CHAT {
@@ -1117,7 +1236,7 @@ priv fn tui_render_frame(st:TuiState,snap:TuiSnapshot) -> std.bytes.Bytes {
         let sgr=if st.toast_is_err {"1;31"} else if !st.toast.is_empty() {"1;32"} else {"90"}
         tui_row_plain(mut out,w,c,sgr,msg)
     }
-    let keys_bar="1-6/Tab tabs · j/k move · w watch · m chat · a put KV · d del · r refresh · q quit"
+    let keys_bar="1-7/Tab tabs · j/k move · w watch · m chat · a put KV · d del · r refresh · q quit"
     tui_row_plain(mut out,w,c,"0;36",keys_bar)
     tui_border_bot(mut out,w,c)
     if st.once {out.push_str("\n")}
@@ -1265,7 +1384,7 @@ priv fn tui_handle_byte(mut st:TuiState,snap:TuiSnapshot,pair:[u8],b:u8) -> bool
     if b==27 {st.esc_state=1; return false}
 
     if b==113 || b==81 {st.quit=true; return false} // q / Q
-    if b>=49 && b<=54 { // '1'..'6'
+    if b>=49 && b<=55 { // '1'..'7'
         st.tab=(b-49).to_u64()
         st.dirty=true
         return false
@@ -1415,7 +1534,7 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
     fails {SyncError,std.sys.IoError} {
     let st=TuiState {
         tab:TUI_TAB_OVERVIEW,
-        sel:[0;6],
+        sel:[0;7],
         mode:TUI_MODE_NORMAL,
         input:"",
         toast:"",

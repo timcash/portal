@@ -21,9 +21,10 @@ function sha256File(filePath) {
     return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
-function runPortal(cwd, args, expectFail = false) {
+function runPortal(cwd, args, expectFail = false, extraEnv = null) {
     return new Promise((resolve, reject) => {
-        execFile(PORTAL, args, { cwd, encoding: 'utf8' }, (err, stdout, stderr) => {
+        const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+        execFile(PORTAL, args, { cwd, encoding: 'utf8', env }, (err, stdout, stderr) => {
             if (err) {
                 if (expectFail) return resolve(`${stdout || ''}${stderr || ''}`);
                 return reject(new Error(`portal ${args.join(' ')} failed (${err.code}):\nstdout: ${stdout}\nstderr: ${stderr}`));
@@ -315,10 +316,63 @@ async function main() {
                     st.includes('plugin=worker enabled=true autoupdate=true slot=b version=1.1.0 pending=false prev=a:1.0.0');
             }, 12000);
             console.log(`PASS Act 7: zero-config-file mesh-KV driven live A/B swap on Peer B (a:1.0.0 pid=${pidB1} -> b:1.1.0 pid=${pidB2})`);
-            console.log('PASS plugin-test (all 7 acts)');
         } finally {
             try { await runPortal(peerA, ['watch', 'stop'], true); } catch {}
             try { await runPortal(peerB, ['watch', 'stop'], true); } catch {}
+        }
+
+        // Act 8: Per-host desired plugin state (`plugins/desired/@host/name`) + live built-in mesh audit logs!
+        // Peer A (PORTAL_NODE=host-alpha) sets desired state ONLY for `--host host-beta`.
+        // host-beta downloads, runs, and promotes worker while host-alpha ignores it;
+        // host-alpha observes host-beta's signed lifecycle logs via `portal logs query --app plugin --host host-beta`.
+        const hostA = path.join(tmp, 'host-alpha');
+        const hostB = path.join(tmp, 'host-beta');
+        const markerBeta = path.join(tmp, 'host-beta-worker.txt');
+        fs.mkdirSync(hostA, { recursive: true });
+        fs.mkdirSync(hostB, { recursive: true });
+        const envA = { PORTAL_NODE: 'host-alpha' };
+        const envB = { PORTAL_NODE: 'host-beta' };
+
+        await publishIndex('1.1.0', w2);
+        await runPortal(hostA, ['init'], false, envA);
+        const pkHA = (await runPortal(hostA, ['id'], false, envA)).trim();
+        const pkHB = (await runPortal(hostB, ['id'], false, envB)).trim();
+        await runPortal(hostA, ['invite', pkHB], false, envA);
+        await runPortal(hostB, ['join', pkHA], false, envB);
+
+        await runPortal(hostA, ['plugin', 'mesh-init', indexUrl, '--signing-key', signingKey, '--interval', '2'], false, envA);
+        const enHostOut = await runPortal(hostA, ['plugin', 'mesh-enable', 'worker', '--host', 'host-beta', markerBeta], false, envA);
+        assert(enHostOut.includes('mesh-enabled name=worker target=host-beta'), enHostOut);
+
+        await runPortal(hostA, ['watch', 'start'], false, envA);
+        await runPortal(hostB, ['watch', 'start'], false, envB);
+        try {
+            await waitUntil('host-beta ran worker 1.1.0 from @host-beta desired KV', () => {
+                if (!fs.existsSync(markerBeta)) return null;
+                const s = fs.readFileSync(markerBeta, 'utf8').trim();
+                return s.startsWith('1.1.0:') ? s : null;
+            }, 25000);
+
+            await waitUntil('host-beta promoted worker 1.1.0 while host-alpha ignored it', async () => {
+                const stB = await runPortal(hostB, ['plugin', 'status'], false, envB);
+                const stA = await runPortal(hostA, ['plugin', 'status'], false, envA);
+                return stB.includes('host=host-beta') &&
+                    stB.includes('plugin=worker enabled=true autoupdate=true slot=a version=1.1.0 pending=false') &&
+                    stA.includes('host=host-alpha') &&
+                    !stA.includes('plugin=worker');
+            }, 15000);
+            assert(!fs.existsSync(path.join(hostA, '.portal', 'plugins', 'worker')), 'host-alpha must NOT install host-beta plugin');
+
+            const remoteLogs = await waitUntil('host-alpha received host-beta signed plugin audit logs via rolling feed', async () => {
+                const out = await runPortal(hostA, ['logs', 'query', '--host', 'host-beta', '--app', 'plugin'], false, envA);
+                return out.includes('installed name=worker') && out.includes('promoted worker') ? out : null;
+            }, 20000);
+            assert(remoteLogs.includes('host-beta/plugin'), remoteLogs);
+            console.log('PASS Act 8: per-host desired state (@host-beta) isolated + live mesh plugin logs replicated to host-alpha');
+            console.log('PASS plugin-test (all 8 acts)');
+        } finally {
+            try { await runPortal(hostA, ['watch', 'stop'], true, envA); } catch {}
+            try { await runPortal(hostB, ['watch', 'stop'], true, envB); } catch {}
         }
     } finally {
         try { await runPortal(nodeDir, ['watch', 'stop'], true); } catch {}

@@ -148,8 +148,11 @@ test "plugin: mesh KV config overlay works without local config file and preserv
     let pinned="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert plugin_args(["plugin","mesh-init","https://example.com/index.json","--signing-key",key.clone(),"--interval","15"])
     assert plugin_args(["plugin","mesh-enable","compute","worker","--interval","2"])
+    assert plugin_args(["plugin","mesh-enable","video","--host","build-1","--self-check"])
     assert plugin_args(["plugin","mesh-disable","compute"])
+    assert plugin_args(["plugin","mesh-disable","video","--host","build-1"])
     assert !plugin_args(["plugin","mesh-enable","BAD_NAME"])
+    assert !plugin_args(["plugin","mesh-enable","video","--host","BAD/HOST"])
 
     provide {Dht,Box} {
         let opts=Options {bootstrap:0}
@@ -174,7 +177,7 @@ test "plugin: mesh KV config overlay works without local config file and preserv
         let _=append_record(["put","${PLUGINS_KV_DESIRED}compute",std.json.encode(spec)],pair,mut room)?
 
         // Case 1: Zero local plugins.json -> fully driven by mesh KV
-        let (eff,used_kv)=merge_mesh_plugins_config(empty_plugins_config(),room)
+        let (eff,used_kv)=merge_mesh_plugins_config(empty_plugins_config(),room,"vm-us")
         assert used_kv
         assert eff.index=="https://mesh.example/index.json"
         assert eff.signing_key==key
@@ -185,10 +188,29 @@ test "plugin: mesh KV config overlay works without local config file and preserv
 
         // Case 2: Local file pinned signing_key -> KV cannot override pinned key
         let local=PluginsConfig {index:"",signing_key:pinned.clone(),check_interval_sec:300,plugins:Vec.new<PluginSpec>()}
-        let (eff2,used_kv2)=merge_mesh_plugins_config(local,room)
+        let (eff2,used_kv2)=merge_mesh_plugins_config(local,room,"vm-us")
         assert used_kv2
         assert eff2.signing_key==pinned
         assert eff2.index=="https://mesh.example/index.json"
         assert eff2.plugins.len()==1
+
+        // Case 3: Per-host desired plugins (`plugins/desired/@build-1/video`) apply ONLY to build-1
+        // and host-specific entries override fleet-wide entries on that host.
+        let vid_spec=PluginSpec {name:"video",enabled:true,autoupdate:true,args:["send"]}
+        let comp_off=PluginSpec {name:"compute",enabled:false,autoupdate:false,args:Vec.new<str>()}
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/video",std.json.encode(vid_spec)],pair,mut room)?
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/compute",std.json.encode(comp_off)],pair,mut room)?
+
+        let (eff_b1,_)=merge_mesh_plugins_config(empty_plugins_config(),room,"build-1")
+        assert eff_b1.plugins.len()==2
+        let b1_has_video=for p in eff_b1.plugins {if p.name=="video" && p.enabled {break true}} else {false}
+        let b1_comp_off=for p in eff_b1.plugins {if p.name=="compute" && !p.enabled {break true}} else {false}
+        assert b1_has_video
+        assert b1_comp_off
+
+        let (eff_us,_)=merge_mesh_plugins_config(empty_plugins_config(),room,"vm-us")
+        assert eff_us.plugins.len()==1
+        assert eff_us.plugins[0].name=="compute"
+        assert eff_us.plugins[0].enabled
     }
 }

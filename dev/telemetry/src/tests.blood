@@ -132,3 +132,38 @@ test "telemetry: percentiles (p50/p95), ps/win parsers, loadavg, and KV size cap
     assert wprocs[0].rss_mb==1024
     assert wprocs[0].name=="portal.exe"
 }
+
+test "telemetry: per-process GPU parsers (macOS AGX, NVIDIA pmon/compute, Windows WDDM) and room GPU sort" {
+    let agx0="+-o AGXDeviceUserClient <id 1>\n  \"AppUsage\" = ({\"accumulatedGPUTime\"=1000000000})\n  \"IOUserClientCreator\" = \"pid 101, WindowServer\"\n+-o AGXDeviceUserClient <id 2>\n  \"AppUsage\" = ({\"accumulatedGPUTime\"=500000000})\n  \"IOUserClientCreator\" = \"pid 202, Helper\"\n"
+    let agx1="+-o AGXDeviceUserClient <id 1>\n  \"AppUsage\" = ({\"accumulatedGPUTime\"=1005000000})\n  \"IOUserClientCreator\" = \"pid 101, WindowServer\"\n+-o AGXDeviceUserClient <id 2>\n  \"AppUsage\" = ({\"accumulatedGPUTime\"=535000000})\n  \"IOUserClientCreator\" = \"pid 202, Helper\"\n"
+    let d=diff_macos_agx_gpu_x10(parse_macos_agx_gpu_times(agx0),parse_macos_agx_gpu_times(agx1),250)
+    assert (d.get(101) ?? 0)==20   // 5ms / 250ms = 2.0%
+    assert (d.get(202) ?? 0)==140  // 35ms / 250ms = 14.0%
+
+    let gx=Map.new<u64,u64>()
+    let gm=Map.new<u64,u64>()
+    let pmon="# gpu        pid  type    sm    mem    enc    dec    fb   command\n# Idx          #   C/G     %      %      %      %    MB   name\n    0       4420     C    42     15      0      0  6144   python3\n    0       8812     G     5      2      0      0   512   dwm.exe\n"
+    parse_nvidia_pmon(pmon,mut gx,mut gm)
+    parse_nvidia_compute_apps("4420, 8192\n9900, 1024\n",mut gm)
+    parse_win_gpu_lines("8812|7.5|640\n",mut gx,mut gm)
+    assert (gx.get(4420) ?? 0)==420
+    assert (gm.get(4420) ?? 0)==8192
+    assert (gx.get(8812) ?? 0)==75
+    assert (gm.get(8812) ?? 0)==640
+    assert (gm.get(9900) ?? 0)==1024
+
+    let rows:Vec<FleetProcRow>=[
+        FleetProcRow {host:"mac",gpu_name:"M3 Pro",pid:101,gpu_x10:140,gpu_mem_mb:0,cpu_x10:50,mem_x10:10,rss_mb:400,user:"tim",name:"Helper"},
+        FleetProcRow {host:"build-1",gpu_name:"RTX 5090",pid:4420,gpu_x10:420,gpu_mem_mb:8192,cpu_x10:120,mem_x10:80,rss_mb:2048,user:"win",name:"python3"},
+        FleetProcRow {host:"jetson-9",gpu_name:"Orin",pid:9900,gpu_x10:0,gpu_mem_mb:1024,cpu_x10:20,mem_x10:30,rss_mb:512,user:"user",name:"infer"}
+    ]
+    let sorted=sort_fleet_proc_rows(mut rows,"gpu",10)
+    assert sorted.len()==3
+    assert sorted[0].host=="build-1" && sorted[0].pid==4420
+    assert sorted[1].host=="mac" && sorted[1].pid==101
+    assert sorted[2].host=="jetson-9" && sorted[2].pid==9900
+
+    // Verify top_req / top_res KV keys are never misclassified as hosts
+    let fl=parse_fleet_combined("telemetry/top_req/mac/t-1\t{}\ntelemetry/top_res/mac/t-1\t{}\n","",1800000000,3600)
+    assert fl.hosts.is_empty()
+}

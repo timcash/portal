@@ -120,6 +120,7 @@ priv fn parse_fleet_combined(kv_ls:str,feed_lines:str,now:u64,window_sec:u64) ->
         let parts=split_char(rest,47)
         if parts.len()<2 {continue}
         let hname=parts[0].clone()
+        if hname=="top_req" || hname=="top_res" {continue}
         let known=for existing in hosts {if existing==hname {break true}} else {false}
         if !known {hosts.push(hname.clone())}
         if parts[1]=="hw" {
@@ -191,7 +192,7 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
 }
 
 priv fn usage() -> str {
-    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry top [--host NAME] [--limit N] [--sort cpu|mem] [--timeout SEC] [--json] [--portal BIN]\nportal-telemetry run [--interval auto|SEC] [--retain SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--since SEC] [--pull] [--history] [--portal BIN]\n"
+    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry top [--host NAME | --all] [--limit N] [--sort cpu|mem|gpu] [--timeout SEC] [--json] [--portal BIN]\nportal-telemetry run [--interval auto|SEC] [--retain SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--since SEC] [--pull] [--history] [--portal BIN]\n"
 }
 
 pub fn main() -> u8 {
@@ -213,6 +214,7 @@ pub fn main() -> u8 {
         }
 
         let json_mode=false
+        let all_hosts=false
         let show_history=false
         let do_pull=false
         let auto_interval=true
@@ -227,6 +229,7 @@ pub fn main() -> u8 {
         let i:u64=if a.is_empty() {0} else {1}
         while i<a.len() {
             if a[i]=="--json" {json_mode=true; i+=1}
+            else if a[i]=="--all" {all_hosts=true; i+=1}
             else if a[i]=="--history" {show_history=true; i+=1}
             else if a[i]=="--pull" {do_pull=true; i+=1}
             else if a[i]=="--limit" && i+1<a.len() {
@@ -234,8 +237,8 @@ pub fn main() -> u8 {
                 top_limit=if v==0 {DEFAULT_TOP_LIMIT} else if v>MAX_TOP_LIMIT {MAX_TOP_LIMIT} else {v}
                 i+=2
             } else if a[i]=="--sort" && i+1<a.len() {
-                if a[i+1]=="mem" || a[i+1]=="cpu" {top_sort=a[i+1].clone()}
-                else {std.sys.Stdio.eprintln("Unknown --sort '${a[i+1]}' (use cpu or mem)"); return 1}
+                if a[i+1]=="mem" || a[i+1]=="cpu" || a[i+1]=="gpu" {top_sort=a[i+1].clone()}
+                else {std.sys.Stdio.eprintln("Unknown --sort '${a[i+1]}' (use cpu, mem or gpu)"); return 1}
                 i+=2
             } else if a[i]=="--timeout" && i+1<a.len() {
                 let v=parse_u64_digits(a[i+1])
@@ -272,6 +275,15 @@ pub fn main() -> u8 {
         if sub=="top" {
             let pbin=find_portal_bin(portal_override)
             let local_host=detect_hostname()
+            if all_hosts {
+                let rep=collect_fleet_top(pbin,local_host,top_limit,top_sort,top_timeout)
+                if json_mode {
+                    std.sys.Stdio.write_out("${std.json.encode(rep)}\n") ?? return 8
+                } else {
+                    std.sys.Stdio.write_out(format_fleet_top_human(rep)) ?? return 8
+                }
+                return 0
+            }
             let target=if host_override.is_empty() {local_host.clone()} else {host_override.clone()}
             let res_opt:std.Option<TopSnapshot>=if host_override.is_empty() || target==local_host {
                 .Some(collect_top_snapshot(pbin,target,top_limit,top_sort))

@@ -1,6 +1,7 @@
 namespace telemetry
 
-// Lazy on-demand OS state & process list ("top") with p50/p95 CPU & RAM stats.
+// Lazy on-demand OS state & process list ("top") with per-process CPU, RAM & GPU stats
+// plus room-wide aggregation (`portal top --all --sort gpu`).
 // Never broadcasts process tables in the background — only collects & publishes
 // when a peer writes a signed request to `telemetry/top_req/<host>/<req_id>`.
 // Security: collects ONLY process executable names (`comm`), never full argv.
@@ -11,6 +12,18 @@ priv const MAX_TOP_LIMIT:u64=25
 
 @derive(std.Json,std.Eq)
 priv struct ProcInfo {
+    pid:u64,
+    cpu_x10:u64,
+    mem_x10:u64,
+    rss_mb:u64,
+    gpu_x10:u64,
+    gpu_mem_mb:u64,
+    user:str,
+    name:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct LegacyProcInfo {
     pid:u64,
     cpu_x10:u64,
     mem_x10:u64,
@@ -49,10 +62,113 @@ priv struct TopSnapshot {
     mem_p95:u64,
     disk_pct:u64,
     gpu_pct:u64,
+    gpu_name:str,
+    gpu_mem_used_mb:u64,
+    gpu_mem_total_mb:u64,
     usb_count:u64,
     samples_1h:u64,
     sort_by:str,
     procs:Vec<ProcInfo>
+}
+
+@derive(std.Json,std.Eq)
+priv struct LegacyTopSnapshot {
+    host:str,
+    os:str,
+    arch:str,
+    ts:u64,
+    uptime_sec:u64,
+    load_1m:str,
+    load_5m:str,
+    load_15m:str,
+    proc_total:u64,
+    cpu_pct:u64,
+    cpu_p50:u64,
+    cpu_p95:u64,
+    mem_used_mb:u64,
+    mem_total_mb:u64,
+    mem_pct:u64,
+    mem_p50:u64,
+    mem_p95:u64,
+    disk_pct:u64,
+    gpu_pct:u64,
+    usb_count:u64,
+    samples_1h:u64,
+    sort_by:str,
+    procs:Vec<LegacyProcInfo>
+}
+
+@derive(std.Json,std.Eq)
+priv struct FleetTopHost {
+    host:str,
+    os:str,
+    arch:str,
+    online:bool,
+    gpu_name:str,
+    gpu_pct:u64,
+    gpu_mem_used_mb:u64,
+    gpu_mem_total_mb:u64,
+    cpu_pct:u64,
+    mem_pct:u64,
+    proc_total:u64
+}
+
+@derive(std.Json,std.Eq)
+priv struct FleetProcRow {
+    host:str,
+    gpu_name:str,
+    pid:u64,
+    gpu_x10:u64,
+    gpu_mem_mb:u64,
+    cpu_x10:u64,
+    mem_x10:u64,
+    rss_mb:u64,
+    user:str,
+    name:str
+}
+
+@derive(std.Json,std.Eq)
+priv struct FleetTopReport {
+    generated_at:u64,
+    sort_by:str,
+    hosts_total:u64,
+    hosts_responded:u64,
+    hosts:Vec<FleetTopHost>,
+    procs:Vec<FleetProcRow>
+}
+
+priv fn decode_top_snapshot(raw:str) -> std.Option<TopSnapshot> {
+    let cur:std.Option<TopSnapshot>=try {std.Option.Some(std.json.decode<TopSnapshot>(raw)?)} catch {
+        std.json.Bad {..}=>std.Option.None
+    }
+    if cur.is_some() {return cur}
+    let leg:std.Option<LegacyTopSnapshot>=try {std.Option.Some(std.json.decode<LegacyTopSnapshot>(raw)?)} catch {
+        std.json.Bad {..}=>std.Option.None
+    }
+    match leg {
+        .Some(l)=>{
+            let procs=Vec.new<ProcInfo>()
+            for p in l.procs {
+                procs.push(ProcInfo {
+                    pid:p.pid,cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
+                    gpu_x10:0,gpu_mem_mb:0,user:p.user.clone(),name:p.name.clone()
+                })
+            }
+            .Some(TopSnapshot {
+                host:l.host.clone(),os:l.os.clone(),arch:l.arch.clone(),ts:l.ts,
+                uptime_sec:l.uptime_sec,load_1m:l.load_1m.clone(),load_5m:l.load_5m.clone(),
+                load_15m:l.load_15m.clone(),proc_total:l.proc_total,
+                cpu_pct:l.cpu_pct,cpu_p50:l.cpu_p50,cpu_p95:l.cpu_p95,
+                mem_used_mb:l.mem_used_mb,mem_total_mb:l.mem_total_mb,
+                mem_pct:l.mem_pct,mem_p50:l.mem_p50,mem_p95:l.mem_p95,
+                disk_pct:l.disk_pct,gpu_pct:l.gpu_pct,
+                gpu_name:"",gpu_mem_used_mb:0,gpu_mem_total_mb:0,
+                usb_count:l.usb_count,samples_1h:l.samples_1h,
+                sort_by:l.sort_by.clone(),procs
+            })
+        },
+        .None=>.None
+    }
 }
 
 priv fn percentile_u64(vals:[u64],pct:u64) -> u64 {
@@ -101,6 +217,167 @@ priv fn proc_basename(path:str) -> str {
     clean_text(base,28)
 }
 
+// ── Per-process GPU parsers (macOS AGX / NVIDIA pmon & compute / Windows WDDM) ─
+
+priv fn map_set_max(mut m:Map<u64,u64>,k:u64,v:u64) {
+    let cur=m.get(k) ?? 0
+    if v>cur {m.insert(k,v)}
+}
+
+priv fn map_add(mut m:Map<u64,u64>,k:u64,v:u64) {
+    let cur=m.get(k) ?? 0
+    m.insert(k,cur+v)
+}
+
+// Parse `ioreg -r -c AGXDeviceUserClient -w 0` into pid -> summed accumulatedGPUTime (ns).
+priv fn parse_macos_agx_gpu_times(text:str) -> Map<u64,u64> {
+    let totals=Map.new<u64,u64>()
+    let cur_ns:u64=0
+    let cur_pid:u64=0
+    for line in split_lines(text) {
+        if find_substr(line,"+-o AGXDeviceUserClient",0).is_some() {
+            if cur_pid>0 && cur_ns>0 {map_add(mut totals,cur_pid,cur_ns)}
+            cur_ns=0
+            cur_pid=0
+            continue
+        }
+        // Sum every `"accumulatedGPUTime"=NNNN` on the AppUsage line
+        let pos:u64=0
+        while true {
+            match find_substr(line,"\"accumulatedGPUTime\"=",pos) {
+                .Some(idx)=>{
+                    let val_start=idx+21
+                    let v=parse_u64_digits(line[val_start..line.len()])
+                    cur_ns+=v
+                    pos=val_start+1
+                },
+                .None=>{break}
+            }
+        }
+        match find_substr(line,"\"IOUserClientCreator\" = \"pid ",0) {
+            .Some(idx)=>{
+                let pstart=idx+29
+                cur_pid=parse_u64_digits(line[pstart..line.len()])
+            },
+            .None=>{}
+        }
+    }
+    if cur_pid>0 && cur_ns>0 {map_add(mut totals,cur_pid,cur_ns)}
+    totals
+}
+
+priv fn diff_macos_agx_gpu_x10(t0:Map<u64,u64>,t1:Map<u64,u64>,window_ms:u64) -> Map<u64,u64> {
+    let out=Map.new<u64,u64>()
+    if window_ms==0 {return out}
+    let window_ns=window_ms*1000000
+    for (pid,v1) in t1.entries() {
+        let v0=t0.get(pid) ?? v1
+        if v1>v0 {
+            let delta=v1-v0
+            // Tenths of a percent of 1 GPU timeline: delta_ns * 1000 / window_ns
+            let x10=(delta*1000+window_ns/2)/window_ns
+            if x10>0 {map_set_max(mut out,pid,x10)}
+        }
+    }
+    out
+}
+
+// Parse `nvidia-smi pmon -c 1 -s um`
+// Columns: # gpu  pid  type  sm  mem  enc  dec  jpg  ofa  fb  ccpm  command
+// Note: some drivers omit jpg/ofa/ccpm; we inspect header column indices!
+priv fn parse_nvidia_pmon(text:str,mut gpu_x10:Map<u64,u64>,mut gpu_mem:Map<u64,u64>) {
+    let pid_col:u64=1
+    let sm_col:u64=3
+    let fb_col:u64=0
+    let have_fb=false
+    for line in split_lines(text) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        if t.starts_with("#") {
+            let hdr=split_ws(t[1..t.len()].trim())
+            for i in 0..hdr.len() {
+                if hdr[i]=="pid" {pid_col=i}
+                else if hdr[i]=="sm" {sm_col=i}
+                else if hdr[i]=="fb" {fb_col=i; have_fb=true}
+            }
+            continue
+        }
+        let cols=split_ws(t)
+        if cols.len()<=pid_col || cols.len()<=sm_col {continue}
+        if cols[pid_col]=="-" {continue}
+        let pid=parse_u64_digits(cols[pid_col])
+        if pid==0 {continue}
+        if cols[sm_col]!="-" {
+            let sm=parse_u64_digits(cols[sm_col])
+            map_set_max(mut gpu_x10,pid,sm*10)
+        }
+        if have_fb && cols.len()>fb_col && cols[fb_col]!="-" {
+            let fb=parse_u64_digits(cols[fb_col])
+            map_set_max(mut gpu_mem,pid,fb)
+        }
+    }
+}
+
+// Parse `nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits`
+priv fn parse_nvidia_compute_apps(text:str,mut gpu_mem:Map<u64,u64>) {
+    for line in split_lines(text) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let cols=split_char(t,44) // ','
+        if cols.len()<2 {continue}
+        let pid=parse_u64_digits(cols[0].trim())
+        if pid==0 {continue}
+        let mb=parse_u64_digits(cols[1].trim())
+        if mb>0 {map_set_max(mut gpu_mem,pid,mb)}
+    }
+}
+
+// Parse Windows WDDM GPU counter lines: `pid|gpu_pct|gpu_mem_mb`
+priv fn parse_win_gpu_lines(text:str,mut gpu_x10:Map<u64,u64>,mut gpu_mem:Map<u64,u64>) {
+    for line in split_lines(text) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let cols=split_char(t,124) // '|'
+        if cols.len()<3 {continue}
+        let pid=parse_u64_digits(cols[0])
+        if pid==0 {continue}
+        let gx=parse_tenths_pct(cols[1])
+        let gm=parse_u64_digits(cols[2])
+        if gx>0 {map_set_max(mut gpu_x10,pid,gx)}
+        if gm>0 {map_set_max(mut gpu_mem,pid,gm)}
+    }
+}
+
+priv fn collect_proc_gpu_maps() -> (Map<u64,u64>,Map<u64,u64>) needs {std.sys.Clock,std.sys.Process} {
+    let gpu_x10=Map.new<u64,u64>()
+    let gpu_mem=Map.new<u64,u64>()
+    if std.os.macos() {
+        let (ok0,out0)=run_cmd("ioreg",["-r","-c","AGXDeviceUserClient","-w","0"])
+        if ok0 && !out0.is_empty() {
+            let t0=parse_macos_agx_gpu_times(out0)
+            std.time.sleep(std.time.millis(250))
+            let (ok1,out1)=run_cmd("ioreg",["-r","-c","AGXDeviceUserClient","-w","0"])
+            if ok1 && !out1.is_empty() {
+                let t1=parse_macos_agx_gpu_times(out1)
+                let delta=diff_macos_agx_gpu_x10(t0,t1,250)
+                return (delta,gpu_mem)
+            }
+        }
+        return (gpu_x10,gpu_mem)
+    }
+    // Linux & Windows: try nvidia-smi pmon + compute-apps
+    let (ok_pm,out_pm)=run_cmd("nvidia-smi",["pmon","-c","1","-s","um"])
+    if ok_pm {parse_nvidia_pmon(out_pm,mut gpu_x10,mut gpu_mem)}
+    let (ok_ca,out_ca)=run_cmd("nvidia-smi",["--query-compute-apps=pid,used_gpu_memory","--format=csv,noheader,nounits"])
+    if ok_ca {parse_nvidia_compute_apps(out_ca,mut gpu_mem)}
+    if std.os.windows() {
+        let ps_gpu=r"$m=@{}; $u=@{}; (Get-Counter '\GPU Process Memory(*)\Local Usage' -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { if ($_.InstanceName -match 'pid_(\d+)') { $p=[int]$matches[1]; $mb=[math]::Round($_.CookedValue/1MB); if ($mb -gt 0) { $m[$p]=($m[$p]+$mb) } } }; (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | ForEach-Object { if ($_.InstanceName -match 'pid_(\d+)') { $p=[int]$matches[1]; $v=[double]$_.CookedValue; if ($v -gt 0) { $u[$p]=($u[$p]+$v) } } }; $pids=@($m.Keys)+@($u.Keys) | Sort-Object -Unique; foreach ($p in $pids) { $pct=[math]::Round(([double]$u[$p]),1); $mb=[int]$m[$p]; Write-Output ($p.ToString()+'|'+$pct.ToString()+'|'+$mb.ToString()) }"
+        let (ok_w,out_w)=run_cmd("powershell",["-NoProfile","-Command",ps_gpu])
+        if ok_w {parse_win_gpu_lines(out_w,mut gpu_x10,mut gpu_mem)}
+    }
+    (gpu_x10,gpu_mem)
+}
+
 priv fn parse_ps_lines(text:str) -> Vec<ProcInfo> {
     let out=Vec.new<ProcInfo>()
     for line in split_lines(text) {
@@ -115,11 +392,10 @@ priv fn parse_ps_lines(text:str) -> Vec<ProcInfo> {
         let rss_kb=parse_u64_digits(cols[3])
         let rss_mb=(rss_kb+512)/1024
         let user=clean_text(cols[4],14)
-        // Rejoin remaining tokens in case executable path had spaces (macOS .app bundles)
         let cmd_parts=Vec.new<str>()
         for j in 5..cols.len() {cmd_parts.push(cols[j].clone())}
         let name=proc_basename(std.text.join(cmd_parts," "))
-        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,user,name})
+        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,gpu_x10:0,gpu_mem_mb:0,user,name})
     }
     out
 }
@@ -137,7 +413,7 @@ priv fn parse_win_proc_lines(text:str,mem_total_mb:u64) -> Vec<ProcInfo> {
         let rss_mb=parse_u64_digits(cols[2])
         let mem_x10=if mem_total_mb>0 {rss_mb*1000/mem_total_mb} else {0}
         let name=proc_basename(cols[3])
-        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,user:"win",name})
+        out.push(ProcInfo {pid,cpu_x10,mem_x10,rss_mb,gpu_x10:0,gpu_mem_mb:0,user:"win",name})
     }
     out
 }
@@ -165,28 +441,47 @@ priv fn collect_loadavg() -> (str,str,str) needs {std.sys.Fs,std.sys.Process} {
     ("n/a","n/a","n/a")
 }
 
-priv fn collect_processes(mem_total_mb:u64) -> Vec<ProcInfo> needs {std.sys.Process} {
-    if std.os.macos() {
+priv fn attach_gpu_to_procs(procs:Vec<ProcInfo>,gpu_x10:Map<u64,u64>,gpu_mem:Map<u64,u64>) -> Vec<ProcInfo> {
+    let out=Vec.new<ProcInfo>()
+    for p in procs {
+        let gx=gpu_x10.get(p.pid) ?? 0
+        let gm=gpu_mem.get(p.pid) ?? 0
+        out.push(ProcInfo {
+            pid:p.pid,cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
+            gpu_x10:gx,gpu_mem_mb:gm,user:p.user.clone(),name:p.name.clone()
+        })
+    }
+    out
+}
+
+priv fn collect_processes(mem_total_mb:u64) -> Vec<ProcInfo> needs {std.sys.Clock,std.sys.Process} {
+    let base=if std.os.macos() {
         let (ok,out)=run_cmd("ps",["-axo","pid=,pcpu=,pmem=,rss=,user=,comm="])
-        if ok {return parse_ps_lines(out)}
-        return Vec.new<ProcInfo>()
-    }
-    if std.os.linux() {
+        if ok {parse_ps_lines(out)} else {Vec.new<ProcInfo>()}
+    } else if std.os.linux() {
         let (ok,out)=run_cmd("ps",["-eo","pid=,pcpu=,pmem=,rss=,user=,comm=","--no-headers"])
-        if ok {return parse_ps_lines(out)}
-        return Vec.new<ProcInfo>()
-    }
-    if std.os.windows() {
+        if ok {parse_ps_lines(out)} else {Vec.new<ProcInfo>()}
+    } else if std.os.windows() {
         let ps_script=r"$t0=@{}; Get-Process | ForEach-Object { if ($_.CPU) { $t0[$_.Id]=$_.CPU } }; Start-Sleep -Milliseconds 250; Get-Process | ForEach-Object { $c=0.0; if ($_.CPU -and $t0.ContainsKey($_.Id)) { $d=$_.CPU-$t0[$_.Id]; if ($d -gt 0) { $c=[math]::Round($d*400.0,1) } }; $m=[math]::Round($_.WorkingSet64/1MB); Write-Output ($_.Id.ToString() + '|' + $c.ToString() + '|' + $m.ToString() + '|' + $_.ProcessName) }"
         let (ok,out)=run_cmd("powershell",["-NoProfile","-Command",ps_script])
-        if ok {return parse_win_proc_lines(out,mem_total_mb)}
-        return Vec.new<ProcInfo>()
+        if ok {parse_win_proc_lines(out,mem_total_mb)} else {Vec.new<ProcInfo>()}
+    } else {
+        Vec.new<ProcInfo>()
     }
-    Vec.new<ProcInfo>()
+    let (gx,gm)=collect_proc_gpu_maps()
+    attach_gpu_to_procs(base,gx,gm)
 }
 
 priv fn sort_and_trim_procs(mut procs:Vec<ProcInfo>,sort_by:str,limit:u64) -> Vec<ProcInfo> {
-    if sort_by=="mem" {
+    if sort_by=="gpu" {
+        procs.sort_by { (a:ProcInfo,b:ProcInfo) -> Ordering =>
+            if a.gpu_x10!=b.gpu_x10 {b.gpu_x10.cmp(a.gpu_x10)}
+            else if a.gpu_mem_mb!=b.gpu_mem_mb {b.gpu_mem_mb.cmp(a.gpu_mem_mb)}
+            else if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else {a.pid.cmp(b.pid)}
+        }
+    } else if sort_by=="mem" {
         procs.sort_by { (a:ProcInfo,b:ProcInfo) -> Ordering =>
             if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
             else if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
@@ -206,6 +501,7 @@ priv fn sort_and_trim_procs(mut procs:Vec<ProcInfo>,sort_by:str,limit:u64) -> Ve
         let p=procs[i]
         out.push(ProcInfo {
             pid:p.pid,cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
+            gpu_x10:p.gpu_x10,gpu_mem_mb:p.gpu_mem_mb,
             user:p.user.clone(),name:p.name.clone()
         })
     }
@@ -219,7 +515,6 @@ priv fn compute_host_percentiles(portal_bin:str,host:str,cur:TelemetrySample) ->
     cpus.push(cur.cpu_pct)
     mems.push(cur.mem_pct)
 
-    // Gather rolling 1h samples from both Portal feed and KV if inside a room
     let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","$DEFAULT_RETAIN_SEC"])
     if ok_fd {
         for line in split_lines(feed_out) {
@@ -280,6 +575,7 @@ priv fn collect_top_snapshot(portal_bin:str,host:str,limit:u64,sort_by:str) -> T
     let total_procs=all_procs.len()
     let trimmed=sort_and_trim_procs(mut all_procs,sort_by,limit)
     let (cp50,cp95,mp50,mp95,n_samples)=compute_host_percentiles(portal_bin,host,snap.sample)
+    let gname=if snap.hardware.gpus.is_empty() {"none"} else {snap.hardware.gpus[0].name.clone()}
     let top=TopSnapshot {
         host:snap.hardware.host.clone(),
         os:snap.hardware.os.clone(),
@@ -292,8 +588,11 @@ priv fn collect_top_snapshot(portal_bin:str,host:str,limit:u64,sort_by:str) -> T
         mem_used_mb:snap.sample.mem_used_mb,mem_total_mb:snap.sample.mem_total_mb,
         mem_pct:snap.sample.mem_pct,mem_p50:mp50,mem_p95:mp95,
         disk_pct:snap.sample.disk_pct,gpu_pct:snap.sample.gpu_pct,
+        gpu_name:gname,
+        gpu_mem_used_mb:snap.sample.gpu_mem_used_mb,
+        gpu_mem_total_mb:snap.sample.gpu_mem_total_mb,
         usb_count:snap.sample.usb_count,samples_1h:n_samples,
-        sort_by:if sort_by=="mem" {"mem"} else {"cpu"},
+        sort_by:if sort_by=="gpu" {"gpu"} else if sort_by=="mem" {"mem"} else {"cpu"},
         procs:trimmed
     }
     compact_top_for_kv(mut top)
@@ -314,10 +613,12 @@ priv fn format_top_human(t:TopSnapshot) -> str {
     out.push_str("TOP ${t.host} (${t.os}/${t.arch})  up=${t.uptime_sec/3600}h${(t.uptime_sec%3600)/60}m  load=${t.load_1m} ${t.load_5m} ${t.load_15m}  procs=${t.proc_total}\n")
     out.push_str("  CPU:  now=${t.cpu_pct}%  p50=${t.cpu_p50}%  p95=${t.cpu_p95}%  (1h samples=${t.samples_1h})\n")
     out.push_str("  MEM:  now=${t.mem_used_mb}/${t.mem_total_mb} MB (${t.mem_pct}%)  p50=${t.mem_p50}%  p95=${t.mem_p95}%\n")
-    out.push_str("  SYS:  disk=${t.disk_pct}%  gpu=${t.gpu_pct}%  usb=${t.usb_count}  sort=${t.sort_by}\n")
-    out.push_str("  ${pad_col("PID",8)} ${pad_col("CPU%",7)} ${pad_col("MEM%",7)} ${pad_col("RSS_MB",8)} ${pad_col("USER",14)} COMMAND\n")
+    let gdesc=if t.gpu_name.is_empty() || t.gpu_name=="none" {"none"} else {"${t.gpu_name} ${t.gpu_pct}% (${t.gpu_mem_used_mb}/${t.gpu_mem_total_mb} MB)"}
+    out.push_str("  GPU:  $gdesc  disk=${t.disk_pct}%  usb=${t.usb_count}  sort=${t.sort_by}\n")
+    out.push_str("  ${pad_col("PID",8)} ${pad_col("GPU%",7)} ${pad_col("VRAM",7)} ${pad_col("CPU%",7)} ${pad_col("RSS_MB",8)} ${pad_col("USER",12)} COMMAND\n")
     for p in t.procs {
-        out.push_str("  ${pad_col("${p.pid}",8)} ${pad_col(format_tenths(p.cpu_x10),7)} ${pad_col(format_tenths(p.mem_x10),7)} ${pad_col("${p.rss_mb}",8)} ${pad_col(p.user,14)} ${p.name}\n")
+        let vram_s=if p.gpu_mem_mb>0 {"${p.gpu_mem_mb}M"} else {"-"}
+        out.push_str("  ${pad_col("${p.pid}",8)} ${pad_col(format_tenths(p.gpu_x10),7)} ${pad_col(vram_s,7)} ${pad_col(format_tenths(p.cpu_x10),7)} ${pad_col("${p.rss_mb}",8)} ${pad_col(p.user,12)} ${p.name}\n")
     }
     out.to_str() ?? ""
 }
@@ -343,7 +644,6 @@ priv fn serve_pending_top_requests(portal_bin:str,host:str,mut served:Set<str>)
                     let _=served.insert(req.req_id.clone())
                     continue
                 }
-                // Check if already answered in KV (e.g. before restart)
                 let res_key="telemetry/top_res/$host/${req.req_id}"
                 let (has_res,_)=run_portal(portal_bin,["get",res_key.clone()])
                 if has_res {
@@ -380,13 +680,198 @@ priv fn request_remote_top(
     while true {
         let (got,out)=run_portal(portal_bin,["get",res_key.clone()])
         if got && !out.trim().is_empty() {
-            let parsed:std.Option<TopSnapshot>=try {std.Option.Some(std.json.decode<TopSnapshot>(out.trim())?)} catch {
-                std.json.Bad {..}=>std.Option.None
-            }
+            let parsed=decode_top_snapshot(out.trim())
             if parsed.is_some() {return parsed}
         }
         if unix_now()>=deadline {break}
         std.time.sleep(std.time.millis(250))
     }
     .None
+}
+
+// ── Room-Wide Fleet Top (`portal top --all --sort gpu|cpu|mem`) ─────────────
+
+priv fn sort_fleet_proc_rows(mut rows:Vec<FleetProcRow>,sort_by:str,limit:u64) -> Vec<FleetProcRow> {
+    if sort_by=="gpu" {
+        rows.sort_by { (a:FleetProcRow,b:FleetProcRow) -> Ordering =>
+            if a.gpu_x10!=b.gpu_x10 {b.gpu_x10.cmp(a.gpu_x10)}
+            else if a.gpu_mem_mb!=b.gpu_mem_mb {b.gpu_mem_mb.cmp(a.gpu_mem_mb)}
+            else if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else {a.host.cmp(b.host)}
+        }
+    } else if sort_by=="mem" {
+        rows.sort_by { (a:FleetProcRow,b:FleetProcRow) -> Ordering =>
+            if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else {a.host.cmp(b.host)}
+        }
+    } else {
+        rows.sort_by { (a:FleetProcRow,b:FleetProcRow) -> Ordering =>
+            if a.cpu_x10!=b.cpu_x10 {b.cpu_x10.cmp(a.cpu_x10)}
+            else if a.rss_mb!=b.rss_mb {b.rss_mb.cmp(a.rss_mb)}
+            else {a.host.cmp(b.host)}
+        }
+    }
+    let cap=if limit==0 {20} else if limit>50 {50} else {limit}
+    let out=Vec.new<FleetProcRow>()
+    let n=std.num.min(cap,rows.len())
+    for i in 0..n {
+        let r=rows[i]
+        out.push(FleetProcRow {
+            host:r.host.clone(),gpu_name:r.gpu_name.clone(),pid:r.pid,
+            gpu_x10:r.gpu_x10,gpu_mem_mb:r.gpu_mem_mb,
+            cpu_x10:r.cpu_x10,mem_x10:r.mem_x10,rss_mb:r.rss_mb,
+            user:r.user.clone(),name:r.name.clone()
+        })
+    }
+    out
+}
+
+priv fn collect_fleet_top(
+    portal_bin:str,local_host:str,limit:u64,sort_by:str,timeout_sec:u64
+) -> FleetTopReport needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let now=unix_now()
+    let (ok_kv,kv_out)=run_portal(portal_bin,["ls","telemetry/"])
+    let (ok_fd,feed_out)=run_portal(portal_bin,["feed","read",FEED_NAME,"--since","3600"])
+    let fleet=if ok_kv || ok_fd {parse_fleet_combined(kv_out,feed_out,now,3600)} else {FleetOutput {generated_at:now,window_sec:3600,hosts:Vec.new<HostFleetReport>()}}
+
+    // Build target host list (all known hosts + local_host)
+    let known_hosts=Vec.new<str>()
+    let hw_info=Map.new<str,FleetTopHost>()
+    for hr in fleet.hosts {
+        let h=hr.host.clone()
+        known_hosts.push(h.clone())
+        let gn=if hr.hardware.gpus.is_empty() {"none"} else {hr.hardware.gpus[0].name.clone()}
+        hw_info.insert(h.clone(),FleetTopHost {
+            host:h,os:hr.hardware.os.clone(),arch:hr.hardware.arch.clone(),online:false,
+            gpu_name:gn,gpu_pct:hr.latest.gpu_pct,
+            gpu_mem_used_mb:hr.latest.gpu_mem_used_mb,gpu_mem_total_mb:hr.latest.gpu_mem_total_mb,
+            cpu_pct:hr.latest.cpu_pct,mem_pct:hr.latest.mem_pct,proc_total:0
+        })
+    }
+    let has_local=for h in known_hosts {if h==local_host {break true}} else {false}
+    if !has_local {known_hosts.push(local_host.clone())}
+    known_hosts.sort()
+
+    // Dispatch lazy top requests to ALL remote hosts in parallel in a single batch
+    let req_id=new_top_req_id()
+    let pending=Vec.new<str>()
+    let batch_args=Vec.new<str>()
+    batch_args.push("batch")
+    for h in known_hosts {
+        if h==local_host {continue}
+        let req=TopRequest {
+            req_id:req_id.clone(),host:h.clone(),limit:15,sort_by:sort_by.clone(),requested_at:now
+        }
+        batch_args.push("put")
+        batch_args.push("telemetry/top_req/$h/$req_id")
+        batch_args.push(std.json.encode(req))
+        pending.push(h.clone())
+    }
+    if pending.len()>0 {
+        let _=run_portal(portal_bin,batch_args)
+    }
+
+    // Collect local host snapshot while remote peers process our broadcast request
+    let snaps=Map.new<str,TopSnapshot>()
+    let local_snap=collect_top_snapshot(portal_bin,local_host,15,sort_by)
+    snaps.insert(local_host.clone(),local_snap)
+
+    // Poll for remote responses until all arrive or timeout expires
+    if pending.len()>0 {
+        let deadline=unix_now()+if timeout_sec==0 {12} else {timeout_sec}
+        let remaining=Vec.new<str>()
+        for h in pending {remaining.push(h.clone())}
+        while !remaining.is_empty() && unix_now()<deadline {
+            let next_rem=Vec.new<str>()
+            for h in remaining {
+                let res_key="telemetry/top_res/$h/$req_id"
+                let (got,out)=run_portal(portal_bin,["get",res_key])
+                if got && !out.trim().is_empty() {
+                    match decode_top_snapshot(out.trim()) {
+                        .Some(sn)=>{snaps.insert(h.clone(),sn)},
+                        .None=>{next_rem.push(h.clone())}
+                    }
+                } else {
+                    next_rem.push(h.clone())
+                }
+            }
+            remaining=next_rem
+            if !remaining.is_empty() && unix_now()<deadline {
+                std.time.sleep(std.time.millis(300))
+            }
+        }
+    }
+
+    let host_rows=Vec.new<FleetTopHost>()
+    let all_rows=Vec.new<FleetProcRow>()
+    let responded:u64=0
+    for h in known_hosts {
+        let fallback=FleetTopHost {
+            host:h.clone(),os:"?",arch:"?",online:false,
+            gpu_name:"none",gpu_pct:0,gpu_mem_used_mb:0,gpu_mem_total_mb:0,
+            cpu_pct:0,mem_pct:0,proc_total:0
+        }
+        let cached=hw_info.get(h) ?? fallback
+        let sn_opt:std.Option<TopSnapshot>=try {std.Option.Some(snaps.get(h)?)} catch {
+            std.NotFound {..}=>std.Option.None
+        }
+        match sn_opt {
+            .Some(sn)=>{
+                responded+=1
+                let gname=if !sn.gpu_name.is_empty() {sn.gpu_name.clone()} else {cached.gpu_name.clone()}
+                let gused=if sn.gpu_mem_used_mb>0 {sn.gpu_mem_used_mb} else {cached.gpu_mem_used_mb}
+                let gtot=if sn.gpu_mem_total_mb>0 {sn.gpu_mem_total_mb} else {cached.gpu_mem_total_mb}
+                host_rows.push(FleetTopHost {
+                    host:h.clone(),os:sn.os.clone(),arch:sn.arch.clone(),online:true,
+                    gpu_name:gname.clone(),gpu_pct:sn.gpu_pct,
+                    gpu_mem_used_mb:gused,gpu_mem_total_mb:gtot,
+                    cpu_pct:sn.cpu_pct,mem_pct:sn.mem_pct,proc_total:sn.proc_total
+                })
+                for p in sn.procs {
+                    all_rows.push(FleetProcRow {
+                        host:h.clone(),gpu_name:gname.clone(),pid:p.pid,
+                        gpu_x10:p.gpu_x10,gpu_mem_mb:p.gpu_mem_mb,
+                        cpu_x10:p.cpu_x10,mem_x10:p.mem_x10,rss_mb:p.rss_mb,
+                        user:p.user.clone(),name:p.name.clone()
+                    })
+                }
+            },
+            .None=>{
+                host_rows.push(FleetTopHost {
+                    host:cached.host.clone(),os:cached.os.clone(),arch:cached.arch.clone(),online:false,
+                    gpu_name:cached.gpu_name.clone(),gpu_pct:cached.gpu_pct,
+                    gpu_mem_used_mb:cached.gpu_mem_used_mb,gpu_mem_total_mb:cached.gpu_mem_total_mb,
+                    cpu_pct:cached.cpu_pct,mem_pct:cached.mem_pct,proc_total:0
+                })
+            }
+        }
+    }
+
+    let sorted=sort_fleet_proc_rows(mut all_rows,sort_by,limit)
+    FleetTopReport {
+        generated_at:unix_now(),sort_by:sort_by.clone(),
+        hosts_total:known_hosts.len(),hosts_responded:responded,
+        hosts:host_rows,procs:sorted
+    }
+}
+
+priv fn format_fleet_top_human(r:FleetTopReport) -> str {
+    let out=std.bytes.Bytes.new()
+    out.push_str("PORTAL ROOM TOP (sort=${r.sort_by}  responded=${r.hosts_responded}/${r.hosts_total})\n")
+    out.push_str("  HOSTS & GPUS:\n")
+    out.push_str("  ${pad_col("HOST",14)} ${pad_col("STATUS",8)} ${pad_col("GPU%",6)} ${pad_col("VRAM",15)} ${pad_col("CPU%",6)} ${pad_col("MEM%",6)} GPU MODEL\n")
+    for h in r.hosts {
+        let st=if h.online {"live"} else {"cached"}
+        let vram=if h.gpu_mem_total_mb>0 {"${h.gpu_mem_used_mb}/${h.gpu_mem_total_mb}M"} else {"-"}
+        out.push_str("  ${pad_col(h.host,14)} ${pad_col(st,8)} ${pad_col("${h.gpu_pct}%",6)} ${pad_col(vram,15)} ${pad_col("${h.cpu_pct}%",6)} ${pad_col("${h.mem_pct}%",6)} ${h.gpu_name}\n")
+    }
+    out.push_str("\n  TOP PROCESSES ACROSS ROOM (by ${r.sort_by}):\n")
+    out.push_str("  ${pad_col("HOST",14)} ${pad_col("PID",8)} ${pad_col("GPU%",7)} ${pad_col("VRAM",7)} ${pad_col("CPU%",7)} ${pad_col("RSS_MB",8)} COMMAND\n")
+    for p in r.procs {
+        let vram_s=if p.gpu_mem_mb>0 {"${p.gpu_mem_mb}M"} else {"-"}
+        out.push_str("  ${pad_col(p.host,14)} ${pad_col("${p.pid}",8)} ${pad_col(format_tenths(p.gpu_x10),7)} ${pad_col(vram_s,7)} ${pad_col(format_tenths(p.cpu_x10),7)} ${pad_col("${p.rss_mb}",8)} ${p.name}\n")
+    }
+    out.to_str() ?? ""
 }

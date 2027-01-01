@@ -2,28 +2,37 @@
 
 Connect two computers by exchanging public keys. Portal uses HyperDHT to find the other machine and prefers a reachable LAN connection when it detects a shared network. Each machine runs one native executable.
 
-[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v040) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
+[Agents](#use-portal-with-agents) · [LAN](#lan-preference) · [Relays](#host-your-own-relay) · [Install](#install-v050) · [Connect two machines](#connect-two-machines) · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Developer guide](docs/development.md) · [Workflows](docs/workflows.md) · [Benchmarks](docs/benchmarks.md)
 
 | Choose a build | What you can do |
 |---|---|
-| [Released CLI · v0.4.0](https://github.com/timcash/portal/releases/tag/v0.4.0) | Direct connections with LAN preference, signed rooms, auto-merging multiwriter KV (`put`/`get`/`ls`/`range`/`batch`/`--at`), live folder sync, `watch --stdio` agent API, and self-hosted relays. |
+| [Released CLI · v0.5.0](https://github.com/timcash/portal/releases/tag/v0.5.0) | Direct P2P with LAN preference, 64-writer Chord overlay, auto-merging KV (`put`/`get`/`ls`/`range`/`batch`/`--at`), live folder sync, `watch --stdio` agent API, OS boot persistence (`portal service`), and signed A/B plugins (`portal plugin`). |
 | [Source build · main](#build-from-source) | Build directly from Blood 0.0.28 and run the developer test/benchmark/video CLI (`./portal-dev`). |
-| [QUIC media preview](docs/media.md) | Build a separate `portal-media` executable to stream encoded audio and video between peers. |
+| [QUIC video plugin (`video`)](docs/media.md) | End-to-end QUIC live video & audio (`portal-media`) with STUN port reflection & UDP hole punching, installable via `portal plugin install video`. |
 
-## Install v0.4.0
+## Install v0.5.0
 
 Run one command on each machine. The installer checks the archive’s SHA-256, installs the host binary for your account and runs `portal --help`. It updates your PATH for this session and future terminals. No administrator access or developer tools are required.
 
 **Windows 10/11 x64 · PowerShell**
 
 ```powershell
-irm https://raw.githubusercontent.com/timcash/portal/v0.4.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/timcash/portal/v0.5.0/install.ps1 | iex
 ```
 
 **macOS 15+ on Apple silicon or Linux · Bash or Zsh**
 
 ```sh
-source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.4.0/install.sh)"
+source /dev/stdin <<< "$(curl -fsSL https://raw.githubusercontent.com/timcash/portal/v0.5.0/install.sh)"
+```
+
+**Enable the signed `video` QUIC plugin (A/B auto-updated):**
+
+```sh
+portal plugin init https://github.com/timcash/portal/releases/latest/download/plugins-index.json \
+  --signing-key 29e2a663621853035968160d578835ba284e4aad6caee574d7cb3a92c32b4927
+portal plugin install video
+portal plugin run video --self-check
 ```
 
 <details>
@@ -33,12 +42,12 @@ The installers use built-in PowerShell commands or standard Unix tools (curl, ta
 
 | Manual download | Archive | Executable | Runtime |
 |---|---|---|---|
-| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-macos-arm64.tar.gz) | 860 KB | 1.85 MB | Apple system libraries |
-| [Linux x64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-linux-x64.tar.gz) | 1.67 MB | 3.54 MB | Static, x86-64-v3 including Steam Deck |
-| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-linux-arm64.tar.gz) | 1.51 MB | 3.03 MB | Static, ARM64 |
-| [Windows x64](https://github.com/timcash/portal/releases/download/v0.4.0/portal-windows-x64.zip) | 1.04 MB | 2.29 MB | Windows 10/11 system DLLs, x86-64-v3 |
+| [macOS ARM64](https://github.com/timcash/portal/releases/download/v0.5.0/portal-macos-arm64.tar.gz) | 954 KB | 2.0 MB | Apple system libraries |
+| [Linux x64](https://github.com/timcash/portal/releases/download/v0.5.0/portal-linux-x64.tar.gz) | 1.3 MB | 2.6 MB | glibc 2.32+, x86-64 |
+| [Linux ARM64](https://github.com/timcash/portal/releases/download/v0.5.0/portal-linux-arm64.tar.gz) | 1.2 MB | 2.3 MB | glibc 2.32+, ARM64 |
+| [Windows x64](https://github.com/timcash/portal/releases/download/v0.5.0/portal-windows-x64.zip) | 1.1 MB | 2.3 MB | Windows 10/11 system DLLs, x64 |
 
-[Release checksums](https://github.com/timcash/portal/releases/download/v0.4.0/SHA256SUMS) cover the archives. You only need the matching host archive if you prefer to install manually.
+[Release checksums](https://github.com/timcash/portal/releases/download/v0.5.0/SHA256SUMS) cover all host and `portal-media` plugin archives. You only need the matching host archive if you prefer to install manually.
 
 </details>
 
@@ -90,7 +99,7 @@ cd portal
 
 ## Use Portal with agents
 
-Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Install [v0.4.0](#install-v040) or use the [source build](#build-from-source) on both devices.
+Two agents can coordinate a job without sharing a login. A **planner** publishes the input, a **worker** reports progress, and both can inspect the signed history. Install [v0.5.0](#install-v050) or use the [source build](#build-from-source) on both devices.
 
 | Data | Portal commands | What gets shared |
 |---|---|---|

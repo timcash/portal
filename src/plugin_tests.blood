@@ -2,17 +2,24 @@ namespace portal
 
 test "plugin: CLI argument and path validation" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert plugin_args(["plugin","init"])
+    assert plugin_args(["plugin","init","--no-defaults"])
     assert plugin_args(["plugin","init","https://example.com/plugins-index.json"])
     assert plugin_args(["plugin","init","./index.json","--signing-key",key,"--interval","60"])
-    assert !plugin_args(["plugin","init"])
     assert !plugin_args(["plugin","init","./index.json","--signing-key","bad"])
     assert !plugin_args(["plugin","init","./index.json","--interval","abc"])
+    assert plugin_args(["plugin","defaults"])
+    assert plugin_args(["plugin","default","add","telemetry","run","--interval","auto"])
+    assert plugin_args(["plugin","default","remove","telemetry"])
     assert plugin_args(["plugin","index"])
     assert plugin_args(["plugin","status"])
     assert plugin_args(["plugin","install","video"])
     assert !plugin_args(["plugin","install","../evil"])
     assert plugin_args(["plugin","enable","video","receive","--port","9000"])
+    assert plugin_args(["plugin","enable","video","--host","build-1","send","abc"])
     assert plugin_args(["plugin","disable","video"])
+    assert plugin_args(["plugin","disable","video","--host","build-1"])
+    assert plugin_args(["plugin","unset","video","--host","build-1"])
     assert plugin_args(["plugin","update"])
     assert plugin_args(["plugin","update","video"])
     assert plugin_args(["plugin","rollback","video"])
@@ -143,10 +150,9 @@ test "plugin: A/B slot flip, automatic crash rollback, and manual rollback" {
     assert manual.failed_sha256==""
 }
 
-test "plugin: mesh KV config overlay works without local config file and preserves local signing_key" {
+test "plugin: KV-only room defaults and per-host desired overrides work with zero plugins.json" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let pinned="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    assert plugin_args(["plugin","mesh-init","https://example.com/index.json","--signing-key",key.clone(),"--interval","15"])
+    assert plugin_args(["plugin","mesh-init","https://example.com/index.json","--signing-key",key,"--interval","15"])
     assert plugin_args(["plugin","mesh-enable","compute","worker","--interval","2"])
     assert plugin_args(["plugin","mesh-enable","video","--host","build-1","--self-check"])
     assert plugin_args(["plugin","mesh-disable","compute"])
@@ -171,46 +177,40 @@ test "plugin: mesh KV config overlay works without local config file and preserv
         let owner=hex(pair[0..32])
         let room=empty_room(owner)
 
-        let mi=MeshPluginIndex {index:"https://mesh.example/index.json",signing_key:key.clone(),check_interval_sec:10}
-        let spec=PluginSpec {name:"compute",enabled:true,autoupdate:true,args:["worker"]}
-        let _=append_record(["put",PLUGINS_KV_INDEX,std.json.encode(mi)],pair,mut room)?
-        let _=append_record(["put","${PLUGINS_KV_DESIRED}compute",std.json.encode(spec)],pair,mut room)?
-
-        // Case 1: Zero local plugins.json -> fully driven by mesh KV
-        let (eff,used_kv)=merge_mesh_plugins_config(empty_plugins_config(),room,"vm-us")
+        // Case 1: Room seeded with default plugin set (`portal init --defaults` / `portal plugin init`)
+        seed_room_default_plugins(pair,mut room)?
+        let (eff_new,used_kv)=load_room_plugins_config(room,"brand-new-host")
         assert used_kv
-        assert eff.index=="https://mesh.example/index.json"
-        assert eff.signing_key==key
-        assert eff.check_interval_sec==10
-        assert eff.plugins.len()==1
-        assert eff.plugins[0].name=="compute"
-        assert eff.plugins[0].enabled
+        assert eff_new.index==DEFAULT_PLUGIN_INDEX_URL
+        assert eff_new.signing_key==DEFAULT_PLUGIN_SIGNING_KEY
+        assert eff_new.check_interval_sec==DEFAULT_ROOM_CHECK_INTERVAL_SEC
+        assert eff_new.plugins.len()==1
+        assert eff_new.plugins[0].name=="telemetry"
+        assert eff_new.plugins[0].enabled
 
-        // Case 2: Local file pinned signing_key -> KV cannot override pinned key
-        let local=PluginsConfig {index:"",signing_key:pinned.clone(),check_interval_sec:300,plugins:Vec.new<PluginSpec>()}
-        let (eff2,used_kv2)=merge_mesh_plugins_config(local,room,"vm-us")
-        assert used_kv2
-        assert eff2.signing_key==pinned
-        assert eff2.index=="https://mesh.example/index.json"
-        assert eff2.plugins.len()==1
-
-        // Case 3: Per-host desired plugins (`plugins/desired/@build-1/video`) apply ONLY to build-1
-        // and host-specific entries override fleet-wide entries on that host.
+        // Case 2: Host-specific desired state adds `video` on build-1 and disables `telemetry` on build-1,
+        // while `brand-new-host` and `vm-us` keep the room default untouched.
         let vid_spec=PluginSpec {name:"video",enabled:true,autoupdate:true,args:["send"]}
-        let comp_off=PluginSpec {name:"compute",enabled:false,autoupdate:false,args:Vec.new<str>()}
+        let telem_off=PluginSpec {name:"telemetry",enabled:false,autoupdate:false,args:Vec.new<str>()}
         let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/video",std.json.encode(vid_spec)],pair,mut room)?
-        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/compute",std.json.encode(comp_off)],pair,mut room)?
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/telemetry",std.json.encode(telem_off)],pair,mut room)?
 
-        let (eff_b1,_)=merge_mesh_plugins_config(empty_plugins_config(),room,"build-1")
+        let (eff_b1,_)=load_room_plugins_config(room,"build-1")
         assert eff_b1.plugins.len()==2
         let b1_has_video=for p in eff_b1.plugins {if p.name=="video" && p.enabled {break true}} else {false}
-        let b1_comp_off=for p in eff_b1.plugins {if p.name=="compute" && !p.enabled {break true}} else {false}
+        let b1_telem_off=for p in eff_b1.plugins {if p.name=="telemetry" && !p.enabled {break true}} else {false}
         assert b1_has_video
-        assert b1_comp_off
+        assert b1_telem_off
 
-        let (eff_us,_)=merge_mesh_plugins_config(empty_plugins_config(),room,"vm-us")
+        let (eff_us,_)=load_room_plugins_config(room,"vm-us")
         assert eff_us.plugins.len()==1
-        assert eff_us.plugins[0].name=="compute"
+        assert eff_us.plugins[0].name=="telemetry"
         assert eff_us.plugins[0].enabled
+
+        // Case 3: Deleting `@build-1/telemetry` cleanly reverts build-1 back to room default!
+        let _=append_record(["del","${PLUGINS_KV_DESIRED}@build-1/telemetry"],pair,mut room)?
+        let (eff_b1_after,_)=load_room_plugins_config(room,"build-1")
+        let b1_telem_back=for p in eff_b1_after.plugins {if p.name=="telemetry" && p.enabled {break true}} else {false}
+        assert b1_telem_back
     }
 }

@@ -7,6 +7,7 @@ priv fn local_command(role:str) -> bool {
 priv fn local_args(a:[str]) -> bool {
     let role=a[0]
     if kv_command(role) {return kv_args(a)}
+    if role=="init" {return a.len()==1 || (a.len()==2 && a[1]=="--defaults")}
     if role=="join" || role=="invite" {return a.len()==2 && valid_key(a[1])}
     if role=="chat" {return a.len()==2}
     if role=="core" {
@@ -49,8 +50,15 @@ priv fn local_room(a:[str],pair:[u8]) needs {std.sys.Fs,std.sys.Stdio,Box,std.sy
         if std.sys.Fs.exists(ROOM_FILE)? {fail SyncError {message:"Already initialized. Use another working directory."}}
         let owner=if role=="init" {me} else {a[1]}
         if role=="join" && owner==me {fail SyncError {message:"Use a different identity to join this owner"}}
-        save_room(empty_room(owner))?
+        let room=empty_room(owner)
+        if role=="init" && a.len()==2 && a[1]=="--defaults" {
+            seed_room_default_plugins(pair,mut room)?
+        }
+        save_room(room)?
         std.sys.Stdio.write_out("ROOM $owner\n")?
+        if role=="init" && a.len()==2 && a[1]=="--defaults" {
+            std.sys.Stdio.write_out("Seeded room default plugins in KV (index=latest, default=telemetry).\n")?
+        }
         if role=="join" {std.sys.Stdio.write_out("Sync with the owner to receive your grant.\n")?}
         return
     }

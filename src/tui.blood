@@ -434,7 +434,19 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                     let hi:std.Bound<str>=std.Bound.Unbounded
                     idx.for_each_range(lo,hi,|k:str,v:str| {
                         snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
-                        if k.starts_with(PLUGINS_KV_DESIRED) {
+                        if k.starts_with(PLUGINS_KV_DEFAULTS) {
+                            let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
+                                std.json.Bad {..}=>std.Option.None
+                            }
+                            match spec_opt {
+                                .Some(sp)=>{
+                                    snap.desired_mesh.push(TuiDesiredRow {
+                                        target:"@default",name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
+                                    })
+                                },
+                                .None=>{}
+                            }
+                        } else if k.starts_with(PLUGINS_KV_DESIRED) {
                             let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
                             let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
                                 std.json.Bad {..}=>std.Option.None
@@ -635,33 +647,25 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
         .None=>{}
     }
 
-    // Plugins config (local plugins.json + replicated mesh KV) + slot states
-    let eff_opt:std.Option<(PluginsConfig,str)>=try {std.Option.Some(load_effective_plugins_config()?)} catch {
-        SyncError {..}=>std.Option.None,
-        std.sys.IoError {..}=>std.Option.None
-    }
-    match eff_opt {
-        .Some((cfg,src))=>{
-            if src!="none" {
-                snap.plugin_index=if cfg.index.is_empty() {""} else {"[$src] ${cfg.index}"}
-                snap.plugin_signing_key=cfg.signing_key.clone()
-                snap.plugin_interval=cfg.check_interval_sec
-                for p in cfg.plugins {
-                    let st=try {load_slot_state(p.name)?} catch {
-                        SyncError {..}=>empty_slot_state(),
-                        std.sys.IoError {..}=>empty_slot_state()
-                    }
-                    let args_str=std.text.join(p.args," ")
-                    snap.plugins.push(TuiPluginRow {
-                        name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,
-                        slot:st.active,version:st.active_version,
-                        prev_slot:st.prev_slot,prev_version:st.prev_version,
-                        pending:st.pending,failures:st.failures,args:args_str
-                    })
-                }
+    // Plugins config (replicated room KV: defaults + per-host desired state) + slot states
+    let (cfg,src)=load_effective_plugins_config()
+    if src!="none" {
+        snap.plugin_index=if cfg.index.is_empty() {""} else {"[$src] ${cfg.index}"}
+        snap.plugin_signing_key=cfg.signing_key.clone()
+        snap.plugin_interval=cfg.check_interval_sec
+        for p in cfg.plugins {
+            let st=try {load_slot_state(p.name)?} catch {
+                SyncError {..}=>empty_slot_state(),
+                std.sys.IoError {..}=>empty_slot_state()
             }
-        },
-        .None=>{}
+            let args_str=std.text.join(p.args," ")
+            snap.plugins.push(TuiPluginRow {
+                name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,
+                slot:st.active,version:st.active_version,
+                prev_slot:st.prev_slot,prev_version:st.prev_version,
+                pending:st.pending,failures:st.failures,args:args_str
+            })
+        }
     }
     snap
 }
@@ -1104,7 +1108,7 @@ priv fn tui_render_plugins(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,
     let w=st.width
     let c=st.color
     let drawn:u64=0
-    let idx_label=if snap.plugin_index.is_empty() {"(not configured — run: portal plugin mesh-init <INDEX_URL>)"} else {snap.plugin_index}
+    let idx_label=if snap.plugin_index.is_empty() {"(not configured — run: portal plugin init [INDEX_URL])"} else {snap.plugin_index}
     let sig_label=if snap.plugin_signing_key.is_empty() {"none"} else {tui_short_key(snap.plugin_signing_key)}
     if drawn<rows {tui_row_kv(mut out,w,c,"Plugin Index",idx_label,"0"); drawn+=1}
     if drawn<rows {tui_row_kv(mut out,w,c,"Signing Key","$sig_label   host=${snap.host_name}   check_interval=${snap.plugin_interval}s","90"); drawn+=1}
@@ -1141,7 +1145,7 @@ priv fn tui_render_plugins(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,
         tui_border_mid(mut out,w,c)
         drawn+=1
         if drawn<rows {
-            tui_row_plain(mut out,w,c,"1;36","  MESH DESIRED STATE IN KV (TARGET · PLUGIN · DESIRED · ARGS)")
+            tui_row_plain(mut out,w,c,"1;36","  ROOM DEFAULTS & PER-HOST DESIRED STATE IN KV (TARGET · PLUGIN · DESIRED · ARGS)")
             drawn+=1
         }
         for d in snap.desired_mesh {

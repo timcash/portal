@@ -3,6 +3,7 @@ namespace portal
 // One signed event per transaction. '@' is outside the user topic alphabet,
 // so existing topics called "kv" keep their original meaning.
 priv const KV_TOPIC:str="@kv1"
+priv const KV_PKT_MAGIC:u32=0x504B5631 // PKV1
 priv struct Change { key:str, value:str, deleted:bool }
 
 priv fn kv_write(cmd:str) -> bool {cmd=="put" || cmd=="del" || cmd=="batch"}
@@ -38,7 +39,7 @@ priv fn check_key(key:str) fails {SyncError} {
     check_text(key)?
 }
 
-// The wire representation is a flat JSON array of operation tokens. Validate
+// The wire representation is a compact binary PKV1 packet (hex-encoded). Validate
 // every member before admitting a local or replicated record to a room.
 priv fn changes(tokens:[str]) -> Vec<Change> fails {SyncError} {
     let ops=Vec.new<Change>()
@@ -58,14 +59,54 @@ priv fn changes(tokens:[str]) -> Vec<Change> fails {SyncError} {
     if ops.is_empty() {fail SyncError {message:"Empty transaction"}}
     ops
 }
+// Compact binary KV transaction packet (`PKV1`) hex-encoded inside `@kv1` event text:
+// PKV1(4) | u16 count | [u8 op (1=put, 2=del) | str16 key | (str16 val if put)]*
 priv fn decode_changes(text:str) -> Vec<Change> fails {SyncError} {
     if text.len()>4096 {fail SyncError {message:"Encoded transaction exceeds 4096 bytes"}}
-    let tokens=std.json.decode<Vec<str>>(text) ?? fail SyncError {message:"Invalid transaction encoding"}
-    changes(tokens)?
+    let data=pkt_unhex(text) ?? fail SyncError {message:"Invalid binary KV transaction"}
+    if data.len()<6 || std.bytes.load_u32_be(data,0)!=KV_PKT_MAGIC {
+        fail SyncError {message:"Invalid binary KV transaction header"}
+    }
+    let count=std.bytes.load_u16_be(data,4).to_u64()
+    if count==0 || count>64 {fail SyncError {message:"Expected 1-64 KV operations"}}
+    let at:u64=6
+    let ops=Vec.new<Change>()
+    for _ in 0..count {
+        if at>=data.len() {fail SyncError {message:"Truncated KV transaction"}}
+        let op=data[at]
+        at+=1
+        let key=pkt_read_str16(data,mut at) ?? fail SyncError {message:"Invalid KV key"}
+        check_key(key)?
+        if op==2 {
+            ops.push(Change {key,value:"",deleted:true})
+        } else if op==1 {
+            let value=pkt_read_str16(data,mut at) ?? fail SyncError {message:"Invalid KV value"}
+            check_text(value)?
+            ops.push(Change {key,value,deleted:false})
+        } else {
+            fail SyncError {message:"Invalid KV operation code"}
+        }
+    }
+    if at!=data.len() {fail SyncError {message:"Trailing bytes in KV transaction"}}
+    ops
 }
 priv fn encode_changes(tokens:[str]) -> str fails {SyncError} {
-    let _=changes(tokens)?
-    let text=std.json.encode(tokens.to_vec())
+    let ops=changes(tokens)?
+    let b=std.bytes.Bytes.with_capacity(64)
+    b.push_u32_be(KV_PKT_MAGIC)
+    b.push_u16_be(pkt_u16(ops.len()))
+    for op in ops {
+        if op.deleted {
+            b.push_byte(2)
+            pkt_push_str16(mut b,op.key)
+        } else {
+            b.push_byte(1)
+            pkt_push_str16(mut b,op.key)
+            pkt_push_str16(mut b,op.value)
+        }
+    }
+    let raw=std.bytes.Bytes.into_vec(move b)
+    let text=hex(raw)
     if text.len()>4096 {fail SyncError {message:"Encoded transaction exceeds 4096 bytes"}}
     text
 }

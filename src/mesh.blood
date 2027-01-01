@@ -469,7 +469,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             else {
                 let state=State {connected:online,lan,host,direct,peers:peers.len(),events:journal.room.events.len(),
                     writer:journal.room.writers.contains(me)}
-                std.sys.Stdio.write_out("${std.json.encode(state)}\n")?
+                std.sys.Stdio.write_out(encode_state_frame(state))?
             }
             last=status
         }

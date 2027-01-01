@@ -10,7 +10,7 @@ priv const PLUGINS_DIR:str=".portal/plugins"
 priv const PLUGINS_KV_INDEX:str="plugins/index"
 priv const PLUGINS_KV_DEFAULTS:str="plugins/defaults/"
 priv const PLUGINS_KV_DESIRED:str="plugins/desired/"
-priv const DEFAULT_PLUGIN_INDEX_URL:str="https://github.com/timcash/portal/releases/latest/download/plugins-index.json"
+priv const DEFAULT_PLUGIN_INDEX_URL:str="https://github.com/timcash/portal/releases/latest/download/plugins-index.bin"
 priv const DEFAULT_PLUGIN_SIGNING_KEY:str="29e2a663621853035968160d578835ba284e4aad6caee574d7cb3a92c32b4927"
 priv const DEFAULT_ROOM_CHECK_INTERVAL_SEC:u64=60
 priv const PLUGIN_INDEX_DOMAIN:str="portal-plugin-index-v1\n"
@@ -20,8 +20,12 @@ priv const PLUGIN_CHECK_TIMEOUT_NS:u64=10*SECOND_NS
 priv const DEFAULT_CHECK_INTERVAL_SEC:u64=300
 priv const MAX_INDEX_BYTES:u64=2*1024*1024
 priv const MAX_SIG_BYTES:u64=256
+priv const PLUGIN_SLOT_MAGIC:u32=0x50534C31  // PSL1
+priv const PLUGIN_MIDX_MAGIC:u32=0x504D4931  // PMI1
+priv const PLUGIN_SPEC_MAGIC:u32=0x50505331  // PPS1
+priv const PLUGIN_INDEX_MAGIC:u32=0x50495831 // PIX1
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct TargetAsset {
     platform:str,
     url:str,
@@ -33,7 +37,7 @@ priv fn clone_target(t:TargetAsset) -> TargetAsset {
     TargetAsset {platform:t.platform.clone(),url:t.url.clone(),sha256:t.sha256.clone(),exe:t.exe.clone()}
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct IndexEntry {
     name:str,
     version:str,
@@ -47,14 +51,14 @@ priv fn clone_entry(e:IndexEntry) -> IndexEntry {
     IndexEntry {name:e.name.clone(),version:e.version.clone(),description:e.description.clone(),targets:ts}
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct PluginIndex {
     version:u64,
     published_at:str,
     plugins:Vec<IndexEntry>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct PluginSpec {
     name:str,
     enabled:bool,
@@ -62,7 +66,7 @@ priv struct PluginSpec {
     args:Vec<str>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct PluginsConfig {
     index:str,
     signing_key:str,
@@ -70,14 +74,14 @@ priv struct PluginsConfig {
     plugins:Vec<PluginSpec>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct MeshPluginIndex {
     index:str,
     signing_key:str,
     check_interval_sec:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct SlotState {
     active:str,
     active_version:str,
@@ -90,6 +94,149 @@ priv struct SlotState {
     pending:bool,
     failures:u64,
     failed_sha256:str
+}
+
+// --- Typed binary codecs for plugin state, KV records, and signed index (zero JSON) ---
+
+priv fn encode_slot_state(st:SlotState) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(160)
+    b.push_u32_be(PLUGIN_SLOT_MAGIC)
+    b.push_byte(if st.pending {1} else {0})
+    b.push_u32_be(pkt_u32(st.failures))
+    pkt_push_str8(mut b,st.active)
+    pkt_push_str8(mut b,st.active_version)
+    pkt_push_str8(mut b,st.active_sha256)
+    pkt_push_str8(mut b,st.active_exe)
+    pkt_push_str8(mut b,st.prev_slot)
+    pkt_push_str8(mut b,st.prev_version)
+    pkt_push_str8(mut b,st.prev_sha256)
+    pkt_push_str8(mut b,st.prev_exe)
+    pkt_push_str8(mut b,st.failed_sha256)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_slot_state(data:[u8]) -> std.Option<SlotState> {
+    if data.len()<18 || std.bytes.load_u32_be(data,0)!=PLUGIN_SLOT_MAGIC {return .None}
+    let pending=(data[4]&1)!=0
+    let failures=std.bytes.load_u32_be(data,5).to_u64()
+    let at:u64=9
+    let active=pkt_read_str8(data,mut at) ?? return .None
+    let active_version=pkt_read_str8(data,mut at) ?? return .None
+    let active_sha256=pkt_read_str8(data,mut at) ?? return .None
+    let active_exe=pkt_read_str8(data,mut at) ?? return .None
+    let prev_slot=pkt_read_str8(data,mut at) ?? return .None
+    let prev_version=pkt_read_str8(data,mut at) ?? return .None
+    let prev_sha256=pkt_read_str8(data,mut at) ?? return .None
+    let prev_exe=pkt_read_str8(data,mut at) ?? return .None
+    let failed_sha256=pkt_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(SlotState {
+        active,active_version,active_sha256,active_exe,
+        prev_slot,prev_version,prev_sha256,prev_exe,
+        pending,failures,failed_sha256
+    })
+}
+
+priv fn encode_mesh_index_hex(mi:MeshPluginIndex) -> str {
+    let b=std.bytes.Bytes.with_capacity(96+mi.index.len())
+    b.push_u32_be(PLUGIN_MIDX_MAGIC)
+    b.push_u64_be(mi.check_interval_sec)
+    pkt_push_str16(mut b,mi.index)
+    pkt_push_str8(mut b,mi.signing_key)
+    hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_mesh_index_hex(s:str) -> std.Option<MeshPluginIndex> {
+    let data=pkt_unhex(s) ?? return .None
+    if data.len()<15 || std.bytes.load_u32_be(data,0)!=PLUGIN_MIDX_MAGIC {return .None}
+    let check_interval_sec=std.bytes.load_u64_be(data,4)
+    let at:u64=12
+    let index=pkt_read_str16(data,mut at) ?? return .None
+    let signing_key=pkt_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(MeshPluginIndex {index,signing_key,check_interval_sec})
+}
+
+priv fn encode_plugin_spec_hex(sp:PluginSpec) -> str {
+    let b=std.bytes.Bytes.with_capacity(32+sp.name.len()+sp.args.len()*12)
+    b.push_u32_be(PLUGIN_SPEC_MAGIC)
+    let flags:u8=(if sp.enabled {1} else {0}) | (if sp.autoupdate {2} else {0})
+    b.push_byte(flags)
+    pkt_push_str8(mut b,sp.name)
+    b.push_u16_be(pkt_u16(sp.args.len()))
+    for a in sp.args {pkt_push_str16(mut b,a)}
+    hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_plugin_spec_hex(s:str) -> std.Option<PluginSpec> {
+    let data=pkt_unhex(s) ?? return .None
+    if data.len()<8 || std.bytes.load_u32_be(data,0)!=PLUGIN_SPEC_MAGIC {return .None}
+    let flags=data[4]
+    let enabled=(flags&1)!=0
+    let autoupdate=(flags&2)!=0
+    let at:u64=5
+    let name=pkt_read_str8(data,mut at) ?? return .None
+    if at+2>data.len() {return .None}
+    let argc=std.bytes.load_u16_be(data,at).to_u64()
+    at+=2
+    let args=Vec.new<str>()
+    for _ in 0..argc {
+        let arg=pkt_read_str16(data,mut at) ?? return .None
+        args.push(arg)
+    }
+    if at!=data.len() {return .None}
+    .Some(PluginSpec {name,enabled,autoupdate,args})
+}
+
+priv fn encode_plugin_index(idx:PluginIndex) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(256)
+    b.push_u32_be(PLUGIN_INDEX_MAGIC)
+    b.push_u32_be(pkt_u32(idx.version))
+    pkt_push_str8(mut b,idx.published_at)
+    b.push_u16_be(pkt_u16(idx.plugins.len()))
+    for p in idx.plugins {
+        pkt_push_str8(mut b,p.name)
+        pkt_push_str8(mut b,p.version)
+        pkt_push_str16(mut b,p.description)
+        b.push_u16_be(pkt_u16(p.targets.len()))
+        for t in p.targets {
+            pkt_push_str8(mut b,t.platform)
+            pkt_push_str16(mut b,t.url)
+            pkt_push_str8(mut b,t.sha256)
+            pkt_push_str8(mut b,t.exe)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_plugin_index(data:[u8]) -> std.Option<PluginIndex> {
+    if data.len()<11 || std.bytes.load_u32_be(data,0)!=PLUGIN_INDEX_MAGIC {return .None}
+    let version=std.bytes.load_u32_be(data,4).to_u64()
+    let at:u64=8
+    let published_at=pkt_read_str8(data,mut at) ?? return .None
+    if at+2>data.len() {return .None}
+    let np=std.bytes.load_u16_be(data,at).to_u64()
+    at+=2
+    let plugins=Vec.new<IndexEntry>()
+    for _ in 0..np {
+        let name=pkt_read_str8(data,mut at) ?? return .None
+        let ver=pkt_read_str8(data,mut at) ?? return .None
+        let description=pkt_read_str16(data,mut at) ?? return .None
+        if at+2>data.len() {return .None}
+        let nt=std.bytes.load_u16_be(data,at).to_u64()
+        at+=2
+        let targets=Vec.new<TargetAsset>()
+        for _ in 0..nt {
+            let platform=pkt_read_str8(data,mut at) ?? return .None
+            let url=pkt_read_str16(data,mut at) ?? return .None
+            let sha256=pkt_read_str8(data,mut at) ?? return .None
+            let exe=pkt_read_str8(data,mut at) ?? return .None
+            targets.push(TargetAsset {platform,url,sha256,exe})
+        }
+        plugins.push(IndexEntry {name,version:ver,description,targets})
+    }
+    if at!=data.len() {return .None}
+    .Some(PluginIndex {version,published_at,plugins})
 }
 
 priv struct SlotUpdate {
@@ -251,7 +398,7 @@ priv fn apply_slot_rollback(cur:SlotState,mark_failed:bool) -> SlotState fails {
 }
 
 priv fn plugin_root(name:str) -> str { "$PLUGINS_DIR/$name" }
-priv fn plugin_state_path(name:str) -> str { "$PLUGINS_DIR/$name/state.json" }
+priv fn plugin_state_path(name:str) -> str { "$PLUGINS_DIR/$name/state.bin" }
 priv fn plugin_log_path(name:str) -> str { "$PLUGINS_DIR/$name/plugin.log" }
 priv fn plugin_slot_dir(name:str,slot:str) -> str { "$PLUGINS_DIR/$name/slots/$slot" }
 priv fn plugin_bin_path(name:str,slot:str,exe:str) -> str { "$PLUGINS_DIR/$name/slots/$slot/$exe" }
@@ -340,17 +487,13 @@ priv fn fetch_bytes(src:str,max_bytes:u64) -> Vec<u8> needs {std.sys.Fs,std.sys.
 priv fn load_slot_state(name:str) -> SlotState needs {std.sys.Fs} fails {SyncError,std.sys.IoError} {
     let p=plugin_state_path(name)
     if !std.sys.Fs.exists(p)? {return empty_slot_state()}
-    let text=std.sys.Fs.read_text(p) catch {
-        std.sys.IoError {path,kind}=>fail std.sys.IoError {path,kind},
-        std.Malformed {..}=>fail SyncError {message:"Invalid UTF-8 in $p"}
-    }
-    std.json.decode<SlotState>(text) ?? fail SyncError {message:"Invalid JSON in $p"}
+    let raw=std.sys.Fs.read(p)?
+    decode_slot_state(raw) ?? fail SyncError {message:"Invalid PSL1 slot state in $p"}
 }
 
 priv fn save_slot_state(name:str,st:SlotState) needs {std.sys.Fs} fails {std.sys.IoError} {
     std.sys.Fs.make_dir_all(plugin_root(name))?
-    let out=std.json.encode(st)
-    publish(plugin_state_path(name),"$out\n")?
+    publish(plugin_state_path(name),encode_slot_state(st))?
 }
 
 priv fn fetch_verified_index(cfg:PluginsConfig) -> PluginIndex needs {Box,std.sys.Fs,std.sys.Process}
@@ -365,8 +508,7 @@ priv fn fetch_verified_index(cfg:PluginsConfig) -> PluginIndex needs {Box,std.sy
             fail SyncError {message:"Plugin index signature verification failed for ${cfg.index}"}
         }
     }
-    let text=std.text.from_utf8_slice(raw) ?? fail SyncError {message:"Invalid UTF-8 in plugin index"}
-    let idx=std.json.decode<PluginIndex>(text) ?? fail SyncError {message:"Invalid JSON in plugin index ${cfg.index}"}
+    let idx=decode_plugin_index(raw) ?? fail SyncError {message:"Invalid PIX1 plugin index ${cfg.index}"}
     if idx.version!=1 {fail SyncError {message:"Unsupported plugin index version ${idx.version}"}}
     idx
 }
@@ -554,8 +696,8 @@ priv fn seed_room_default_plugins(pair:[u8],mut room:Room) needs {Box} fails {Sy
         check_interval_sec:DEFAULT_ROOM_CHECK_INTERVAL_SEC
     }
     let telem=PluginSpec {name:"telemetry",enabled:true,autoupdate:true,args:["run","--interval","auto"]}
-    let _=append_record(["put",PLUGINS_KV_INDEX,std.json.encode(mi)],pair,mut room)?
-    let _=append_record(["put","${PLUGINS_KV_DEFAULTS}telemetry",std.json.encode(telem)],pair,mut room)?
+    let _=append_record(["put",PLUGINS_KV_INDEX,encode_mesh_index_hex(mi)],pair,mut room)?
+    let _=append_record(["put","${PLUGINS_KV_DEFAULTS}telemetry",encode_plugin_spec_hex(telem)],pair,mut room)?
 }
 
 // Resolve effective plugin config purely from replicated room KV:
@@ -572,10 +714,7 @@ priv fn load_room_plugins_config(room:Room,host:str) -> (PluginsConfig,bool) {
     match idx_opt {
         .Some(idx)=>{
             if idx.get_view(PLUGINS_KV_INDEX) is .Some(raw_idx) {
-                let parsed:std.Option<MeshPluginIndex>=try {std.Option.Some(std.json.decode<MeshPluginIndex>(raw_idx)?)} catch {
-                    std.json.Bad {..}=>std.Option.None
-                }
-                match parsed {
+                match decode_mesh_index_hex(raw_idx) {
                     .Some(mi)=>{
                         if !mi.index.is_empty() {cfg.index=mi.index.clone()}
                         if !mi.signing_key.is_empty() {cfg.signing_key=mi.signing_key.clone()}
@@ -591,10 +730,7 @@ priv fn load_room_plugins_config(room:Room,host:str) -> (PluginsConfig,bool) {
             idx.for_each_range(dlo,dhi,|k:str,v:str| {
                 let name=k[PLUGINS_KV_DEFAULTS.len()..k.len()]
                 if valid_plugin_name(name) {
-                    let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                        std.json.Bad {..}=>std.Option.None
-                    }
-                    match spec_opt {
+                    match decode_plugin_spec_hex(v) {
                         .Some(sp)=>{
                             if sp.name==name {
                                 upsert_plugin_spec(mut cfg.plugins,sp)
@@ -611,10 +747,7 @@ priv fn load_room_plugins_config(room:Room,host:str) -> (PluginsConfig,bool) {
             idx.for_each_range(lo,hi,|k:str,v:str| {
                 let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
                 if !rest.starts_with("@") && valid_plugin_name(rest) {
-                    let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                        std.json.Bad {..}=>std.Option.None
-                    }
-                    match spec_opt {
+                    match decode_plugin_spec_hex(v) {
                         .Some(sp)=>{
                             if sp.name==rest {
                                 upsert_plugin_spec(mut cfg.plugins,sp)
@@ -633,10 +766,7 @@ priv fn load_room_plugins_config(room:Room,host:str) -> (PluginsConfig,bool) {
                 idx.for_each_range(hlo,hhi,|k:str,v:str| {
                     let name=k[host_prefix.len()..k.len()]
                     if valid_plugin_name(name) {
-                        let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                            std.json.Bad {..}=>std.Option.None
-                        }
-                        match spec_opt {
+                        match decode_plugin_spec_hex(v) {
                             .Some(sp)=>{
                                 if sp.name==name {
                                     upsert_plugin_spec(mut cfg.plugins,sp)
@@ -706,8 +836,7 @@ priv fn plugin_sign_cmd(index_path:str) needs {Dht,Box,std.sys.Fs,std.sys.Random
     let seed=identity()
     if seed.len()!=32 {fail SyncError {message:"Cannot read or create .peer-seed in the working directory"}}
     let raw=std.sys.Fs.read(index_path)?
-    let text=std.text.from_utf8_slice(raw) ?? fail SyncError {message:"Plugin index must be valid UTF-8"}
-    let _=std.json.decode<PluginIndex>(text) ?? fail SyncError {message:"Refusing to sign invalid plugin index JSON"}
+    let _=decode_plugin_index(raw) ?? fail SyncError {message:"Refusing to sign invalid PIX1 plugin index"}
     let opts=Options {bootstrap:0}
     for i in 0..32 {opts.seed[i]=seed[i]}
     let ev=Dht.event_loop()
@@ -810,10 +939,10 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
             } else {i+=1}
         }
         let mi=MeshPluginIndex {index:index_src.clone(),signing_key:signing_key.clone(),check_interval_sec:interval}
-        plugin_write_kv(PLUGINS_KV_INDEX,std.json.encode(mi))?
+        plugin_write_kv(PLUGINS_KV_INDEX,encode_mesh_index_hex(mi))?
         if seed_defaults {
             let telem=PluginSpec {name:"telemetry",enabled:true,autoupdate:true,args:["run","--interval","auto"]}
-            plugin_write_kv("${PLUGINS_KV_DEFAULTS}telemetry",std.json.encode(telem))?
+            plugin_write_kv("${PLUGINS_KV_DEFAULTS}telemetry",encode_plugin_spec_hex(telem))?
         }
         let sig_label=if signing_key.is_empty() {"none"} else {signing_key[0..12]}
         std.sys.Stdio.write_out("configured source=kv index=$index_src signing_key=$sig_label check_interval_sec=$interval\n")?
@@ -827,10 +956,7 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         let out=std.bytes.Bytes.new()
         idx.for_each_range(lo,hi,|k:str,v:str| {
             let name=k[PLUGINS_KV_DEFAULTS.len()..k.len()]
-            let sp_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                std.json.Bad {..}=>std.Option.None
-            }
-            match sp_opt {
+            match decode_plugin_spec_hex(v) {
                 .Some(sp)=>{
                     let args_s=std.text.join(sp.args," ")
                     out.push_str("default=$name enabled=${sp.enabled} autoupdate=${sp.autoupdate} args=$args_s\n")
@@ -852,7 +978,7 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
             let run_args=Vec.new<str>()
             for i in 4..a.len() {run_args.push(a[i].clone())}
             let spec=PluginSpec {name:name.clone(),enabled:true,autoupdate:true,args:run_args}
-            plugin_write_kv("${PLUGINS_KV_DEFAULTS}$name",std.json.encode(spec))?
+            plugin_write_kv("${PLUGINS_KV_DEFAULTS}$name",encode_plugin_spec_hex(spec))?
             std.sys.Stdio.write_out("default-added name=$name autoupdate=true\n")?
             return 0
         }
@@ -872,7 +998,7 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         for i in arg_start..a.len() {run_args.push(a[i].clone())}
         let spec=PluginSpec {name:name.clone(),enabled:true,autoupdate:true,args:run_args}
         let kv_key=if target_host.is_empty() {"${PLUGINS_KV_DEFAULTS}$name"} else {"${PLUGINS_KV_DESIRED}@$target_host/$name"}
-        plugin_write_kv(kv_key,std.json.encode(spec))?
+        plugin_write_kv(kv_key,encode_plugin_spec_hex(spec))?
         let scope=if target_host.is_empty() {"default"} else {target_host}
         std.sys.Stdio.write_out("enabled name=$name target=$scope autoupdate=true\n")?
         return 0
@@ -882,7 +1008,7 @@ priv fn plugin_command(a:[str]) -> u8 needs {Dht,Box,std.sys.Env,std.sys.Fs,std.
         let target_host=if a.len()==5 {sanitize_host_label(a[4])} else {""}
         let spec=PluginSpec {name:name.clone(),enabled:false,autoupdate:false,args:Vec.new<str>()}
         let kv_key=if target_host.is_empty() {"${PLUGINS_KV_DEFAULTS}$name"} else {"${PLUGINS_KV_DESIRED}@$target_host/$name"}
-        plugin_write_kv(kv_key,std.json.encode(spec))?
+        plugin_write_kv(kv_key,encode_plugin_spec_hex(spec))?
         if target_host.is_empty() {
             // Also clear any legacy fleet-wide `plugins/desired/<name>` override
             let _=try {plugin_del_kv("${PLUGINS_KV_DESIRED}$name")?;true} catch {SyncError {..}=>false,std.sys.IoError {..}=>false}

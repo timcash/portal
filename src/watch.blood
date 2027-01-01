@@ -69,18 +69,12 @@ priv fn stop_worker() needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError,Sy
     fail SyncError {message:"Stop requested. Check portal watch status."}
 }
 
-@derive(std.Json)
-priv struct Notice { id:str,writer:str,seq:u64,topic:str,text:str }
-
 priv fn notices(room:Room,start:u64,topic:str) -> str {
     let out=std.bytes.Bytes.new()
     for i in ordered_since(room,start) {
         let e=room.events[i]
         if e.topic==topic {
-            out.push_str(std.json.encode(Notice {
-                id:e.id.clone(),writer:e.writer.clone(),seq:e.seq,topic:e.topic.clone(),text:e.text.clone()
-            }))
-            out.push_byte(10)
+            out.push_str("${e.id}\t${e.writer}\t${e.seq}\t${e.topic}\t${e.text}\n")
         }
     }
     out.to_str() ?? ""

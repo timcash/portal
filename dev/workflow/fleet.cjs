@@ -13,6 +13,7 @@ const { join, resolve } = require('node:path')
 const { createInterface } = require('node:readline')
 const { once } = require('node:events')
 const { setTimeout: sleep } = require('node:timers/promises')
+const { encodeCall, attachFrameReader } = require('./stdio_codec.cjs')
 
 const exec = promisify(execFile)
 const cli = process.env.DIALTONE_BIN || join(homedir(), '.dialtone/bin/dialtone')
@@ -124,19 +125,16 @@ function startStdioWorker (cwd) {
   let seq = 0
 
   proc.on('error', e => { failure = e })
-  createInterface({ input: proc.stdout }).on('line', line => {
-    try {
-      const msg = JSON.parse(line)
-      if (msg.kind === 'reply') replies.set(msg.id, msg)
-      else if (msg.kind === 'status') status = msg
-    } catch (e) { failure = e }
-  })
+  attachFrameReader(proc.stdout, msg => {
+    if (msg.kind === 'reply') replies.set(msg.id, msg)
+    else if (msg.kind === 'status') status = msg
+  }, e => { failure = e })
 
   return {
     get status () { return status },
     async request (args, timeoutMs = 15000) {
       const id = ++seq
-      proc.stdin.write(JSON.stringify({ id, args }) + '\n')
+      proc.stdin.write(encodeCall(id, args))
       const res = await waitUntil(() => {
         if (failure) throw failure
         if (proc.exitCode !== null) throw Error('local stdio exited ' + proc.exitCode)

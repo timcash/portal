@@ -17,21 +17,22 @@ namespace markdown
 //   - Deletes are idempotent tombstones (supporting out-of-order delete-before-insert).
 
 priv const ROOT_KEY:str=":0"
+priv const MFG1_MAGIC:u32=0x4D464731 // MFG1
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct NodeId {
     r:str,
     c:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct DelSpan {
     r:str,
     c:u64,
     n:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct WireOp {
     op:str,
     r:str="",
@@ -43,12 +44,141 @@ priv struct WireOp {
     spans:Vec<DelSpan>=[]
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct OpBatch {
     v:u64=1,
     host:str,
     ts:u64,
     ops:Vec<WireOp>
+}
+
+priv fn md_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+
+priv fn md_push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn md_push_str16(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>65535 {65535} else {raw.len()}
+    b.push_u16_be(n.to_u16())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn md_read_str8(data:[u8],mut at:u64) -> std.Option<str> {
+    if at>=data.len() {return .None}
+    let n=data[at].to_u64()
+    at+=1
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn md_read_str16(data:[u8],mut at:u64) -> std.Option<str> {
+    if at+2>data.len() {return .None}
+    let n=std.bytes.load_u16_be(data,at).to_u64()
+    at+=2
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn md_to_hex(data:[u8]) -> str {
+    let out=std.bytes.Bytes.with_capacity(data.len()*2)
+    for b in data {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn md_from_hex(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+// Compact binary Fugue CRDT OpBatch (`MFG1`, zero JSON)
+priv fn encode_op_batch_hex(batch:OpBatch) -> str {
+    let b=std.bytes.Bytes.with_capacity(64+batch.ops.len()*32)
+    b.push_u32_be(MFG1_MAGIC)
+    b.push_u64_be(batch.ts)
+    md_push_str8(mut b,batch.host)
+    b.push_u16_be(md_u16(batch.ops.len()))
+    for op in batch.ops {
+        if op.op=="ins" {
+            b.push_byte(1)
+            md_push_str8(mut b,op.r)
+            b.push_u64_be(op.c)
+            md_push_str8(mut b,op.pr)
+            b.push_u64_be(op.pc)
+            b.push_byte(if op.side=="L" {1} else {0})
+            md_push_str16(mut b,op.text)
+        } else {
+            b.push_byte(2)
+            b.push_u16_be(md_u16(op.spans.len()))
+            for sp in op.spans {
+                md_push_str8(mut b,sp.r)
+                b.push_u64_be(sp.c)
+                b.push_u64_be(sp.n)
+            }
+        }
+    }
+    md_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_op_batch_hex(s:str) -> std.Option<OpBatch> {
+    let data=md_from_hex(s) ?? return .None
+    if data.len()<15 || std.bytes.load_u32_be(data,0)!=MFG1_MAGIC {return .None}
+    let ts=std.bytes.load_u64_be(data,4)
+    let at:u64=12
+    let host=md_read_str8(data,mut at) ?? return .None
+    if at+2>data.len() {return .None}
+    let nops=std.bytes.load_u16_be(data,at).to_u64()
+    at+=2
+    let ops=Vec.new<WireOp>()
+    for _ in 0..nops {
+        if at>=data.len() {return .None}
+        let kind=data[at]
+        at+=1
+        if kind==1 {
+            let r=md_read_str8(data,mut at) ?? return .None
+            if at+8>data.len() {return .None}
+            let c=std.bytes.load_u64_be(data,at)
+            at+=8
+            let pr=md_read_str8(data,mut at) ?? return .None
+            if at+9>data.len() {return .None}
+            let pc=std.bytes.load_u64_be(data,at)
+            at+=8
+            let side=if data[at]==1 {"L"} else {"R"}
+            at+=1
+            let text=md_read_str16(data,mut at) ?? return .None
+            ops.push(WireOp {op:"ins",r,c,pr,pc,side,text,spans:Vec.new<DelSpan>()})
+        } else if kind==2 {
+            if at+2>data.len() {return .None}
+            let nsp=std.bytes.load_u16_be(data,at).to_u64()
+            at+=2
+            let spans=Vec.new<DelSpan>()
+            for _ in 0..nsp {
+                let r=md_read_str8(data,mut at) ?? return .None
+                if at+16>data.len() {return .None}
+                let c=std.bytes.load_u64_be(data,at)
+                let n=std.bytes.load_u64_be(data,at+8)
+                at+=16
+                spans.push(DelSpan {r,c,n})
+            }
+            ops.push(WireOp {op:"del",spans})
+        } else {
+            return .None
+        }
+    }
+    if at!=data.len() {return .None}
+    .Some(OpBatch {v:1,host,ts,ops})
 }
 
 priv struct FugueNode {

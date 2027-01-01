@@ -11,6 +11,7 @@ const { spawn, execFile } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { promisify } = require('node:util')
 const { setTimeout: sleep } = require('node:timers/promises')
+const { encodeCall, attachFrameReader } = require('../workflow/stdio_codec.cjs')
 
 const exec = promisify(execFile)
 const ROOT = path.resolve(__dirname, '../..')
@@ -61,11 +62,7 @@ function startStdio (name, cwd) {
     nextId: 1,
     pending: new Map()
   }
-  const rl = createInterface({ input: proc.stdout })
-  rl.on('line', line => {
-    if (!line.trim()) return
-    let msg
-    try { msg = JSON.parse(line) } catch { return }
+  attachFrameReader(proc.stdout, msg => {
     if (msg.kind === 'status') {
       state.connected = msg.connected
       state.lan = msg.lan
@@ -82,7 +79,7 @@ function startStdio (name, cwd) {
         else p.reject(new Error(`${name} reply error: ${msg.result}`))
       }
     }
-  })
+  }, () => {})
   proc.stderr.on('data', chunk => {
     state.stderr.push(chunk.toString())
     if (state.stderr.length > 20) state.stderr.shift()
@@ -96,7 +93,7 @@ function startStdio (name, cwd) {
     if (state.exited) return reject(new Error(`${name} already exited`))
     const id = state.nextId++
     state.pending.set(id, { resolve, reject })
-    proc.stdin.write(JSON.stringify({ id, args }) + '\n')
+    proc.stdin.write(encodeCall(id, args))
   })
   state.stop = async () => {
     if (state.exited) return

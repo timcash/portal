@@ -18,7 +18,7 @@ test "logs: duration parsing, secret redaction, and query filtering" {
     assert red2.contains("[REDACTED]")
 
     assert logs_args(["logs"])
-    assert logs_args(["logs","query","--host","build-1","--app","plugin","--level","warn","--since","5m","--grep","swap","-i","--limit","20","--json"])
+    assert logs_args(["logs","query","--host","build-1","--app","plugin","--level","warn","--since","5m","--grep","swap","-i","--limit","20"])
     assert logs_args(["logs","tail","--app","plugin","--timeout","3s"])
     assert logs_args(["logs","emit","plugin","info","promoted","video","slot=a"])
     assert logs_args(["logs","pull","--since","1h"])

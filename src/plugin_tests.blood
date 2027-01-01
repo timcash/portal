@@ -4,10 +4,10 @@ test "plugin: CLI argument and path validation" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     assert plugin_args(["plugin","init"])
     assert plugin_args(["plugin","init","--no-defaults"])
-    assert plugin_args(["plugin","init","https://example.com/plugins-index.json"])
-    assert plugin_args(["plugin","init","./index.json","--signing-key",key,"--interval","60"])
-    assert !plugin_args(["plugin","init","./index.json","--signing-key","bad"])
-    assert !plugin_args(["plugin","init","./index.json","--interval","abc"])
+    assert plugin_args(["plugin","init","https://example.com/plugins-index.bin"])
+    assert plugin_args(["plugin","init","./index.bin","--signing-key",key,"--interval","60"])
+    assert !plugin_args(["plugin","init","./index.bin","--signing-key","bad"])
+    assert !plugin_args(["plugin","init","./index.bin","--interval","abc"])
     assert plugin_args(["plugin","defaults"])
     assert plugin_args(["plugin","default","add","telemetry","run","--interval","auto"])
     assert plugin_args(["plugin","default","remove","telemetry"])
@@ -24,7 +24,7 @@ test "plugin: CLI argument and path validation" {
     assert plugin_args(["plugin","update","video"])
     assert plugin_args(["plugin","rollback","video"])
     assert plugin_args(["plugin","run","video","--self-check"])
-    assert plugin_args(["plugin","sign","plugins-index.json"])
+    assert plugin_args(["plugin","sign","plugins-index.bin"])
     assert !plugin_args(["plugin","unknown"])
 
     assert valid_plugin_name("video")
@@ -44,16 +44,16 @@ test "plugin: CLI argument and path validation" {
 }
 
 test "plugin: URL policy and relative asset resolution" {
-    assert remote_url_allowed("https://github.com/timcash/portal/releases/latest/download/plugins-index.json")
-    assert remote_url_allowed("http://127.0.0.1:8788/plugins-index.json")
-    assert remote_url_allowed("http://localhost:8788/plugins-index.json")
-    assert !remote_url_allowed("http://example.com/plugins-index.json")
+    assert remote_url_allowed("https://github.com/timcash/portal/releases/latest/download/plugins-index.bin")
+    assert remote_url_allowed("http://127.0.0.1:8788/plugins-index.bin")
+    assert remote_url_allowed("http://localhost:8788/plugins-index.bin")
+    assert !remote_url_allowed("http://example.com/plugins-index.bin")
 
-    assert resolve_asset_url("https://example.com/rel/plugins-index.json","portal-media")==
+    assert resolve_asset_url("https://example.com/rel/plugins-index.bin","portal-media")==
         "https://example.com/rel/portal-media"
-    assert resolve_asset_url("/tmp/reg/plugins-index.json","bin/portal-media")==
+    assert resolve_asset_url("/tmp/reg/plugins-index.bin","bin/portal-media")==
         "/tmp/reg/bin/portal-media"
-    assert resolve_asset_url("/tmp/reg/plugins-index.json","https://cdn.example.com/v1/portal-media")==
+    assert resolve_asset_url("/tmp/reg/plugins-index.bin","https://cdn.example.com/v1/portal-media")==
         "https://cdn.example.com/v1/portal-media"
 }
 
@@ -94,14 +94,16 @@ test "plugin: native SHA-256 and Ed25519 index signing reject tampering" {
                 }]
             }]
         }
-        let raw=std.json.encode(idx)
-        let sig=sign_index_bytes(std.bytes.of_str(raw),pair)?
-        assert verify_index_sig(std.bytes.of_str(raw),sig,pk)
-        assert !verify_index_sig(std.bytes.of_str("$raw "),sig,pk)
+        let raw=encode_plugin_index(idx)
+        let sig=sign_index_bytes(raw,pair)?
+        assert verify_index_sig(raw,sig,pk)
+        let tampered=raw.clone()
+        tampered.push(32)
+        assert !verify_index_sig(tampered,sig,pk)
         let wrong_key="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-        assert !verify_index_sig(std.bytes.of_str(raw),sig,wrong_key)
+        assert !verify_index_sig(raw,sig,wrong_key)
 
-        let decoded=std.json.decode<PluginIndex>(raw)?
+        let decoded=decode_plugin_index(raw) ?? fail SyncError {message:"decode PIX1 failed"}
         assert decoded==idx
     }
 }
@@ -139,9 +141,9 @@ test "plugin: A/B slot flip, automatic crash rollback, and manual rollback" {
     assert rolled.prev_slot=="b"
     assert rolled.failed_sha256=="2222222222222222222222222222222222222222222222222222222222222222"
 
-    // JSON roundtrip preserves every field
-    let encoded=std.json.encode(rolled)
-    let roundtrip=std.json.decode<SlotState>(encoded)?
+    // Binary PSL1 roundtrip preserves every field
+    let encoded=encode_slot_state(rolled)
+    let roundtrip=decode_slot_state(encoded) ?? fail SyncError {message:"decode PSL1 failed"}
     assert roundtrip==rolled
 
     // Manual rollback clears failed_sha256
@@ -152,7 +154,7 @@ test "plugin: A/B slot flip, automatic crash rollback, and manual rollback" {
 
 test "plugin: KV-only room defaults and per-host desired overrides work with zero plugins.json" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    assert plugin_args(["plugin","mesh-init","https://example.com/index.json","--signing-key",key,"--interval","15"])
+    assert plugin_args(["plugin","mesh-init","https://example.com/index.bin","--signing-key",key,"--interval","15"])
     assert plugin_args(["plugin","mesh-enable","compute","worker","--interval","2"])
     assert plugin_args(["plugin","mesh-enable","video","--host","build-1","--self-check"])
     assert plugin_args(["plugin","mesh-disable","compute"])
@@ -192,8 +194,8 @@ test "plugin: KV-only room defaults and per-host desired overrides work with zer
         // while `brand-new-host` and `vm-us` keep the room default untouched.
         let vid_spec=PluginSpec {name:"video",enabled:true,autoupdate:true,args:["send"]}
         let telem_off=PluginSpec {name:"telemetry",enabled:false,autoupdate:false,args:Vec.new<str>()}
-        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/video",std.json.encode(vid_spec)],pair,mut room)?
-        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/telemetry",std.json.encode(telem_off)],pair,mut room)?
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/video",encode_plugin_spec_hex(vid_spec)],pair,mut room)?
+        let _=append_record(["put","${PLUGINS_KV_DESIRED}@build-1/telemetry",encode_plugin_spec_hex(telem_off)],pair,mut room)?
 
         let (eff_b1,_)=load_room_plugins_config(room,"build-1")
         assert eff_b1.plugins.len()==2

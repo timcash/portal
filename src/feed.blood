@@ -13,7 +13,9 @@ namespace portal
 //     without broadcasting history to the whole mesh.
 
 priv const FEED_MAGIC:u32=0x50464431
+priv const FEED_HEAD_MAGIC:u32=0x50464831
 priv const FEED_PULL_MAGIC:u32=0x50465131
+priv const FEED_STATUS_MAGIC:u32=0x50465331
 priv const FEED_TAIL:u32=0x50574631
 priv const FEED_PULL_REQ:u32=0x50574632
 priv const FEED_PULL_RES:u32=0x50574633
@@ -31,7 +33,7 @@ priv const FEED_EST_RECORD_BYTES:u64=360
 priv const FEED_HOT_FRAME_MAX:u64=32768
 priv const FEED_PULL_FRAME_MAX:u64=524288
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FeedHead {
     name:str,
     writer:str,
@@ -55,7 +57,7 @@ priv struct FeedRecord {
     raw:Vec<u8>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FeedPullRequest {
     id:u64,
     name:str,
@@ -65,7 +67,7 @@ priv struct FeedPullRequest {
     hops:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct FeedPullStatus {
     id:u64,
     name:str,
@@ -92,7 +94,7 @@ priv fn zero_hash() -> str {
 }
 
 priv fn feed_dir(name:str,writer:str) -> str { "$FEEDS_DIR/$name/$writer" }
-priv fn feed_head_path(name:str,writer:str) -> str { "$FEEDS_DIR/$name/$writer/head.json" }
+priv fn feed_head_path(name:str,writer:str) -> str { "$FEEDS_DIR/$name/$writer/head.bin" }
 priv fn feed_chunk_path(name:str,writer:str,chunk:u64) -> str { "$FEEDS_DIR/$name/$writer/$chunk.fseg" }
 priv fn feed_chunk_for(seq:u64) -> u64 { if seq==0 {0} else {(seq-1)/FEED_CHUNK_RECORDS} }
 priv fn feed_key(name:str,writer:str) -> str { "$name/$writer" }
@@ -105,21 +107,46 @@ priv fn feed_lock(wait_ms:u64) -> std.os.Fd needs {std.sys.Fs,std.sys.Clock} fai
     move fd
 }
 
+// Binary FeedHead (`PFH1`): 101 + name_len bytes
+// PFH1(4) | seq(8) | min_seq(8) | last_ts(8) | retain_sec(8) | writer(32) | hash(32) | nlen(1) | name
+priv fn encode_feed_head(h:FeedHead) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(101+h.name.len())
+    b.push_u32_be(FEED_HEAD_MAGIC)
+    b.push_u64_be(h.seq)
+    b.push_u64_be(h.min_seq)
+    b.push_u64_be(h.last_ts)
+    b.push_u64_be(h.retain_sec)
+    let _=try {b.push_hex_decoded(h.writer)?;true} catch {std.Malformed {..}=>false}
+    let _=try {b.push_hex_decoded(h.hash)?;true} catch {std.Malformed {..}=>false}
+    pkt_push_str8(mut b,h.name)
+    b
+}
+
+priv fn decode_feed_head(data:[u8]) -> std.Option<FeedHead> {
+    if data.len()<102 || std.bytes.load_u32_be(data,0)!=FEED_HEAD_MAGIC {return .None}
+    let seq=std.bytes.load_u64_be(data,4)
+    let min_seq=std.bytes.load_u64_be(data,12)
+    let last_ts=std.bytes.load_u64_be(data,20)
+    let retain_sec=std.bytes.load_u64_be(data,28)
+    let writer=hex(data[36..68])
+    let hash=hex(data[68..100])
+    let at:u64=100
+    let name=pkt_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(FeedHead {name,writer,seq,min_seq,last_ts,hash,retain_sec})
+}
+
 priv fn load_feed_head(name:str,writer:str) -> std.Option<FeedHead> needs {std.sys.Fs} fails {std.sys.IoError,SyncError} {
     let p=feed_head_path(name,writer)
     if !std.sys.Fs.exists(p)? {return .None}
-    let text=std.sys.Fs.read_text(p) catch {
-        std.sys.IoError {path,kind}=>fail std.sys.IoError {path,kind},
-        std.Malformed {..}=>fail SyncError {message:"Invalid UTF-8 in $p"}
-    }
-    let head=std.json.decode<FeedHead>(text) ?? fail SyncError {message:"Invalid JSON in $p"}
+    let data=std.sys.Fs.read(p)?
+    let head=decode_feed_head(data) ?? fail SyncError {message:"Invalid binary feed head in $p"}
     .Some(head)
 }
 
 priv fn save_feed_head(h:FeedHead) needs {std.sys.Fs} fails {std.sys.IoError} {
     std.sys.Fs.make_dir_all(feed_dir(h.name,h.writer))?
-    let out=std.json.encode(h)
-    publish(feed_head_path(h.name,h.writer),"$out\n")?
+    publish(feed_head_path(h.name,h.writer),encode_feed_head(h))?
 }
 
 // PFD1 | owner(32) | writer(32) | seq(u64) | ts(u64) | prev_hash(32)
@@ -510,18 +537,37 @@ priv fn build_pull_response(room:Room,req:FeedPullRequest) -> std.bytes.Bytes
     encode_pull_res(req.id,packed)
 }
 
+priv fn encode_pull_status(st:FeedPullStatus) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(54+st.name.len())
+    b.push_u32_be(FEED_STATUS_MAGIC)
+    b.push_u64_be(st.id)
+    b.push_u64_be(st.added)
+    b.push_byte(if st.done {1} else {0})
+    let _=try {b.push_hex_decoded(st.writer)?;true} catch {std.Malformed {..}=>false}
+    pkt_push_str8(mut b,st.name)
+    b
+}
+
+priv fn decode_pull_status(data:[u8]) -> std.Option<FeedPullStatus> {
+    if data.len()<54 || std.bytes.load_u32_be(data,0)!=FEED_STATUS_MAGIC {return .None}
+    let id=std.bytes.load_u64_be(data,4)
+    let added=std.bytes.load_u64_be(data,12)
+    let done=data[20]!=0
+    let writer=hex(data[21..53])
+    let at:u64=53
+    let name=pkt_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(FeedPullStatus {id,name,writer,added,done})
+}
+
 priv fn read_pending_pull() -> std.Option<FeedPullRequest> needs {std.sys.Fs} {
     if !(std.sys.Fs.exists(FEED_PULL_FILE) ?? false) {return .None}
-    let text=try {std.sys.Fs.read_text(FEED_PULL_FILE)?} catch {
-        std.sys.IoError {..}=>return .None,
-        std.Malformed {..}=>return .None
-    }
-    let req=std.json.decode<FeedPullRequest>(text) ?? return .None
-    .Some(req)
+    let data=try {std.sys.Fs.read(FEED_PULL_FILE)?} catch {std.sys.IoError {..}=>return .None}
+    try {std.Option.Some(decode_pull_req(data)?)} catch {SyncError {..}=>std.Option.None}
 }
 
 priv fn write_pull_done(st:FeedPullStatus) needs {std.sys.Fs} {
-    let _=try {publish(FEED_PULL_DONE,"${std.json.encode(st)}\n")?;true} catch {std.sys.IoError {..}=>false}
+    let _=try {publish(FEED_PULL_DONE,encode_pull_status(st))?;true} catch {std.sys.IoError {..}=>false}
 }
 
 // --- CLI argument validation & commands (`portal feed ...`) ---
@@ -691,15 +737,12 @@ priv fn feed_command(a:[str]) needs {Dht,Box,std.sys.Fs,std.sys.Clock,std.sys.St
     let req=FeedPullRequest {id,name:name.clone(),writer:writer.clone(),since_ts:cutoff,after_seq:0,hops:2}
     std.sys.Fs.make_dir_all(FEEDS_DIR)?
     let _=remove_quiet(FEED_PULL_DONE)
-    publish(FEED_PULL_FILE,"${std.json.encode(req)}\n")?
+    publish(FEED_PULL_FILE,encode_pull_req(req))?
     for _ in 0..100 {
         std.time.sleep(std.time.millis(50))
         if std.sys.Fs.exists(FEED_PULL_DONE)? {
-            let text=std.sys.Fs.read_text(FEED_PULL_DONE) catch {
-                std.sys.IoError {..}=>continue,
-                std.Malformed {..}=>continue
-            }
-            let st=std.json.decode<FeedPullStatus>(text) ?? continue
+            let raw=std.sys.Fs.read(FEED_PULL_DONE) catch {std.sys.IoError {..}=>continue}
+            let st=decode_pull_status(raw) ?? continue
             if st.id==id && st.done {
                 let _=remove_quiet(FEED_PULL_FILE)
                 let _=remove_quiet(FEED_PULL_DONE)

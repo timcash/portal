@@ -568,39 +568,64 @@ priv fn collect_macos(host:str,mut state:SamplerState,now:u64) -> Snapshot needs
     assemble_snapshot(ident,cores,cpu_pct,mem_used_mb,mem_total_mb,uptime_sec,move gpus,move disks,move net,move devices,mut state,now)
 }
 
-// --- Windows collector (single fast PowerShell CIM/PnP query + nvidia-smi) ---
-
-@derive(std.Json)
-priv struct WinTelemetryPayload {
-    cpu_model:str,
-    cpu_cores:u64,
-    cpu_pct:u64,
-    mem_used_mb:u64,
-    mem_total_mb:u64,
-    uptime_sec:u64,
-    gpus:Vec<GpuInfo>,
-    disks:Vec<DiskInfo>,
-    net:Vec<NetIface>,
-    devices:Vec<DeviceInfo>
-}
+// --- Windows collector (single fast PowerShell CIM/PnP tab-delimited query + nvidia-smi) ---
 
 priv fn collect_windows(host:str,mut state:SamplerState,now:u64) -> Snapshot needs {std.sys.Env,std.sys.Process} {
-    let ps=r"$ProgressPreference='SilentlyContinue';$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;$os=Get-CimInstance Win32_OperatingSystem;$tot=[uint64][math]::Floor($os.TotalVisibleMemorySize/1024);$free=[uint64][math]::Floor($os.FreePhysicalMemory/1024);$used=if($tot -ge $free){$tot-$free}else{0};$up=[uint64][math]::Floor(((Get-Date)-$os.LastBootUpTime).TotalSeconds);$disks=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {$t=[uint64][math]::Floor($_.Size/1GB);$f=[uint64][math]::Floor($_.FreeSpace/1GB);$u=if($t -ge $f){$t-$f}else{0};$p=if($t -gt 0){[uint64][math]::Floor($u*100/$t)}else{0};@{mount=$_.DeviceID;used_gb=$u;total_gb=$t;used_pct=$p}});$nets=@(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'} | Select-Object -First 6 | ForEach-Object {$n=$_.Name;$st=Get-NetAdapterStatistics -Name $n -ErrorAction SilentlyContinue;$ip=(Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress;@{name=$n;ipv4=$(if($ip){$ip}else{''});rx_bytes=[uint64]($(if($st){$st.ReceivedBytes}else{0}));tx_bytes=[uint64]($(if($st){$st.SentBytes}else{0}))}});$gpus=@(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {@{name=$_.Name;util_pct=[uint64]0;mem_used_mb=[uint64]0;mem_total_mb=[uint64][math]::Floor($_.AdapterRAM/1MB);temp_c=[uint64]0;cores=[uint64]0}});$devs=@(Get-PnpDevice -PresentOnly -Class Camera,Image,AudioEndpoint,Ports,DiskDrive,Monitor,USB -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'OK' -and $_.FriendlyName -and $_.FriendlyName -notmatch 'Root Hub|Host Controller|Generic USB Hub|Generic SuperSpeed USB Hub|Composite Device|Root Router|Host Router'} | Select-Object -First 28 | ForEach-Object {$id=$_.InstanceId;$bus=if($id -match '^USB'){'usb'}elseif($id -match '^DISPLAY'){'display'}elseif($id -match '^SCSI|^NVME'){'nvme'}else{''};$k=switch($_.Class){'Camera'{'camera'}'Image'{'camera'}'Monitor'{'display'}'DiskDrive'{'storage'}'Ports'{'serial'}'AudioEndpoint'{if($id -match '0\.0\.1\.'){'microphone'}else{'speaker'}}default{'usb'}};$vp='';if($id -match 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})'){$vp=($Matches[1]+':'+$Matches[2]).ToLower()};@{kind=$k;bus=$bus;id=$vp;name=$_.FriendlyName}});@{cpu_model=$cpu.Name;cpu_cores=[uint64]$cpu.NumberOfLogicalProcessors;cpu_pct=[uint64]($(if($null -ne $cpu.LoadPercentage){$cpu.LoadPercentage}else{0}));mem_used_mb=$used;mem_total_mb=$tot;uptime_sec=$up;gpus=$gpus;disks=$disks;net=$nets;devices=$devs} | ConvertTo-Json -Depth 5 -Compress"
+    let ps=r"$ProgressPreference='SilentlyContinue';$cpu=Get-CimInstance Win32_Processor | Select-Object -First 1;$os=Get-CimInstance Win32_OperatingSystem;$tot=[uint64][math]::Floor($os.TotalVisibleMemorySize/1024);$free=[uint64][math]::Floor($os.FreePhysicalMemory/1024);$used=if($tot -ge $free){$tot-$free}else{0};$up=[uint64][math]::Floor(((Get-Date)-$os.LastBootUpTime).TotalSeconds);$cp=if($null -ne $cpu.LoadPercentage){[uint64]$cpu.LoadPercentage}else{0};$cn=($cpu.Name -replace '[\t\r\n]+',' ');Write-Output ('SYS' + [char]9 + $cn + [char]9 + [uint64]$cpu.NumberOfLogicalProcessors + [char]9 + $cp + [char]9 + $used + [char]9 + $tot + [char]9 + $up);Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {$t=[uint64][math]::Floor($_.Size/1GB);$f=[uint64][math]::Floor($_.FreeSpace/1GB);$u=if($t -ge $f){$t-$f}else{0};$p=if($t -gt 0){[uint64][math]::Floor($u*100/$t)}else{0};Write-Output ('DISK' + [char]9 + $_.DeviceID + [char]9 + $u + [char]9 + $t + [char]9 + $p)};Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'Up'} | Select-Object -First 6 | ForEach-Object {$n=$_.Name;$st=Get-NetAdapterStatistics -Name $n -ErrorAction SilentlyContinue;$ip=(Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress;$rx=[uint64]($(if($st){$st.ReceivedBytes}else{0}));$tx=[uint64]($(if($st){$st.SentBytes}else{0}));Write-Output ('NET' + [char]9 + ($n -replace '[\t\r\n]+',' ') + [char]9 + $(if($ip){$ip}else{''}) + [char]9 + $rx + [char]9 + $tx)};Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {Write-Output ('GPU' + [char]9 + ($_.Name -replace '[\t\r\n]+',' ') + [char]9 + [uint64][math]::Floor($_.AdapterRAM/1MB))};Get-PnpDevice -PresentOnly -Class Camera,Image,AudioEndpoint,Ports,DiskDrive,Monitor,USB -ErrorAction SilentlyContinue | Where-Object {$_.Status -eq 'OK' -and $_.FriendlyName -and $_.FriendlyName -notmatch 'Root Hub|Host Controller|Generic USB Hub|Generic SuperSpeed USB Hub|Composite Device|Root Router|Host Router'} | Select-Object -First 28 | ForEach-Object {$id=$_.InstanceId;$bus=if($id -match '^USB'){'usb'}elseif($id -match '^DISPLAY'){'display'}elseif($id -match '^SCSI|^NVME'){'nvme'}else{''};$k=switch($_.Class){'Camera'{'camera'}'Image'{'camera'}'Monitor'{'display'}'DiskDrive'{'storage'}'Ports'{'serial'}'AudioEndpoint'{if($id -match '0\.0\.1\.'){'microphone'}else{'speaker'}}default{'usb'}};$vp='';if($id -match 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})'){$vp=($Matches[1]+':'+$Matches[2]).ToLower()};Write-Output ('DEV' + [char]9 + $k + [char]9 + $bus + [char]9 + $vp + [char]9 + ($_.FriendlyName -replace '[\t\r\n]+',' '))}"
 
     let (_,out)=run_cmd("powershell.exe",["-NoProfile","-NonInteractive","-Command",ps])
     let nv_gpus=query_nvidia_smi()
-    let parsed=std.json.decode<WinTelemetryPayload>(out.trim()) ?? WinTelemetryPayload {
-        cpu_model:"Windows x64",cpu_cores:1,cpu_pct:0,mem_used_mb:0,mem_total_mb:0,uptime_sec:0,
-        gpus:Vec.new<GpuInfo>(),disks:Vec.new<DiskInfo>(),net:Vec.new<NetIface>(),devices:Vec.new<DeviceInfo>()
+    let cpu_model="Windows x64"
+    let cpu_cores:u64=1
+    let cpu_pct:u64=0
+    let mem_used_mb:u64=0
+    let mem_total_mb:u64=0
+    let uptime_sec:u64=0
+    let ps_gpus=Vec.new<GpuInfo>()
+    let disks=Vec.new<DiskInfo>()
+    let net=Vec.new<NetIface>()
+    let raw_devs=Vec.new<DeviceInfo>()
+
+    for line in split_lines(out) {
+        let cols=split_char(line,9)
+        if cols.is_empty() {continue}
+        let tag=cols[0]
+        if tag=="SYS" && cols.len()>=7 {
+            if !cols[1].trim().is_empty() {cpu_model=clean_text(cols[1],MAX_NAME_LEN)}
+            let c=parse_u64_digits(cols[2])
+            if c>0 {cpu_cores=c}
+            cpu_pct=parse_u64_digits(cols[3])
+            mem_used_mb=parse_u64_digits(cols[4])
+            mem_total_mb=parse_u64_digits(cols[5])
+            uptime_sec=parse_u64_digits(cols[6])
+        } else if tag=="DISK" && cols.len()>=5 {
+            disks.push(DiskInfo {
+                mount:clean_text(cols[1],16),used_gb:parse_u64_digits(cols[2]),
+                total_gb:parse_u64_digits(cols[3]),used_pct:parse_u64_digits(cols[4])
+            })
+        } else if tag=="NET" && cols.len()>=5 {
+            net.push(NetIface {
+                name:clean_text(cols[1],24),ipv4:clean_text(cols[2],24),
+                rx_bytes:parse_u64_digits(cols[3]),tx_bytes:parse_u64_digits(cols[4])
+            })
+        } else if tag=="GPU" && cols.len()>=3 {
+            ps_gpus.push(GpuInfo {
+                name:clean_text(cols[1],MAX_NAME_LEN),util_pct:0,mem_used_mb:0,
+                mem_total_mb:parse_u64_digits(cols[2]),temp_c:0,cores:0
+            })
+        } else if tag=="DEV" && cols.len()>=5 {
+            raw_devs.push(DeviceInfo {
+                kind:cols[1].clone(),bus:cols[2].clone(),id:cols[3].clone(),name:cols[4].clone()
+            })
+        }
     }
-    let gpus=if !nv_gpus.is_empty() {nv_gpus} else {parsed.gpus}
-    let devices=dedup_devices(parsed.devices)
-    let ident=HostIdentity {host:host.clone(),os:"windows",arch:host_arch_label(),cpu_model:clean_text(parsed.cpu_model,MAX_NAME_LEN)}
+
+    let gpus=if !nv_gpus.is_empty() {nv_gpus} else {ps_gpus}
+    let devices=dedup_devices(raw_devs)
+    let ident=HostIdentity {host:host.clone(),os:"windows",arch:host_arch_label(),cpu_model}
     assemble_snapshot(
-        ident,
-        if parsed.cpu_cores==0 {1} else {parsed.cpu_cores},
-        parsed.cpu_pct,parsed.mem_used_mb,parsed.mem_total_mb,parsed.uptime_sec,
-        move gpus,move parsed.disks,move parsed.net,move devices,mut state,now
+        ident,cpu_cores,cpu_pct,mem_used_mb,mem_total_mb,uptime_sec,
+        move gpus,move disks,move net,move devices,mut state,now
     )
 }
 

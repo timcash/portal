@@ -8,13 +8,36 @@ namespace markdown
 priv const DOC_TOPIC_PREFIX:str="md-"
 priv const DOC_META_PREFIX:str="md/docs/"
 priv const CMD_TIMEOUT_NS:u64=30000000000
+priv const MDM1_MAGIC:u32=0x4D444D31 // MDM1
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct DocMeta {
     doc:str,
     topic:str,
     created_by:str,
     created_at:u64
+}
+
+priv fn encode_doc_meta_hex(m:DocMeta) -> str {
+    let b=std.bytes.Bytes.with_capacity(32+m.doc.len()+m.topic.len()+m.created_by.len())
+    b.push_u32_be(MDM1_MAGIC)
+    b.push_u64_be(m.created_at)
+    md_push_str8(mut b,m.doc)
+    md_push_str8(mut b,m.topic)
+    md_push_str8(mut b,m.created_by)
+    md_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_doc_meta_hex(s:str) -> std.Option<DocMeta> {
+    let data=md_from_hex(s) ?? return .None
+    if data.len()<15 || std.bytes.load_u32_be(data,0)!=MDM1_MAGIC {return .None}
+    let created_at=std.bytes.load_u64_be(data,4)
+    let at:u64=12
+    let doc=md_read_str8(data,mut at) ?? return .None
+    let topic=md_read_str8(data,mut at) ?? return .None
+    let created_by=md_read_str8(data,mut at) ?? return .None
+    if at!=data.len() {return .None}
+    .Some(DocMeta {doc,topic,created_by,created_at})
 }
 
 priv fn valid_doc_name(name:str) -> bool {
@@ -125,8 +148,8 @@ priv fn doc_topic(doc_name:str) -> str {
     "${DOC_TOPIC_PREFIX}$doc_name"
 }
 
-// Load and replay every signed Fugue OpBatch from `portal core read md-<doc>`.
-// Portal returns records in deterministic causal order (`<writer> <seq> <text>`).
+// Load and replay every signed Fugue OpBatch (`MFG1` hex) from `portal core read md-<doc>`.
+// Portal returns records in deterministic causal order (`<writer> <seq> <hex>`).
 priv fn load_doc_from_portal(portal_bin:str,doc_name:str) -> (FugueDoc,u64) needs {std.sys.Process} {
     let doc=fugue_new()
     let (ok,raw)=run_cmd(portal_bin,["core","read",doc_topic(doc_name)])
@@ -135,13 +158,10 @@ priv fn load_doc_from_portal(portal_bin:str,doc_name:str) -> (FugueDoc,u64) need
     for line in raw.lines() {
         let t=line.trim()
         if t.is_empty() {continue}
-        // `portal core read` format: `<writer_key> <seq> <payload>` (or `<writer>#<seq> <payload>`)
-        let json_start=t.find("{") ?? continue
-        let payload=t[json_start..t.len()]
-        let parsed:std.Option<OpBatch>=try {std.Option.Some(std.json.decode<OpBatch>(payload)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        // `portal core read` format: `<writer[0..12]>#<seq> <mfg1_hex>`
+        let sp=t.find(" ") ?? continue
+        let payload=t[sp+1..t.len()].trim()
+        match decode_op_batch_hex(payload) {
             .Some(batch)=>{
                 fugue_apply_batch(mut doc,batch)
                 batch_count+=1
@@ -157,16 +177,16 @@ priv fn publish_ops(portal_bin:str,doc_name:str,host:str,ops:[WireOp]) -> std.Re
     if ops.is_empty() {return .Ok(0)}
     let sent:u64=0
     let ts=now_sec()
-    // Pack ops into batches that stay safely under Portal's 4096-byte event cap
+    // Pack ops into MFG1 batches that stay safely under Portal's 4096-byte event cap
     let cur=Vec.new<WireOp>()
     for op in ops {
         cur.push(clone_wire_op(op))
         let test_batch=OpBatch {v:1,host:host.clone(),ts,ops:cur.clone()}
-        let enc=std.json.encode(test_batch)
+        let enc=encode_op_batch_hex(test_batch)
         if enc.len()>3400 && cur.len()>1 {
             let last=cur.pop() ?? break
             let flush=OpBatch {v:1,host:host.clone(),ts,ops:cur}
-            let (ok,err)=run_cmd(portal_bin,["core","append",doc_topic(doc_name),std.json.encode(flush)])
+            let (ok,err)=run_cmd(portal_bin,["core","append",doc_topic(doc_name),encode_op_batch_hex(flush)])
             if !ok {return .Err("portal core append failed: $err")}
             sent+=1
             cur=Vec.new<WireOp>()
@@ -175,7 +195,7 @@ priv fn publish_ops(portal_bin:str,doc_name:str,host:str,ops:[WireOp]) -> std.Re
     }
     if !cur.is_empty() {
         let final_batch=OpBatch {v:1,host:host.clone(),ts,ops:cur}
-        let (ok,err)=run_cmd(portal_bin,["core","append",doc_topic(doc_name),std.json.encode(final_batch)])
+        let (ok,err)=run_cmd(portal_bin,["core","append",doc_topic(doc_name),encode_op_batch_hex(final_batch)])
         if !ok {return .Err("portal core append failed: $err")}
         sent+=1
     }
@@ -187,7 +207,7 @@ priv fn ensure_doc_meta(portal_bin:str,doc_name:str,host:str) needs {std.sys.Clo
     let (ok_get,_)=run_cmd(portal_bin,["get",key.clone()])
     if ok_get {return}
     let meta=DocMeta {doc:doc_name.clone(),topic:doc_topic(doc_name),created_by:host.clone(),created_at:now_sec()}
-    let _=run_cmd(portal_bin,["put",key,std.json.encode(meta)])
+    let _=run_cmd(portal_bin,["put",key,encode_doc_meta_hex(meta)])
 }
 
 priv fn write_text_atomic(path:str,text:str) -> bool needs {std.sys.Fs} {
@@ -278,8 +298,7 @@ priv fn run_cli(a:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.s
         for line in out.lines() {
             let tab=line.find("\t") ?? continue
             let raw=line[tab+1..line.len()]
-            let m_opt:std.Option<DocMeta>=try {std.Option.Some(std.json.decode<DocMeta>(raw)?)} catch {std.json.Bad {..}=>.None}
-            match m_opt {
+            match decode_doc_meta_hex(raw) {
                 .Some(m)=>{
                     let _=try {std.sys.Stdio.write_out("${m.doc}\ttopic=${m.topic}\tcreated_by=${m.created_by}\tcreated_at=${m.created_at}\n")?;true} catch {std.sys.IoError {..}=>false}
                 },

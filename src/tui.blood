@@ -310,51 +310,6 @@ priv fn tui_pct_color(pct:u64) -> str {
     "1;32"
 }
 
-// Tolerant JSON field helpers so telemetry previews work across evolving payloads.
-priv fn tui_json_str(json:str,field:str) -> str {
-    let needle="\"$field\":"
-    let pos=json.find(needle) ?? return ""
-    let i=pos+needle.len()
-    while i<json.len() && (json.byte(i)==32 || json.byte(i)==9) {i+=1}
-    if i>=json.len() || json.byte(i)!=34 {return ""}
-    i+=1
-    let out=std.bytes.Bytes.new()
-    while i<json.len() {
-        let ch=json.byte(i)
-        if ch==92 && i+1<json.len() {
-            let nxt=json.byte(i+1)
-            if nxt==34 || nxt==92 || nxt==47 {out.push_byte(nxt)}
-            else {out.push_byte(32)}
-            i+=2
-            continue
-        }
-        if ch==34 {break}
-        out.push_byte(ch)
-        i+=1
-    }
-    out.to_str() ?? ""
-}
-
-priv fn tui_json_u64(json:str,field:str) -> u64 {
-    let needle="\"$field\":"
-    let pos=json.find(needle) ?? return 0
-    let i=pos+needle.len()
-    while i<json.len() && (json.byte(i)==32 || json.byte(i)==9) {i+=1}
-    let v:u64=0
-    let any=false
-    while i<json.len() {
-        let ch=json.byte(i)
-        if ch>=48 && ch<=57 {
-            v=v*10+(ch-48).to_u64()
-            any=true
-            i+=1
-        } else {
-            break
-        }
-    }
-    if any {v} else {0}
-}
-
 priv fn tui_parse_watch_field(line:str,name:str) -> u64 {
     let needle="$name="
     let pos=line.find(needle) ?? return 0
@@ -434,10 +389,7 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                     idx.for_each_range(lo,hi,|k:str,v:str| {
                         snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
                         if k.starts_with(PLUGINS_KV_DEFAULTS) {
-                            let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                                std.json.Bad {..}=>std.Option.None
-                            }
-                            match spec_opt {
+                            match decode_plugin_spec_hex(v) {
                                 .Some(sp)=>{
                                     snap.desired_mesh.push(TuiDesiredRow {
                                         target:"@default",name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
@@ -447,10 +399,7 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                             }
                         } else if k.starts_with(PLUGINS_KV_DESIRED) {
                             let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
-                            let spec_opt:std.Option<PluginSpec>=try {std.Option.Some(std.json.decode<PluginSpec>(v)?)} catch {
-                                std.json.Bad {..}=>std.Option.None
-                            }
-                            match spec_opt {
+                            match decode_plugin_spec_hex(v) {
                                 .Some(sp)=>{
                                     let target=if rest.starts_with("@") {
                                         let slash=rest.find("/") ?? rest.len()

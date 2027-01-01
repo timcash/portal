@@ -1,9 +1,10 @@
 namespace portal
 
-test "stdio: only explicit watch mode, strict JSON framing" {
+test "stdio: only explicit watch mode, strict PWC1 binary framing" {
     assert request_ok(["watch","--stdio"])
     assert !request_ok(["watch","--stdio","anything"])
-    let c=request(std.bytes.of_str("{\"id\":9,\"args\":[\"chat\",\"hi\"]}"))?
+    let pkt=encode_call_pkt(9,["chat","hi"])
+    let c=request(pkt)?
     assert c.id==9 && c.args.len()==2 && c.args[1]=="hi"
     assert (try request([255])).is_err()
     assert (try request([123])).is_err()
@@ -31,8 +32,10 @@ test "stdio: snapshot does not replay, batches coalesce, late writes cannot undo
         assert kv_scan(api.values,["range","k","k"])?==""
         record(mut room,a,KV_TOPIC,encode_changes(["put","k","skip","del","k"])?)?
         let event=room.events[room.events.len()-1]
-        let expected=std.json.encode(KeyUpdate {writer:room.owner.clone(),key:"k",value:"",deleted:true,id:event.id.clone()})
-        assert project(mut api,room,true)?.to_str()?=="${expected}\n"
+        let expected=encode_kv_frame(room.owner,"k","",true,event.id)
+        let got=project(mut api,room,true)?
+        assert got.len()==expected.len()
+        for idx in 0..got.len() {assert got.byte(idx)==expected.byte(idx)}
         catch_up(mut room,other)?
         assert project(mut api,room,true)?.is_empty()
         assert !api.values.contains("k")

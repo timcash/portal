@@ -64,20 +64,20 @@ try {
   workers.push(spawn(COMPUTE, ['worker', '--host', 'node-b', '--interval', '1', '--portal', PORTAL], { cwd: peerB, stdio: 'ignore' }));
 
   waitFor(() => {
-    const nodes = JSON.parse(run(COMPUTE, ['nodes', '--json', '--portal', PORTAL], peerA));
-    return nodes.some((n) => n.host === 'node-a') && nodes.some((n) => n.host === 'node-b');
+    const out = run(COMPUTE, ['nodes', '--portal', PORTAL], peerA);
+    return out.includes('node-a') && out.includes('node-b');
   }, 15000, 'both compute nodes registered');
   console.log('PASS Act 2: both peer compute workers registered over Portal KV');
 
   // Act 3: Distributed prime count pi(2_000_000) == 148,933 across 4 shards on 2 peers
-  const sum = JSON.parse(
-    run(COMPUTE, ['submit', '--kind', 'primes', '--max', '2000000', '--shards', '4', '--wait', '--timeout', '30', '--json', '--portal', PORTAL], peerA)
-  );
-  assert.equal(sum.completed, 4);
-  assert.equal(sum.total_value, 148933, `expected pi(2_000_000)=148933 got ${sum.total_value}`);
-  assert(sum.results.some((r) => r.node === 'node-a'), 'expected shard on node-a');
-  assert(sum.results.some((r) => r.node === 'node-b'), 'expected shard on node-b');
-  console.log(`PASS Act 3: distributed pi(2,000,000) = ${sum.total_value} verified across node-a & node-b`);
+  const out = run(COMPUTE, ['submit', '--kind', 'primes', '--max', '2000000', '--shards', '4', '--wait', '--timeout', '30', '--portal', PORTAL], peerA);
+  assert(out.includes('progress=4/4'), `expected progress=4/4:\n${out}`);
+  const valMatch = out.match(/AGGREGATE:\s+value=(\d+)/);
+  assert(valMatch, `missing AGGREGATE value:\n${out}`);
+  assert.equal(Number(valMatch[1]), 148933, `expected pi(2_000_000)=148933 got ${valMatch[1]}`);
+  assert(out.includes('node-a'), `expected shard on node-a:\n${out}`);
+  assert(out.includes('node-b'), `expected shard on node-b:\n${out}`);
+  console.log(`PASS Act 3: distributed pi(2,000,000) = ${valMatch[1]} verified across node-a & node-b`);
   console.log('COMPUTE-TEST OK (3/3 acts passed)');
 } finally {
   for (const w of workers) {

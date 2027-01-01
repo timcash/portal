@@ -3,7 +3,7 @@ namespace lab
 // Black-box tests. All paths below are relative to a new private directory
 // provisioned by portal-dev. Never use a developer's own identity or room.
 priv struct Fault { reason:str }
-priv struct Config { exe:str, live:bool=false, json:bool=false, count:u64=256, budget:u64=0 }
+priv struct Config { exe:str, live:bool=false, count:u64=256, budget:u64=0 }
 priv const NS:u64=1000000000
 
 priv fn options(a:[str]) -> Config fails {Fault} {
@@ -13,7 +13,6 @@ priv fn options(a:[str]) -> Config fails {Fault} {
     while i<a.len() {
         let arg=a[i]
         if arg=="--live" {c.live=true}
-        else if arg=="--json" {c.json=true}
         else if (arg=="--messages" || arg=="--max-p95-ms") && i+1<a.len() {
             i+=1
             let n=std.num.parse_u64(a[i]) ?? fail Fault {reason:"Expected a positive integer for $arg"}
@@ -63,24 +62,19 @@ priv fn rejected(c:Config,dir:str,args:Vec<str>,expected:str) needs {std.sys.Pro
 priv fn now() -> u64 needs {std.sys.Clock} {std.sys.Clock.now()}
 priv fn millis(start:u64) -> u64 needs {std.sys.Clock} {(now()-start+500000)/1000000}
 
-@derive(std.Json)
-priv struct Metric {
-    name:str, samples:u64, p50_ms:u64, p95_ms:u64, max_ms:u64,
-    elapsed_ms:u64, ops_per_sec:u64
-}
-
 priv fn percentile(sorted:[u64],p:u64) -> u64 {sorted[(p*sorted.len()+99)/100-1]}
 
 priv fn report(c:Config,name:str,mut times:Vec<u64>,elapsed:u64)
     -> u64 needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let _=c
     times.sort()
     let n=times.len()
-    let m=Metric {name:name.clone(),samples:n,p50_ms:percentile(times,50),p95_ms:percentile(times,95),
-        max_ms:times[n-1],elapsed_ms:elapsed,ops_per_sec:n*1000/std.num.max(elapsed,1)}
-    let line=if c.json {std.json.encode(m)}
-        else {"$name  n=$n  p50=${m.p50_ms}ms  p95=${m.p95_ms}ms  max=${m.max_ms}ms  ${m.ops_per_sec}/s"}
-    std.sys.Stdio.write_out("$line\n")?
-    m.p95_ms
+    let p50=percentile(times,50)
+    let p95=percentile(times,95)
+    let mx=times[n-1]
+    let ops=n*1000/std.num.max(elapsed,1)
+    std.sys.Stdio.write_out("$name  n=$n  p50=${p50}ms  p95=${p95}ms  max=${mx}ms  ${ops}/s\n")?
+    p95
 }
 
 priv fn read(path:str) -> str needs {std.sys.Fs} fails {Fault,std.sys.IoError} {

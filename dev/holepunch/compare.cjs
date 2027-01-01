@@ -8,6 +8,7 @@ const { promisify } = require('node:util')
 const { createInterface } = require('node:readline')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { randomBytes } = require('node:crypto')
+const { encodeCall, attachFrameReader } = require('../workflow/stdio_codec.cjs')
 const exec = promisify(execFile)
 const bare = require('bare-runtime')()
 const peer = path.join(__dirname, 'peer.js')
@@ -69,7 +70,7 @@ async function endpoint (dir, role, engine, other, count, probes, updates = 1) {
   let serial = 0
   async function request (args) {
     const id = ++serial
-    task.stdin.write(JSON.stringify({ id, args }) + '\n')
+    task.stdin.write(encodeCall(id, args))
     await wait(() => replies.has(id), 'API reply')
     const res = replies.get(id)
     replies.delete(id)
@@ -120,22 +121,27 @@ async function endpoint (dir, role, engine, other, count, probes, updates = 1) {
         await cli(dir,'invite',other.portal)
       } else await cli(dir,'join',other.portal)
       if (api) {
-        task = launch(portal,['watch','--stdio'], s => {
-          const msg = parse(s)
+        const p = spawn(portal,['watch','--stdio'],{ cwd: dir, stdio: ['pipe','pipe','pipe'] })
+        children.add(p)
+        p.on('error', fail)
+        p.stdin.on('error', fail)
+        p.on('exit', code => { children.delete(p); fail(Error(engine + ' child exited ' + code)) })
+        attachFrameReader(p.stdout, msg => {
           if (msg.kind === 'status') ready = msg.connected === 1 && msg.writer
           if (msg.kind === 'reply') replies.set(msg.id, msg)
           if (msg.writer !== other.portal) return
           if (msg.kind === 'event') receive(msg.text)
           if (msg.kind === 'kv' && msg.key === 'state' && !msg.deleted) receive(msg.value)
-        })
+        }, fail)
+        task = p
       } else {
         let running = false
         worker = launch(portal,['watch','run'], s => { running = true; if (s.includes('connected=1 ')) ready = true })
         await wait(() => running, 'worker startup')
         let subscribed = false
         task = launch(portal,['watch'], s => {
-          const msg = parse(s)
-          if (msg.writer === other.portal) receive(msg.text)
+          const parts = s.split('\t')
+          if (parts.length >= 5 && parts[1] === other.portal) receive(parts.slice(4).join('\t'))
         }, s => { if (s.includes('Following messages')) subscribed = true })
         await wait(() => subscribed, 'subscriber')
         if (server) {

@@ -9,6 +9,7 @@ const { join, resolve } = require('node:path')
 const { createInterface } = require('node:readline')
 const { once } = require('node:events')
 const { setTimeout: sleep } = require('node:timers/promises')
+const { encodeCall, createFrameQueue } = require('../workflow/stdio_codec.cjs')
 const exec = promisify(execFile)
 const cli = process.env.DIALTONE_BIN || join(homedir(), '.dialtone/bin/dialtone')
 const state = join(homedir(), '.dialtone-metal')
@@ -160,12 +161,12 @@ async function until (test) {
   }
 }
 async function seed (p, start) {
-  const rows = createInterface({ input: p.stdout })[Symbol.asyncIterator]()
+  const rows = createFrameQueue(p.stdout)
   const read = async kind => {
     for (;;) {
       const row = await rows.next()
       check(!row.done, 'local worker closed')
-      const msg = JSON.parse(row.value)
+      const msg = row.value
       if (msg.kind === kind) return msg
     }
   }
@@ -176,7 +177,7 @@ async function seed (p, start) {
     for (let j = i; j < end; j++) {
       const args = j === 2056 ? ['batch', 'put', 'test/key', 'live', 'del', 'test/old']
         : j === start ? ['put', 'test/old', 'old'] : ['chat', payload + j]
-      p.stdin.write(JSON.stringify({ id: j, args }) + '\n')
+      p.stdin.write(encodeCall(j, args))
     }
     for (let j = i; j < end; j++) {
       const m = await read('reply')

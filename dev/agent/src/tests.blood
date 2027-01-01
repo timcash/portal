@@ -54,13 +54,13 @@ test "agent: provider defaults and auth exec key wrapping" {
     assert gk.contains("--single")
 }
 
-test "agent: task JSON roundtrip and KV compaction stays under 4KB" {
+test "agent: task PAT1 binary roundtrip and KV compaction stays under 4KB" {
     let big_lines=Vec.new<str>()
     for i in 0..30 {
         big_lines.push("line $i: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     }
     let t=AgentTask {
-        schema:TASK_SCHEMA,run_id:"a-1800000000-deadbeef",node:"build-1",status:"completed",
+        run_id:"a-1800000000-deadbeef",node:"build-1",status:"completed",
         provider:"openai",cli:"codex",model:"gpt-5",effort:"default",keys:["openai"],
         workdir:"/tmp/work",prompt:"verify builds",system_prompt:"be concise",
         started_at:1800000000,updated_at:1800000010,ended_at:1800000010,
@@ -68,9 +68,12 @@ test "agent: task JSON roundtrip and KV compaction stays under 4KB" {
         recent_output:big_lines,injected:Vec.new<InjectedMsg>()
     }
     let compact=compact_task_for_kv(t)
-    let enc=std.json.encode(compact)
-    assert enc.len()<=MAX_KV_JSON
-    let dec=std.json.decode<AgentTask>(enc)?
+    let enc=encode_task_hex(compact)
+    assert enc.len()<=MAX_KV_HEX
+    let dec=match decode_task_hex(enc) {
+        .Some(v)=>v,
+        .None=>{assert false; clone_task(t)}
+    }
     assert dec.run_id==t.run_id
     assert dec.node=="build-1"
     assert dec.status=="completed"

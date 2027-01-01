@@ -9,7 +9,7 @@ priv const MAX_KV_HW_BYTES:u64=3600
 priv const MAX_DEVICES:u64=28
 priv const MAX_NAME_LEN:u64=56
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct GpuInfo {
     name:str,
     util_pct:u64,
@@ -19,7 +19,7 @@ priv struct GpuInfo {
     cores:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct NetIface {
     name:str,
     ipv4:str,
@@ -27,7 +27,7 @@ priv struct NetIface {
     tx_bytes:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct DiskInfo {
     mount:str,
     used_gb:u64,
@@ -35,7 +35,7 @@ priv struct DiskInfo {
     used_pct:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct DeviceInfo {
     kind:str,
     bus:str,

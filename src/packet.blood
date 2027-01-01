@@ -1,0 +1,73 @@
+namespace portal
+
+// Shared typed binary packet helpers for Portal core (zero JSON).
+// Every core packet begins with a 4-byte ASCII magic + version byte (big-endian).
+
+priv fn pkt_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+priv fn pkt_u32(v:u64) -> u32 { if v>4294967295 {4294967295} else {v.to_u32()} }
+
+priv fn pkt_push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn pkt_push_str16(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>65535 {65535} else {raw.len()}
+    b.push_u16_be(n.to_u16())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn pkt_read_str8(data:[u8],mut at:u64) -> std.Option<str> {
+    if at>=data.len() {return .None}
+    let n=data[at].to_u64()
+    at+=1
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn pkt_read_str16(data:[u8],mut at:u64) -> std.Option<str> {
+    if at+2>data.len() {return .None}
+    let n=std.bytes.load_u16_be(data,at).to_u64()
+    at+=2
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn pkt_push_str32(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    b.push_u32_be(pkt_u32(raw.len()))
+    if !raw.is_empty() {b.push_bytes(raw)}
+}
+
+priv fn pkt_push_hex32(mut b:std.bytes.Bytes,h:str) {
+    if h.len()==64 {
+        let ok=try {b.push_hex_decoded(h)?;true} catch {std.Malformed {..}=>false}
+        if ok {return}
+    }
+    let zeros:[u8;32]=[0;32]
+    b.push_bytes(zeros)
+}
+
+priv fn pkt_unhex(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+// Wrap a typed packet in a u32_be length prefix for binary pipe streams (`watch --stdio`).
+priv fn pkt_frame(payload:[u8]) -> std.bytes.Bytes {
+    let out=std.bytes.Bytes.with_capacity(4+payload.len())
+    out.push_u32_be(pkt_u32(payload.len()))
+    out.push_bytes(payload)
+    out
+}

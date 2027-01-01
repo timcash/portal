@@ -7,6 +7,7 @@ const { createInterface } = require('node:readline')
 const { once } = require('node:events')
 const assert = require('node:assert/strict')
 const bare = require('bare-runtime')()
+const { encodeCall, createFrameQueue } = require('../workflow/stdio_codec.cjs')
 const portal = join(__dirname,'../..',process.platform === 'win32' ? 'portal.exe' : 'portal')
 const engines = ['portal','autobase','hyperbee']
 const count = 512
@@ -18,17 +19,19 @@ async function trial (engine, round) {
   try {
     if (engine === 'portal') execFileSync(portal,['init'],{cwd,timeout:10000})
     async function worker (run) {
-      const [bin,...args] = engine === 'portal' ? [portal,'watch','--stdio'] : [bare,join(__dirname,'kv-peer.js'),engine]
+      const isPortal = engine === 'portal'
+      const [bin,...args] = isPortal ? [portal,'watch','--stdio'] : [bare,join(__dirname,'kv-peer.js'),engine]
       const child = spawn(bin,args,{cwd,stdio:['pipe','pipe','inherit'],timeout:60000})
       const done = once(child,'close')
-      const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]()
+      const lines = isPortal ? createFrameQueue(child.stdout) : createInterface({input:child.stdout})[Symbol.asyncIterator]()
       let id = 0
       async function call (...args) {
-        child.stdin.write(JSON.stringify({id:++id,args})+'\n')
+        if (isPortal) child.stdin.write(encodeCall(++id,args))
+        else child.stdin.write(JSON.stringify({id:++id,args})+'\n')
         for (;;) {
           const next = await lines.next()
           assert(!next.done,engine+' stopped before replying')
-          const msg = JSON.parse(next.value)
+          const msg = isPortal ? next.value : JSON.parse(next.value)
           if (msg.kind !== 'reply') continue
           assert.equal(msg.id,id)
           assert.equal(msg.ok,true)

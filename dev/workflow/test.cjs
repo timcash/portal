@@ -12,6 +12,7 @@ const { join, resolve } = require('node:path')
 const { createInterface } = require('node:readline')
 const { once } = require('node:events')
 const { setTimeout: sleep } = require('node:timers/promises')
+const { encodeCall, attachFrameReader } = require('./stdio_codec.cjs')
 
 const exec = promisify(execFile)
 const cli = process.env.DIALTONE_BIN || join(homedir(), '.dialtone/bin/dialtone')
@@ -92,7 +93,7 @@ async function waitUntil (fn, label, timeoutMs = 90000, intervalMs = 200) {
   throw Error('Timed out waiting for ' + label)
 }
 
-// Persistent JSON Lines client wrapping `portal watch --stdio`.
+// Persistent binary-framed client wrapping `portal watch --stdio`.
 function startStdioWorker (cwd) {
   const proc = spawn(localExe, ['watch', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
   const replies = new Map()
@@ -105,15 +106,12 @@ function startStdioWorker (cwd) {
 
   proc.on('error', e => { failure = e })
   proc.stderr.on('data', d => { stderr += d.toString() })
-  createInterface({ input: proc.stdout }).on('line', line => {
-    try {
-      const msg = JSON.parse(line)
-      if (msg.kind === 'reply') replies.set(msg.id, msg)
-      else if (msg.kind === 'status') status = msg
-      else if (msg.kind === 'event') events.push(msg)
-      else if (msg.kind === 'kv') kvUpdates.push(msg)
-    } catch (e) { failure = e }
-  })
+  attachFrameReader(proc.stdout, msg => {
+    if (msg.kind === 'reply') replies.set(msg.id, msg)
+    else if (msg.kind === 'status') status = msg
+    else if (msg.kind === 'event') events.push(msg)
+    else if (msg.kind === 'kv') kvUpdates.push(msg)
+  }, e => { failure = e })
 
   return {
     get status () { return status },
@@ -121,7 +119,7 @@ function startStdioWorker (cwd) {
     get kvUpdates () { return kvUpdates },
     async request (args, timeoutMs = 15000) {
       const id = ++seq
-      proc.stdin.write(JSON.stringify({ id, args }) + '\n')
+      proc.stdin.write(encodeCall(id, args))
       const res = await waitUntil(() => {
         if (failure) throw failure
         if (proc.exitCode !== null) throw Error('planner stdio exited ' + proc.exitCode + ' ' + stderr.trim())

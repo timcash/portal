@@ -73,12 +73,15 @@ test "fugue: 5-replica concurrent Markdown edits with deletes and out-of-order d
     assert m_c.pending.is_empty()
 }
 
-test "fugue: wire batch JSON roundtrip and idempotent duplicate op replay" {
+test "fugue: wire batch MFG1 binary roundtrip and idempotent duplicate op replay" {
     let d=fugue_new()
     let ops=fugue_local_insert(mut d,"rosie",0,"Hello **Portal**!\n")
     let batch=OpBatch {v:1,host:"rosie",ts:1798825000,ops}
-    let raw=std.json.encode(batch)
-    let decoded=std.json.decode<OpBatch>(raw)?
+    let raw=encode_op_batch_hex(batch)
+    let decoded=match decode_op_batch_hex(raw) {
+        .Some(b)=>b,
+        .None=>{assert false; OpBatch {v:1,host:"",ts:0,ops:Vec.new<WireOp>()}}
+    }
 
     let replay=fugue_new()
     fugue_apply_batch(mut replay,decoded)

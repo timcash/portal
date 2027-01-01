@@ -113,20 +113,17 @@ priv fn portal_kv_ls(portal_bin:str,prefix:str) -> Vec<(str,str)> needs {std.sys
 
 priv fn publish_compute_node(portal_bin:str,host:str,cores:u64) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
     let node=ComputeNode {
-        schema:NODE_SCHEMA,host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        host:host.clone(),os:host_os_label(),arch:host_arch_label(),
         cores,updated_at:unix_now()
     }
-    portal_kv_put(portal_bin,"compute/node/$host",std.json.encode(node))
+    portal_kv_put(portal_bin,"compute/node/$host",encode_node_hex(node))
 }
 
 priv fn load_compute_nodes(portal_bin:str) -> Vec<ComputeNode> needs {std.sys.Process} {
     let out=Vec.new<ComputeNode>()
     for r in portal_kv_ls(portal_bin,"compute/node/") {
         let (_,v)=r
-        let parsed:std.Option<ComputeNode>=try {std.Option.Some(std.json.decode<ComputeNode>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_node_hex(v) {
             .Some(n)=>out.push(n),
             .None=>{}
         }
@@ -139,10 +136,7 @@ priv fn load_compute_jobs(portal_bin:str) -> Vec<ComputeJob> needs {std.sys.Proc
     let out=Vec.new<ComputeJob>()
     for r in portal_kv_ls(portal_bin,"compute/job/") {
         let (_,v)=r
-        let parsed:std.Option<ComputeJob>=try {std.Option.Some(std.json.decode<ComputeJob>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_job_hex(v) {
             .Some(j)=>out.push(j),
             .None=>{}
         }
@@ -158,10 +152,7 @@ priv fn load_all_shards(portal_bin:str) -> Vec<ComputeShard> needs {std.sys.Proc
     let out=Vec.new<ComputeShard>()
     for r in portal_kv_ls(portal_bin,"compute/shard/") {
         let (_,v)=r
-        let parsed:std.Option<ComputeShard>=try {std.Option.Some(std.json.decode<ComputeShard>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_shard_hex(v) {
             .Some(s)=>out.push(s),
             .None=>{}
         }
@@ -178,10 +169,7 @@ priv fn load_results_for(portal_bin:str,job_id:str) -> Vec<ComputeResult> needs 
     let out=Vec.new<ComputeResult>()
     for r in portal_kv_ls(portal_bin,prefix) {
         let (_,v)=r
-        let parsed:std.Option<ComputeResult>=try {std.Option.Some(std.json.decode<ComputeResult>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_result_hex(v) {
             .Some(res)=>out.push(res),
             .None=>{}
         }
@@ -198,7 +186,6 @@ priv fn execute_shard(portal_bin:str,host:str,shard:ComputeShard) -> ComputeResu
     let elapsed_ms=if elapsed_ns<1000000 {1} else {elapsed_ns/1000000}
     let ops_per_sec=if elapsed_ms>0 {out.count*1000/elapsed_ms} else {out.count}
     let res=ComputeResult {
-        schema:RES_SCHEMA,
         job_id:shard.job_id.clone(),
         idx:shard.idx,
         node:host.clone(),
@@ -211,6 +198,6 @@ priv fn execute_shard(portal_bin:str,host:str,shard:ComputeShard) -> ComputeResu
         ops_per_sec,
         completed_at:unix_now()
     }
-    let _=portal_kv_put(portal_bin,"compute/res/${shard.job_id}/${shard.idx}",std.json.encode(res))
+    let _=portal_kv_put(portal_bin,"compute/res/${shard.job_id}/${shard.idx}",encode_result_hex(res))
     res
 }

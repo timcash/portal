@@ -55,23 +55,75 @@ priv fn open_input(ev:u64,ctx:u64) needs {Dht} fails {SyncError} {
     resume_input(pipe)?
 }
 
-@derive(std.Json)
+priv const STDIO_CALL_MAGIC:u32=0x50574331  // PWC1
+priv const STDIO_REPLY_MAGIC:u32=0x50575231 // PWR1
+priv const STDIO_STATE_MAGIC:u32=0x50575331 // PWS1
+priv const STDIO_EVENT_MAGIC:u32=0x50574531 // PWE1
+priv const STDIO_KV_MAGIC:u32=0x50574B31    // PWK1
+
 priv struct Call {id:u64,args:Vec<str>}
-@derive(std.Json)
-priv struct Reply {kind:str="reply",id:u64,ok:bool,result:str}
-@derive(std.Json)
-priv struct State {kind:str="status",connected:u64,lan:u64,host:u64,direct:u64,peers:u64,events:u64,writer:bool}
-@derive(std.Json)
-priv struct Message {kind:str="event",writer:str,topic:str,text:str,seq:u64,id:str}
-@derive(std.Json)
-priv struct KeyUpdate {kind:str="kv",writer:str,key:str,value:str,deleted:bool,id:str}
+@derive(Copy)
+priv struct State {connected:u64,lan:u64,host:u64,direct:u64,peers:u64,events:u64,writer:bool}
 priv struct Api {
-    line:std.bytes.Bytes,overflow:bool=false,cursor:u64=0,
+    line:std.bytes.Bytes,cursor:u64=0,
     latest:Map<str,u64>,values:std.BTreeMap<str,str>
 }
 
 priv fn api_new() -> Api {
     Api {line:std.bytes.Bytes.new(),latest:Map.new<str,u64>(),values:std.BTreeMap.new<str,str>()}
+}
+
+priv fn encode_call_pkt(id:u64,args:[str]) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(14+args.len()*16)
+    b.push_u32_be(STDIO_CALL_MAGIC)
+    b.push_u64_be(id)
+    b.push_u16_be(pkt_u16(args.len()))
+    for a in args {pkt_push_str16(mut b,a)}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_reply_frame(id:u64,ok:bool,result:str) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(17+result.len())
+    b.push_u32_be(STDIO_REPLY_MAGIC)
+    b.push_u64_be(id)
+    b.push_byte(if ok {1} else {0})
+    pkt_push_str32(mut b,result)
+    pkt_frame(b)
+}
+
+priv fn encode_state_frame(s:State) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(29)
+    b.push_u32_be(STDIO_STATE_MAGIC)
+    b.push_u32_be(pkt_u32(s.connected))
+    b.push_u32_be(pkt_u32(s.lan))
+    b.push_u32_be(pkt_u32(s.host))
+    b.push_u32_be(pkt_u32(s.direct))
+    b.push_u32_be(pkt_u32(s.peers))
+    b.push_u32_be(pkt_u32(s.events))
+    b.push_byte(if s.writer {1} else {0})
+    pkt_frame(b)
+}
+
+priv fn encode_event_frame(writer:str,topic:str,text:str,seq:u64,id:str) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(80+topic.len()+text.len())
+    b.push_u32_be(STDIO_EVENT_MAGIC)
+    b.push_u64_be(seq)
+    pkt_push_hex32(mut b,writer)
+    pkt_push_hex32(mut b,id)
+    pkt_push_str8(mut b,topic)
+    pkt_push_str16(mut b,text)
+    pkt_frame(b)
+}
+
+priv fn encode_kv_frame(writer:str,key:str,value:str,deleted:bool,id:str) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.with_capacity(74+key.len()+value.len())
+    b.push_u32_be(STDIO_KV_MAGIC)
+    pkt_push_hex32(mut b,writer)
+    pkt_push_hex32(mut b,id)
+    b.push_byte(if deleted {1} else {0})
+    pkt_push_str16(mut b,key)
+    pkt_push_str16(mut b,value)
+    pkt_frame(b)
 }
 
 // Only the last write per key in a transaction is visible. Remember
@@ -102,29 +154,31 @@ priv fn project(mut api:Api,room:Room,emit:bool) -> std.bytes.Bytes fails {SyncE
                 if op.deleted {let _=api.values.remove(op.key)}
                 else {api.values.insert(op.key.clone(),op.value.clone())}
                 if emit {
-                    rows.push_str(std.json.encode(KeyUpdate {writer:e.writer.clone(),key:op.key.clone(),
-                        value:op.value.clone(),deleted:op.deleted,id:e.id.clone()}))
-                    rows.push_byte(10)
+                    rows.push_bytes(encode_kv_frame(e.writer,op.key,op.value,op.deleted,e.id))
                 }
             }
         } else if emit && e.topic!="+" {
-            rows.push_str(std.json.encode(Message {writer:e.writer.clone(),topic:e.topic.clone(),
-                text:e.text.clone(),seq:e.seq,id:e.id.clone()}))
-            rows.push_byte(10)
+            rows.push_bytes(encode_event_frame(e.writer,e.topic,e.text,e.seq,e.id))
         }
     }
     api.cursor=room.events.len()
     rows
 }
 
-priv fn reply(id:u64,ok:bool,result:str) -> str {
-    let row=std.json.encode(Reply {id,ok,result:result.clone()})
-    "${row}\n"
-}
-
-priv fn request(line:[u8]) -> Call fails {SyncError} {
-    let text=std.text.from_utf8_slice(line) ?? fail SyncError {message:"Invalid UTF-8"}
-    std.json.decode<Call>(text) ?? fail SyncError {message:"Expected JSON with id and args"}
+priv fn request(payload:[u8]) -> Call fails {SyncError} {
+    if payload.len()<14 || std.bytes.load_u32_be(payload,0)!=STDIO_CALL_MAGIC {
+        fail SyncError {message:"Expected PWC1 binary call packet"}
+    }
+    let id=std.bytes.load_u64_be(payload,4)
+    let argc=std.bytes.load_u16_be(payload,12).to_u64()
+    let at:u64=14
+    let args=Vec.new<str>()
+    for _ in 0..argc {
+        let arg=pkt_read_str16(payload,mut at) ?? fail SyncError {message:"Malformed PWC1 call argument"}
+        args.push(arg)
+    }
+    if at!=payload.len() {fail SyncError {message:"Trailing bytes in PWC1 call packet"}}
+    Call {id,args}
 }
 
 // Coalesce only requests already present in a pipe read. Never wait for a
@@ -136,7 +190,7 @@ priv fn flush_writes(mut calls:Vec<Call>,mut journal:Journal,pair:[u8])
     {
         let lock=try {room_lock(100)?} catch {
             SyncError {message}=>{
-                for c in calls {std.sys.Stdio.write_out(reply(c.id,false,message))?}
+                for c in calls {std.sys.Stdio.write_out(encode_reply_frame(c.id,false,message))?}
                 calls.clear()
                 return
             },
@@ -150,9 +204,9 @@ priv fn flush_writes(mut calls:Vec<Call>,mut journal:Journal,pair:[u8])
                 let _=append_record(c.args,pair,mut journal.room)?
                 let e=journal.room.events[journal.room.events.len()-1]
                 add_record(mut delta,e)
-                reply(c.id,true,e.id)
-            } catch {SyncError {message}=>reply(c.id,false,message)}
-            answers.push_str(answer)
+                encode_reply_frame(c.id,true,e.id)
+            } catch {SyncError {message}=>encode_reply_frame(c.id,false,message)}
+            answers.push_bytes(answer)
         }
         if !delta.is_empty() {commit_delta(mut journal,delta)?}
     }
@@ -173,7 +227,7 @@ priv fn dispatch(mut calls:Vec<Call>,mut api:Api,mut journal:Journal,pair:[u8],c
     if id==0 || a.is_empty() || !local_args(a) || !(a[0]=="chat" || kv_write(a[0]) ||
         (a[0]=="core" && a[1]=="append") || reading) {
         flush_writes(mut calls,mut journal,pair)?
-        std.sys.Stdio.write_out(reply(id,false,"Use a positive id and chat, core append, put, del, batch, get, ls or range"))?
+        std.sys.Stdio.write_out(encode_reply_frame(id,false,"Use a positive id and chat, core append, put, del, batch, get, ls or range"))?
         return
     }
     if !reading {
@@ -184,7 +238,7 @@ priv fn dispatch(mut calls:Vec<Call>,mut api:Api,mut journal:Journal,pair:[u8],c
     flush_writes(mut calls,mut journal,pair)?
     if a[0]=="get" {
         try {check_key(a[1])?} catch {SyncError {message}=>{
-            std.sys.Stdio.write_out(reply(id,false,message))?
+            std.sys.Stdio.write_out(encode_reply_frame(id,false,message))?
             return
         }}
     }
@@ -192,9 +246,9 @@ priv fn dispatch(mut calls:Vec<Call>,mut api:Api,mut journal:Journal,pair:[u8],c
     let changes=project(mut api,journal.room,true)?
     if !changes.is_empty() {std.sys.Stdio.write_out(changes)?}
     let answer=if a[0]=="get" {
-        if api.values.get_view(a[1]) is .Some(value) {reply(id,true,value)} else {reply(id,false,"Key not found")}
+        if api.values.get_view(a[1]) is .Some(value) {encode_reply_frame(id,true,value)} else {encode_reply_frame(id,false,"Key not found")}
     } else {
-        try {reply(id,true,kv_scan(api.values,a)?)} catch {SyncError {message}=>reply(id,false,message)}
+        try {encode_reply_frame(id,true,kv_scan(api.values,a)?)} catch {SyncError {message}=>encode_reply_frame(id,false,message)}
     }
     std.sys.Stdio.write_out(answer)?
 }
@@ -207,23 +261,36 @@ priv fn handle_input(ctx:u64,mut api:Api,mut journal:Journal,pair:[u8])
     let bytes=Vec.filled<u8>(n,0)
     let _=Dht.read(mut bytes,ctx+DATA,n)
     put(ctx,RECEIVED,0)
+    api.line.push_bytes(bytes)
     let calls=Vec.new<Call>()
-    for b in bytes {
-        if b==10 {
-            let input=try {
-                if api.overflow {fail SyncError {message:"Request exceeds 32768 bytes"}}
-                request(api.line)?
-            } catch {SyncError {message}=>{
-                flush_writes(mut calls,mut journal,pair)?
-                std.sys.Stdio.write_out(reply(0,false,message))?
-                api.line.clear()
-                api.overflow=false
-                continue
-            }}
-            dispatch(mut calls,mut api,mut journal,pair,input)?
+    let pos:u64=0
+    while pos+4<=api.line.len() {
+        let flen=std.bytes.load_u32_be(api.line,pos).to_u64()
+        if flen==0 || flen>INPUT_LIMIT {
+            flush_writes(mut calls,mut journal,pair)?
+            std.sys.Stdio.write_out(encode_reply_frame(0,false,"Request frame exceeds 32768 bytes"))?
             api.line.clear()
-        } else if api.line.len()==INPUT_LIMIT {api.overflow=true}
-        else {api.line.push_byte(b)}
+            pos=0
+            break
+        }
+        if pos+4+flen>api.line.len() {break}
+        let body=api.line.view_of()[pos+4..pos+4+flen]
+        pos+=4+flen
+        let input=try {request(body)?} catch {SyncError {message}=>{
+            flush_writes(mut calls,mut journal,pair)?
+            std.sys.Stdio.write_out(encode_reply_frame(0,false,message))?
+            continue
+        }}
+        dispatch(mut calls,mut api,mut journal,pair,input)?
+    }
+    if pos>0 {
+        if pos>=api.line.len() {
+            api.line.clear()
+        } else {
+            let tail=std.bytes.Bytes.with_capacity(api.line.len()-pos)
+            tail.push_bytes(api.line.view_of()[pos..api.line.len()])
+            api.line=tail
+        }
     }
     flush_writes(mut calls,mut journal,pair)?
     resume_input(get(ctx,STREAM))?

@@ -64,26 +64,26 @@ try {
   const sc = run(AGENT, ['--self-check'], peerA, cleanEnv).trim();
   assert(sc.startsWith('OK portal-agent '), `unexpected self-check: ${sc}`);
 
-  const doc = JSON.parse(run(AGENT, ['doctor', '--json', '--portal', PORTAL], peerA, cleanEnv));
-  assert.equal(doc.ok, true);
-  assert.equal(doc.leaked_secret_vars.length, 0);
+  const docOut = run(AGENT, ['doctor', '--portal', PORTAL], peerA, cleanEnv);
+  assert(docOut.includes('ok=true'), docOut);
+  assert(docOut.includes('secret_leaks:   0'), docOut);
 
-  const agyDry = JSON.parse(run(AGENT, ['agy', '--prompt', 'hi', '--dry-run'], peerA, cleanEnv));
+  const agyDry = run(AGENT, ['agy', '--prompt', 'hi', '--dry-run'], peerA, cleanEnv).trim().split('\t');
   assert.deepEqual(agyDry, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-high', '--effort', 'high', '--print', 'hi']);
 
-  const claudeDry = JSON.parse(run(AGENT, ['claude', '--prompt', 'fix', '--system-prompt', 'concise', '--dry-run'], peerA, cleanEnv));
+  const claudeDry = run(AGENT, ['claude', '--prompt', 'fix', '--system-prompt', 'concise', '--dry-run'], peerA, cleanEnv).trim().split('\t');
   assert.equal(claudeDry[0], 'auth');
   assert.equal(claudeDry[2], 'anthropic');
   assert(claudeDry.includes('--append-system-prompt'));
 
-  const codexDry = JSON.parse(run(AGENT, ['codex', '--prompt', 'check', '--keys', 'openai,grok', '--dry-run'], peerA, cleanEnv));
+  const codexDry = run(AGENT, ['codex', '--prompt', 'check', '--keys', 'openai,grok', '--dry-run'], peerA, cleanEnv).trim().split('\t');
   assert.equal(codexDry[0], 'auth');
   assert.equal(codexDry[2], 'openai');
   assert.equal(codexDry[4], 'auth');
   assert.equal(codexDry[6], 'grok');
   assert.equal(codexDry[8], 'codex');
 
-  const grokDry = JSON.parse(run(AGENT, ['grok', '--prompt', 'yo', '--keys', 'none', '--dry-run'], peerA, cleanEnv));
+  const grokDry = run(AGENT, ['grok', '--prompt', 'yo', '--keys', 'none', '--dry-run'], peerA, cleanEnv).trim().split('\t');
   assert.equal(grokDry[0], 'grok');
   assert(grokDry.includes('--single'));
   console.log('PASS Act 1: self-check, doctor, and 4-provider dry-run argv verified');
@@ -107,10 +107,10 @@ try {
   run(AGENT, ['worker', '--once', '--host', 'peer-b', '--portal', PORTAL], peerB, stubEnv);
 
   const nodesOnA = waitFor(() => {
-    const arr = JSON.parse(run(AGENT, ['nodes', '--json', '--portal', PORTAL], peerA, cleanEnv));
-    return arr.find((n) => n.host === 'peer-b') ? arr : null;
+    const out = run(AGENT, ['nodes', '--portal', PORTAL], peerA, cleanEnv);
+    return out.includes('peer-b') && out.includes('agy') ? out : null;
   }, 15000, 'peer-a sees peer-b agent node advertisement');
-  assert(nodesOnA.some((n) => n.host === 'peer-b' && n.clis.includes('agy')));
+  assert(nodesOnA.includes('peer-b'));
   console.log('PASS Act 2: live 2-peer node capability advertisement replicated via Portal KV');
   passed++;
 
@@ -132,21 +132,19 @@ try {
 
   run(AGENT, ['worker', '--once', '--host', 'peer-b', '--portal', PORTAL], peerB, stubEnv);
 
-  const taskOnA = waitFor(() => {
-    const tasks = JSON.parse(run(AGENT, ['ps', '--all', '--json', '--portal', PORTAL], peerA, cleanEnv));
-    const found = tasks.find((t) => t.run_id === runId && t.status === 'completed');
-    return found || null;
+  waitFor(() => {
+    const out = run(AGENT, ['ps', '--all', '--portal', PORTAL], peerA, cleanEnv);
+    return out.includes(runId) && out.includes('completed') ? out : null;
   }, 15000, 'peer-a receives completed task result from peer-b');
-
-  assert.equal(taskOnA.node, 'peer-b');
-  assert.equal(taskOnA.exit_code, 0);
-  assert(taskOnA.recent_output.some((l) => l.includes('STUB_AGY_OK')));
 
   const injOut = run(AGENT, ['inject', runId, '--message', 'great job peer-b', '--portal', PORTAL], peerA, cleanEnv).trim();
   assert(injOut.includes(`INJECTED run_id=${runId}`));
 
-  const inspected = JSON.parse(run(AGENT, ['inspect', runId, '--json', '--portal', PORTAL], peerA, cleanEnv));
-  assert(inspected.injected.some((x) => x.message === 'great job peer-b'));
+  const inspected = run(AGENT, ['inspect', runId, '--portal', PORTAL], peerA, cleanEnv);
+  assert(inspected.includes('node:          peer-b'), inspected);
+  assert(inspected.includes('exit_code:     0'), inspected);
+  assert(inspected.includes('STUB_AGY_OK'), inspected);
+  assert(inspected.includes('great job peer-b'), inspected);
   console.log(`PASS Act 3: cross-peer dispatch (${runId}), execution, replication, and inject verified`);
   passed++;
 

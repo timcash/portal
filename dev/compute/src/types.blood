@@ -7,15 +7,14 @@ namespace compute
 // aggregates & verifies the signed results.
 
 priv const PLUGIN_VERSION:str="0.1.0"
-priv const NODE_SCHEMA:str="portal.compute.node.v1"
-priv const JOB_SCHEMA:str="portal.compute.job.v1"
-priv const SHARD_SCHEMA:str="portal.compute.shard.v1"
-priv const RES_SCHEMA:str="portal.compute.res.v1"
+priv const PCN1_MAGIC:u32=0x50434E31 // PCN1
+priv const PCJ1_MAGIC:u32=0x50434A31 // PCJ1
+priv const PCS1_MAGIC:u32=0x50435331 // PCS1
+priv const PCR1_MAGIC:u32=0x50435231 // PCR1
 priv const SIEVE_SEG:u64=65536
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct ComputeNode {
-    schema:str,
     host:str,
     os:str,
     arch:str,
@@ -23,9 +22,8 @@ priv struct ComputeNode {
     updated_at:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct ComputeJob {
-    schema:str,
     job_id:str,
     kind:str,
     total_start:u64,
@@ -36,9 +34,8 @@ priv struct ComputeJob {
     nodes:Vec<str>
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct ComputeShard {
-    schema:str,
     job_id:str,
     idx:u64,
     total_shards:u64,
@@ -50,9 +47,8 @@ priv struct ComputeShard {
     created_at:u64
 }
 
-@derive(std.Json,std.Eq)
+@derive(std.Eq)
 priv struct ComputeResult {
-    schema:str,
     job_id:str,
     idx:u64,
     node:str,
@@ -64,6 +60,171 @@ priv struct ComputeResult {
     elapsed_ms:u64,
     ops_per_sec:u64,
     completed_at:u64
+}
+
+priv fn c_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+priv fn c_u32(v:u64) -> u32 { if v>4294967295 {4294967295} else {v.to_u32()} }
+
+priv fn c_push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn c_read_str8(data:[u8],mut at:u64) -> std.Option<str> {
+    if at>=data.len() {return .None}
+    let n=data[at].to_u64()
+    at+=1
+    if at+n>data.len() {return .None}
+    let s=std.text.from_utf8_slice(data[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn c_to_hex(data:[u8]) -> str {
+    let out=std.bytes.Bytes.with_capacity(data.len()*2)
+    for b in data {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn c_from_hex(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn encode_node_hex(n:ComputeNode) -> str {
+    let b=std.bytes.Bytes.with_capacity(64)
+    b.push_u32_be(PCN1_MAGIC)
+    b.push_u32_be(c_u32(n.cores))
+    b.push_u64_be(n.updated_at)
+    c_push_str8(mut b,n.host)
+    c_push_str8(mut b,n.os)
+    c_push_str8(mut b,n.arch)
+    c_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_node_hex(s:str) -> std.Option<ComputeNode> {
+    let d=c_from_hex(s) ?? return .None
+    if d.len()<19 || std.bytes.load_u32_be(d,0)!=PCN1_MAGIC {return .None}
+    let cores=std.bytes.load_u32_be(d,4).to_u64()
+    let updated_at=std.bytes.load_u64_be(d,8)
+    let at:u64=16
+    let host=c_read_str8(d,mut at) ?? return .None
+    let os=c_read_str8(d,mut at) ?? return .None
+    let arch=c_read_str8(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ComputeNode {host,os,arch,cores,updated_at})
+}
+
+priv fn encode_job_hex(j:ComputeJob) -> str {
+    let b=std.bytes.Bytes.with_capacity(96+j.nodes.len()*16)
+    b.push_u32_be(PCJ1_MAGIC)
+    b.push_u64_be(j.total_start)
+    b.push_u64_be(j.total_end)
+    b.push_u32_be(c_u32(j.shards))
+    b.push_u64_be(j.created_at)
+    c_push_str8(mut b,j.job_id)
+    c_push_str8(mut b,j.kind)
+    c_push_str8(mut b,j.submitter)
+    b.push_u16_be(c_u16(j.nodes.len()))
+    for nm in j.nodes {c_push_str8(mut b,nm)}
+    c_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_job_hex(s:str) -> std.Option<ComputeJob> {
+    let d=c_from_hex(s) ?? return .None
+    if d.len()<37 || std.bytes.load_u32_be(d,0)!=PCJ1_MAGIC {return .None}
+    let total_start=std.bytes.load_u64_be(d,4)
+    let total_end=std.bytes.load_u64_be(d,12)
+    let shards=std.bytes.load_u32_be(d,20).to_u64()
+    let created_at=std.bytes.load_u64_be(d,24)
+    let at:u64=32
+    let job_id=c_read_str8(d,mut at) ?? return .None
+    let kind=c_read_str8(d,mut at) ?? return .None
+    let submitter=c_read_str8(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let nn=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    let nodes=Vec.new<str>()
+    for _ in 0..nn {
+        let nm=c_read_str8(d,mut at) ?? return .None
+        nodes.push(nm)
+    }
+    if at!=d.len() {return .None}
+    .Some(ComputeJob {job_id,kind,total_start,total_end,shards,submitter,created_at,nodes})
+}
+
+priv fn encode_shard_hex(sh:ComputeShard) -> str {
+    let b=std.bytes.Bytes.with_capacity(96)
+    b.push_u32_be(PCS1_MAGIC)
+    b.push_u32_be(c_u32(sh.idx))
+    b.push_u32_be(c_u32(sh.total_shards))
+    b.push_u64_be(sh.start)
+    b.push_u64_be(sh.end)
+    b.push_u64_be(sh.seed)
+    b.push_u64_be(sh.created_at)
+    c_push_str8(mut b,sh.job_id)
+    c_push_str8(mut b,sh.target_node)
+    c_push_str8(mut b,sh.kind)
+    c_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_shard_hex(s:str) -> std.Option<ComputeShard> {
+    let d=c_from_hex(s) ?? return .None
+    if d.len()<47 || std.bytes.load_u32_be(d,0)!=PCS1_MAGIC {return .None}
+    let idx=std.bytes.load_u32_be(d,4).to_u64()
+    let total_shards=std.bytes.load_u32_be(d,8).to_u64()
+    let start=std.bytes.load_u64_be(d,12)
+    let end=std.bytes.load_u64_be(d,20)
+    let seed=std.bytes.load_u64_be(d,28)
+    let created_at=std.bytes.load_u64_be(d,36)
+    let at:u64=44
+    let job_id=c_read_str8(d,mut at) ?? return .None
+    let target_node=c_read_str8(d,mut at) ?? return .None
+    let kind=c_read_str8(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ComputeShard {job_id,idx,total_shards,target_node,kind,start,end,seed,created_at})
+}
+
+priv fn encode_result_hex(r:ComputeResult) -> str {
+    let b=std.bytes.Bytes.with_capacity(112)
+    b.push_u32_be(PCR1_MAGIC)
+    b.push_u32_be(c_u32(r.idx))
+    b.push_u64_be(r.value)
+    b.push_u64_be(r.count)
+    b.push_u64_be(r.checksum)
+    b.push_u64_be(r.elapsed_ms)
+    b.push_u64_be(r.ops_per_sec)
+    b.push_u64_be(r.completed_at)
+    c_push_str8(mut b,r.job_id)
+    c_push_str8(mut b,r.node)
+    c_push_str8(mut b,r.kind)
+    c_push_str8(mut b,r.status)
+    c_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_result_hex(s:str) -> std.Option<ComputeResult> {
+    let d=c_from_hex(s) ?? return .None
+    if d.len()<60 || std.bytes.load_u32_be(d,0)!=PCR1_MAGIC {return .None}
+    let idx=std.bytes.load_u32_be(d,4).to_u64()
+    let value=std.bytes.load_u64_be(d,8)
+    let count=std.bytes.load_u64_be(d,16)
+    let checksum=std.bytes.load_u64_be(d,24)
+    let elapsed_ms=std.bytes.load_u64_be(d,32)
+    let ops_per_sec=std.bytes.load_u64_be(d,40)
+    let completed_at=std.bytes.load_u64_be(d,48)
+    let at:u64=56
+    let job_id=c_read_str8(d,mut at) ?? return .None
+    let node=c_read_str8(d,mut at) ?? return .None
+    let kind=c_read_str8(d,mut at) ?? return .None
+    let status=c_read_str8(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ComputeResult {job_id,idx,node,kind,status,value,count,checksum,elapsed_ms,ops_per_sec,completed_at})
 }
 
 @derive(Copy)

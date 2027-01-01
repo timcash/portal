@@ -6,6 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { encodePluginIndex, decodeSlotState } = require('./stdio_codec.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const PORTAL = path.join(ROOT, process.platform === 'win32' ? 'portal.exe' : 'portal');
@@ -109,7 +110,7 @@ async function main() {
         fs.writeFileSync(w2, makeWorkerScript('1.1.0', 0), { mode: 0o755 });
         fs.writeFileSync(w3, makeWorkerScript('1.2.0-broken', 200), { mode: 0o755 });
 
-        const indexPath = path.join(regDir, 'plugins-index.json');
+        const indexPath = path.join(regDir, 'plugins-index.bin');
         async function publishIndex(workerVer, workerFile, overrideMediaHash = mediaHash, overrideMediaVer = '1.0.0', sign = true) {
             const idx = {
                 version: 1,
@@ -139,7 +140,7 @@ async function main() {
                     },
                 ],
             };
-            fs.writeFileSync(indexPath, JSON.stringify(idx, null, 2) + '\n');
+            fs.writeFileSync(indexPath, encodePluginIndex(idx));
             if (sign) {
                 const signed = await runPortal(signerDir, ['plugin', 'sign', indexPath]);
                 const m = signed.match(/key=([0-9a-f]{64})/);
@@ -165,7 +166,7 @@ async function main() {
         });
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
         const { port } = server.address();
-        const indexUrl = `http://127.0.0.1:${port}/plugins-index.json`;
+        const indexUrl = `http://127.0.0.1:${port}/plugins-index.bin`;
 
         // Act 1: Init room + KV-only signed plugin config (zero plugins.json!) + install real QUIC video plugin
         await runPortal(nodeDir, ['init']);
@@ -231,9 +232,9 @@ async function main() {
         // Act 4: Publish broken v1.2.0-broken -> auto-update to slot a -> early crash -> automatic rollback to slot b (1.1.0)
         await publishIndex('1.2.0-broken', w3);
         await waitUntil('worker rolled back automatically to 1.1.0 on slot b with failed_sha256 recorded', () => {
-            const stPath = path.join(nodeDir, '.portal', 'plugins', 'worker', 'state.json');
+            const stPath = path.join(nodeDir, '.portal', 'plugins', 'worker', 'state.bin');
             if (!fs.existsSync(stPath)) return false;
-            const st = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+            const st = decodeSlotState(fs.readFileSync(stPath));
             return st.active === 'b' && st.active_version === '1.1.0' && st.pending === false && st.failed_sha256 === sha256File(w3);
         }, 15000);
 
@@ -257,7 +258,7 @@ async function main() {
         await publishIndex('1.1.0', w2, badHash, '2.0.0', true);
         const hashErr = await runPortal(nodeDir, ['plugin', 'update', 'video'], true);
         assert(hashErr.includes('SHA-256 mismatch'), `Expected SHA-256 error, got: ${hashErr}`);
-        const vidState = JSON.parse(fs.readFileSync(path.join(nodeDir, '.portal', 'plugins', 'video', 'state.json'), 'utf8'));
+        const vidState = decodeSlotState(fs.readFileSync(path.join(nodeDir, '.portal', 'plugins', 'video', 'state.bin')));
         assert.equal(vidState.active, 'a');
         assert.equal(vidState.active_version, '1.0.0');
         console.log('PASS Act 5: tampered index signature and SHA-256 mismatch rejected; active slot untouched');

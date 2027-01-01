@@ -7,6 +7,7 @@ const { createInterface } = require('node:readline')
 const { once } = require('node:events')
 const { setTimeout: sleep } = require('node:timers/promises')
 const assert = require('node:assert/strict')
+const { encodeCall, createFrameQueue } = require('../workflow/stdio_codec.cjs')
 const exe = path.resolve(process.platform === 'win32' ? 'portal.exe' : 'portal')
 const args = process.argv.slice(2)
 const live = args.includes('--live')
@@ -36,12 +37,12 @@ const timeout = setTimeout(() => { cleanup(); throw Error('storage test deadline
 
 async function write (bin, cwd, windows, limitText) {
   const p = child(bin, cwd, 'watch', '--stdio')
-  const rows = createInterface({ input: p.stdout })[Symbol.asyncIterator]()
+  const rows = createFrameQueue(p.stdout)
   async function next (kind) {
     for (;;) {
       const item = await rows.next()
       assert(!item.done, 'worker closed during ' + kind)
-      const m = JSON.parse(item.value)
+      const m = item.value
       if (m.kind === kind) return m
     }
   }
@@ -52,11 +53,11 @@ async function write (bin, cwd, windows, limitText) {
     const start = performance.now()
     while (index < before + count) {
       const end = Math.min(index + depth, before + count)
-      let chunk = ''
+      const chunks = []
       for (let id = index + 1; id <= end; id++) {
-        chunk += JSON.stringify({ id, args: ['chat', limitText || String(id).padStart(240, 'x')] }) + '\n'
+        chunks.push(encodeCall(id, ['chat', limitText || String(id).padStart(240, 'x')]))
       }
-      p.stdin.write(chunk)
+      p.stdin.write(Buffer.concat(chunks))
       while (index < end) {
         const m = await next('reply')
         assert.equal(m.id, ++index)

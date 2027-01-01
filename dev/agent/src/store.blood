@@ -135,20 +135,20 @@ priv fn ensure_agent_dirs() needs {std.sys.Fs} {
     let _=try {std.sys.Fs.make_dir_all(LOGS_DIR)?;true} catch {std.sys.IoError {..}=>false}
 }
 
-priv fn task_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.json" }
+priv fn task_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.bin" }
 priv fn log_file_path(run_id:str) -> str { "$LOGS_DIR/$run_id.log" }
-priv fn inbox_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.inbox.jsonl" }
+priv fn inbox_file_path(run_id:str) -> str { "$TASKS_DIR/$run_id.inbox.hex" }
 
 priv fn save_local_task(t:AgentTask) needs {std.sys.Fs} {
     ensure_agent_dirs()
-    let text="${std.json.encode(t)}\n"
-    let _=try {std.sys.write_text(task_file_path(t.run_id),text)?;true} catch {std.sys.IoError {..}=>false}
+    let raw=encode_task_bytes(t)
+    let _=try {std.sys.Fs.write(task_file_path(t.run_id),raw)?;true} catch {std.sys.IoError {..}=>false}
 }
 
 priv fn save_task_everywhere(portal_bin:str,t:AgentTask) needs {std.sys.Fs,std.sys.Process} {
     save_local_task(t)
     let compact=compact_task_for_kv(t)
-    let _=portal_kv_put(portal_bin,"agent/task/${t.run_id}",std.json.encode(compact))
+    let _=portal_kv_put(portal_bin,"agent/task/${t.run_id}",encode_task_hex(compact))
 }
 
 priv fn read_text_opt(path:str) -> std.Option<str> needs {std.sys.Fs} {
@@ -172,7 +172,7 @@ priv fn publish_log_line(portal_bin:str,entry:AgentLogEntry) needs {std.sys.Fs,s
     if clean.is_empty() {return}
     append_local_log(entry.run_id,entry.node,clean)
     let payload=AgentLogEntry {run_id:entry.run_id.clone(),node:entry.node.clone(),ts:entry.ts,text:clean}
-    let _=run_portal(portal_bin,["feed","append",LOG_FEED,std.json.encode(payload),"--retain","$DEFAULT_RETAIN_SEC"])
+    let _=run_portal(portal_bin,["feed","append",LOG_FEED,"--hex",encode_log_entry_hex(payload),"--retain","$DEFAULT_RETAIN_SEC"])
 }
 
 priv fn load_all_tasks(portal_bin:str) -> Vec<AgentTask> needs {std.sys.Fs,std.sys.Process} {
@@ -182,10 +182,7 @@ priv fn load_all_tasks(portal_bin:str) -> Vec<AgentTask> needs {std.sys.Fs,std.s
     let rows=portal_kv_ls(portal_bin,"agent/task/")
     for r in rows {
         let (_,v)=r
-        let parsed:std.Option<AgentTask>=try {std.Option.Some(std.json.decode<AgentTask>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_task_hex(v) {
             .Some(t)=>{by_id.insert(t.run_id.clone(),t)},
             .None=>{}
         }
@@ -194,16 +191,10 @@ priv fn load_all_tasks(portal_bin:str) -> Vec<AgentTask> needs {std.sys.Fs,std.s
     // 2. Local task records (merge newest updated_at)
     let entries=try {std.sys.Fs.list(TASKS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
     for e in entries {
-        if !e.name.ends_with(".json") {continue}
+        if !e.name.ends_with(".bin") {continue}
         let p="$TASKS_DIR/${e.name}"
-        let txt=try {std.sys.Fs.read_text(p)?} catch {
-            std.sys.IoError {..}=>continue,
-            std.Malformed {..}=>continue
-        }
-        let parsed:std.Option<AgentTask>=try {std.Option.Some(std.json.decode<AgentTask>(txt)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        let raw=try {std.sys.Fs.read(p)?} catch {std.sys.IoError {..}=>continue}
+        match decode_task_bytes(raw) {
             .Some(t)=>{
                 let keep=match by_id.lookup(t.run_id) {
                     .Some(old)=>prefer_task(t,old),
@@ -231,10 +222,7 @@ priv fn load_all_nodes(portal_bin:str) -> Vec<AgentNodeInfo> needs {std.sys.Proc
     let rows=portal_kv_ls(portal_bin,"agent/node/")
     for r in rows {
         let (_,v)=r
-        let parsed:std.Option<AgentNodeInfo>=try {std.Option.Some(std.json.decode<AgentNodeInfo>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_node_info_hex(v) {
             .Some(n)=>out.push(n),
             .None=>{}
         }
@@ -246,10 +234,10 @@ priv fn load_all_nodes(portal_bin:str) -> Vec<AgentNodeInfo> needs {std.sys.Proc
 priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
     let (clis,has_auth)=discover_clis()
     let info=AgentNodeInfo {
-        schema:NODE_SCHEMA,host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        host:host.clone(),os:host_os_label(),arch:host_arch_label(),
         clis,has_auth,updated_at:unix_now()
     }
-    let _=portal_kv_put(portal_bin,"agent/node/$host",std.json.encode(info))
+    let _=portal_kv_put(portal_bin,"agent/node/$host",encode_node_info_hex(info))
 }
 
 priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<AgentRequest> needs {std.sys.Process} {
@@ -258,10 +246,7 @@ priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<AgentRequest> need
     let rows=portal_kv_ls(portal_bin,prefix)
     for r in rows {
         let (_,v)=r
-        let parsed:std.Option<AgentRequest>=try {std.Option.Some(std.json.decode<AgentRequest>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_req_hex(v) {
             .Some(req)=>out.push(req),
             .None=>{}
         }
@@ -275,10 +260,7 @@ priv fn load_injections_for(portal_bin:str,run_id:str) -> Vec<InjectedMsg> needs
     let rows=portal_kv_ls(portal_bin,"agent/inject/$run_id/")
     for r in rows {
         let (_,v)=r
-        let parsed:std.Option<InjectedMsg>=try {std.Option.Some(std.json.decode<InjectedMsg>(v)?)} catch {
-            std.json.Bad {..}=>std.Option.None
-        }
-        match parsed {
+        match decode_injected_hex(v) {
             .Some(m)=>out.push(m),
             .None=>{}
         }
@@ -296,16 +278,13 @@ priv fn read_log_lines(portal_bin:str,run_id:str,limit:u64) -> Vec<str> needs {s
             if !l.is_empty() {out.push(l.clone())}
         }
     } else {
-        // Pull from Portal's rolling `agent_logs` feed
-        let (ok,feed_out)=run_portal(portal_bin,["feed","read",LOG_FEED,"--since","$DEFAULT_RETAIN_SEC"])
+        // Pull raw binary PAL1 packets from Portal's rolling `agent_logs` feed
+        let (ok,feed_out)=run_portal(portal_bin,["feed","read",LOG_FEED,"--since","$DEFAULT_RETAIN_SEC","--hex"])
         if ok {
             for line in split_lines(feed_out) {
                 let parts=split_char(line,9)
                 if parts.len()<4 {continue}
-                let entry_opt:std.Option<AgentLogEntry>=try {std.Option.Some(std.json.decode<AgentLogEntry>(parts[3])?)} catch {
-                    std.json.Bad {..}=>std.Option.None
-                }
-                match entry_opt {
+                match decode_log_entry_hex(parts[3]) {
                     .Some(e)=>{
                         if run_id.is_empty() || e.run_id==run_id {
                             out.push("[${e.ts} ${e.node} ${e.run_id}] ${e.text}")
@@ -343,7 +322,7 @@ priv fn execute_task_local(
     let eff_model=if spec.model.is_empty() {default_model_for_cli(cli)} else {spec.model.clone()}
     let eff_effort=if spec.effort.is_empty() {default_effort_for_cli(cli)} else {spec.effort.clone()}
     let task=AgentTask {
-        schema:TASK_SCHEMA,run_id:run_id.clone(),node:node.clone(),status:"running",
+        run_id:run_id.clone(),node:node.clone(),status:"running",
         provider:provider_for_cli(cli),cli:cli.clone(),model:eff_model,effort:eff_effort,
         keys:spec.keys.clone(),workdir:spec.workdir.clone(),prompt:spec.prompt.clone(),system_prompt:spec.system_prompt.clone(),
         started_at:started,updated_at:started,ended_at:0,exit_code:0,has_exit:false,

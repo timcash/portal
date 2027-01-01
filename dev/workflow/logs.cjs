@@ -81,12 +81,10 @@ async function main() {
         assert(!queried.includes('sk-live-9999999'), `API key leaked: ${queried}`);
         assert(!queried.includes('abc123xyz'), `Token leaked: ${queried}`);
 
-        const grepOut = await runPortal(peerA, ['logs', 'query', '--grep', 'THERMAL', '-i', '--json'], envA);
-        const rec = JSON.parse(grepOut.trim());
-        assert.equal(rec.host, 'node-b');
-        assert.equal(rec.app, 'telemetry');
-        assert.equal(rec.level, 'info');
-        assert(rec.msg.includes('44C'));
+        const grepOut = await runPortal(peerA, ['logs', 'query', '--grep', 'THERMAL', '-i'], envA);
+        assert(grepOut.includes('INFO '), grepOut);
+        assert(grepOut.includes('node-b/telemetry'), grepOut);
+        assert(grepOut.includes('44C'), grepOut);
 
         // Verify zero Autobase room event growth from emitting logs
         const eventsAfterA = await getEvents(peerA, envA);

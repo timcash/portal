@@ -1,8 +1,5 @@
 namespace lab
 
-@derive(std.Json)
-priv struct Notice { id:str,writer:str,seq:u64,topic:str,text:str }
-
 priv fn wait_mesh(c:Config,dirs:[str]) needs {std.sys.Clock,std.sys.Process} fails {Fault,std.sys.IoError} {
     let end=now()+75*NS
     while now()<end {
@@ -43,20 +40,24 @@ priv fn verify_stream(data:str,count:u64,probes:u64) fails {Fault} {
     for i in 0..count {expected.insert("burst-$i")}
     expected.insert("offline")
     for line in data.lines() {
-        let n=std.json.decode<Notice>(line) ?? fail Fault {reason:"Malformed JSON message"}
-        check(n.id.len()==64 && n.writer.len()==64 && n.seq>0 && n.topic=="messages","Invalid notification fields")?
-        check(ids.insert(n.id.clone()) && expected.remove(n.text),"Duplicate or unexpected notification")?
+        let parts=line.split("\t")
+        check(parts.len()==5,"Malformed notification line")?
+        let id=parts[0]
+        let writer=parts[1]
+        let seq=std.num.parse_u64(parts[2]) ?? fail Fault {reason:"Malformed seq in notification"}
+        let topic=parts[3]
+        let text=parts[4]
+        check(id.len()==64 && writer.len()==64 && seq>0 && topic=="messages","Invalid notification fields")?
+        check(ids.insert(id.clone()) && expected.remove(text),"Duplicate or unexpected notification")?
     }
     check(expected.is_empty(),"Missing ${expected.len()} notifications")?
 }
 
-@derive(std.Json)
-priv struct Phase { name:str, elapsed_ms:u64 }
 priv fn phase(c:Config,name:str,start:u64)
     needs {std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
-    let result=Phase {name:name.clone(),elapsed_ms:millis(start)}
-    if c.json {std.sys.Stdio.write_out("${std.json.encode(result)}\n")?}
-    else {std.sys.Stdio.write_out("$name  ${result.elapsed_ms}ms\n")?}
+    let _=c
+    let ms=millis(start)
+    std.sys.Stdio.write_out("$name  ${ms}ms\n")?
 }
 
 priv fn live(c:Config) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} fails {Fault,std.sys.IoError} {
@@ -82,7 +83,7 @@ priv fn live(c:Config) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.S
     for i in 0..probes {
         let t=now()
         let _=run(c,"a",["chat","probe-$i"])?
-        await_text("b.out","\"probe-$i\"",10)?
+        await_text("b.out","\tprobe-$i\n",10)?
         times.push(millis(t))
     }
     let latency=report(c,"live_delivery",mut times,millis(begin))?
@@ -108,19 +109,19 @@ priv fn live(c:Config) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.S
     let _=run(c,"a",["watch","start"])?
     wait_mesh(c,["a","b","c"])?
     wait_history(c,probes+4+c.count)?
-    await_text("b.out","\"offline\"",5)?
+    await_text("b.out","\toffline\n",5)?
     for d in ["a","b","c"] {
         check(run(c,d,["get","state"])?=="independent","KV mismatch on $d")?
     }
     verify_stream(read("b.out")?,c.count,probes)?
     phase(c,"recovery",recovery)?
-    std.sys.Stdio.eprintln("PASS  Offline KV, reconnect, matching histories and unique JSON events")
+    std.sys.Stdio.eprintln("PASS  Offline KV, reconnect, matching histories and unique events")
     check(c.budget==0 || latency<=c.budget,"Delivery p95 ${latency}ms exceeds ${c.budget}ms")?
 }
 
 test "subscriber checks reject malformed, missing and repeated notifications" {
     let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let one=std.json.encode(Notice {id:key.clone(),writer:key.clone(),seq:1,topic:"messages",text:"offline"})
+    let one="$key\t$key\t1\tmessages\toffline"
     verify_stream("$one\n",0,0)?
     assert (try verify_stream("$one\n$one\n",0,0)).is_err()
     assert (try verify_stream("$one\n",1,0)).is_err()

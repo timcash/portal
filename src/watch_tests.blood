@@ -43,7 +43,7 @@ test "watch: serving accepts only signed grants and never a second session for a
     }
 }
 
-test "watch: signed catch-up preserves concurrent writes, filters duplicate deliveries and streams JSON once" {
+test "watch: signed catch-up preserves concurrent writes, filters duplicate deliveries and streams events once" {
     provide {Dht,Box,std.sys.MemFs,std.sys.Clock.Fixed} {
         let a:[u8;96]=[0;96]
         let b:[u8;96]=[0;96]
@@ -74,10 +74,8 @@ test "watch: signed catch-up preserves concurrent writes, filters duplicate deli
         let result=load_room()?
         assert result.events.len()==start+2
         assert length(result,me)==1
-        let expected=std.json.encode(Notice {
-            id:tip_id(src,owner),writer:owner.clone(),seq:4,topic:"messages",text:"say \"hi\""
-        })
-        assert notices(result,start,"messages")=="${expected}\n"
+        let expected="${tip_id(src,owner)}\t$owner\t4\tmessages\tsay \"hi\"\n"
+        assert notices(result,start,"messages")==expected
         assert notices(result,result.events.len(),"notes")==""
         assert notices(result,start,"notes")!=""
         assert fresh_records(result,missing(src,Map.new<str,Tip>())?)?.is_empty()

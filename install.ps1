@@ -4,13 +4,14 @@
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64') { throw 'Portal for Windows requires an x64 PC.' }
 
-    $version = 'v0.5.1'
-    $expected = '5bd8f33b085acbe05a336e66227ee749b65773f37a7d3dac3be7f5702d9fee7c'
+    $version = 'v0.5.2'
+    $expected = '314d8a5739d577c31d4ae4a29984e605743f4eb259e3ac0dcc8d81aaf49c21de'
     $previous = @(
         '5c6e5aa1b418328fd4028b36273f8b66adf963fc6ab6e9af1e7b234a3f02f1dc'
         '4352db02c0d999732764f6564ebc6e913ba3c803e030f769d70a6106587bcdf7'
         '9ef3b3999ca80f49524287fc2940a93a7814b87bb8d07dc5c8d8ae3c318b1beb'
         'e7b7270d4a1a84b4d6750f6af76cd3adf5418d25f9b3b0b52579a22479eea8e0'
+        '4cd097a9ed217a70a718682dfe0c7c4a5035f11aee4b1706e1d97e1155274ba4'
     )
     $url = "https://github.com/timcash/portal/releases/download/$version/portal-windows-x64.zip"
     $root = if ($env:PORTAL_HOME) { $env:PORTAL_HOME } else { Join-Path $env:LOCALAPPDATA 'Programs\Portal' }

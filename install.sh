@@ -6,7 +6,7 @@ _portal_install() (
     set -eu
     fail() { printf '%s\n' "$*" >&2; exit 1; }
     exe=portal
-    version=v0.5.1
+    version=v0.5.2
     url="https://github.com/timcash/portal/releases/download/$version"
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) platform=macos-arm64 ;;
@@ -21,9 +21,9 @@ _portal_install() (
         *) fail "For development, run ./portal-dev setup in the checkout." ;;
     esac
     case "$asset" in
-        portal-linux-arm64) expected=f4857b48ab999c2f7c2ca44865d48b90e7235fb936ba39e82cbdb5286bf901fd ;;
-        portal-linux-x64) expected=771350b009a1458d722d63394cd6b30c27d6a3ddc7210aa7522e29596c65a658 ;;
-        portal-macos-arm64) expected=5af7e19b80cd1c7f254daea6ae3629e9006ef1bfbafedb032702dd5bf8e59c75 ;;
+        portal-linux-arm64) expected=5d75779bd269c8f349b5cd370ba411bae1275535839a14886d57854afd8c85f9 ;;
+        portal-linux-x64) expected=c8fdd56c19485aeb511f08d96228c0a074732b357595f3eaacb6c5f5febf12c1 ;;
+        portal-macos-arm64) expected=94c8ec0118431c8b54533f4a5cd21739174833e68f045dec5173be2c58d6de20 ;;
     esac
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/portal.XXXXXXXX") || exit 1
     trap 'rm -r "$tmp"' EXIT
@@ -56,7 +56,7 @@ _portal_install() (
         new=$(sha256 "$tmp/$exe")
         case "${old%% *}" in
             "${new%% *}") ;;
-            ee065febc098f69544a9beae6935d6d49065ad8a7b4e51c2206fa03602597699|010b8e416da46035f424ec7c2f057da2fbf64d46db3be9ee7074b21862ea6d58|2258d49a1858adb7dff012cb293e29db837c4a44688957ea8ca9f7d59623ea20|c2c385b01c1aa0c8da4bebd5a02e8bde60e0d4002486d9290de9a4aeccbac564|48bd5adf11d2861ab5525c05a19188d787a4829e2a4e2df7502fd45468dd0883|f8c623f4e31588111f5bbbe915269160176f61d4b5fca86fa57c44d859225718|0f4a450c17ec2317b30762989191ffe193376cda0b2ad42090f7e22550c79bc5|febe7d7889821dcf520ebf47202bb2cf481b1db9a84025fa0c332db9d110138b|c7fcba110916c1e0cb20c7f42833c95c9a7f37da9eadfdc8fa54fcaa1cc8ccd4|6f2c4581abd4b15de75b4244b2b293ff4b1092f54859b04846e3fd6099054cc4|6e2473bcdd6b58b7b411631b9cb71ab435d3514710e8e115d200a937659849c4) ;;
+            ee065febc098f69544a9beae6935d6d49065ad8a7b4e51c2206fa03602597699|010b8e416da46035f424ec7c2f057da2fbf64d46db3be9ee7074b21862ea6d58|2258d49a1858adb7dff012cb293e29db837c4a44688957ea8ca9f7d59623ea20|c2c385b01c1aa0c8da4bebd5a02e8bde60e0d4002486d9290de9a4aeccbac564|48bd5adf11d2861ab5525c05a19188d787a4829e2a4e2df7502fd45468dd0883|f8c623f4e31588111f5bbbe915269160176f61d4b5fca86fa57c44d859225718|0f4a450c17ec2317b30762989191ffe193376cda0b2ad42090f7e22550c79bc5|febe7d7889821dcf520ebf47202bb2cf481b1db9a84025fa0c332db9d110138b|c7fcba110916c1e0cb20c7f42833c95c9a7f37da9eadfdc8fa54fcaa1cc8ccd4|6f2c4581abd4b15de75b4244b2b293ff4b1092f54859b04846e3fd6099054cc4|6e2473bcdd6b58b7b411631b9cb71ab435d3514710e8e115d200a937659849c4|678b25525a0bcfe9bc7d774c05ec7cf4b4b04b5d4e19ff6996a39ca5e98b5a15|072af6da5482b47b79c8fcea850a4ce956306014e440e17ae8b694145600a9b8|f71d81d2f15b83c8a127822711cc4cec762f7cb181af88f9535f4ea8cb2ca9d9) ;;
             *) fail "Refusing to overwrite $dest. Choose a different PREFIX." ;;
         esac
     fi

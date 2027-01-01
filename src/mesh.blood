@@ -16,7 +16,11 @@ priv struct Neighbor {
     inbox:std.bytes.Bytes=std.bytes.Bytes.new(),outbox:std.bytes.Bytes=std.bytes.Bytes.new(),offset:u64=0,
     ack_at:u64=0,received_count:u64=0,
     sent:u64=std.u64.MAX,retry:u64=0,wait:u64=SECOND_NS,
-    deadline:u64=0,last:u64=0,active_until:u64=0
+    deadline:u64=0,last:u64=0,active_until:u64=0,
+    feed_seen:Map<str,u64>=Map.new<str,u64>(),
+    feed_last_push:u64=0,
+    feed_reply:std.bytes.Bytes=std.bytes.Bytes.new(),
+    feed_req_out:std.bytes.Bytes=std.bytes.Bytes.new()
 }
 
 priv fn initiates(owner:str,me:str,peer:str) -> bool {
@@ -133,6 +137,22 @@ priv fn watch_payload(room:Room,heads:Map<str,Tip>,intro:bool) -> std.bytes.Byte
 priv fn inbound(mut p:Neighbor,mut journal:Journal,me:str,tag:u32,b:[u8])
     needs {Box,std.sys.Fs,std.sys.Clock} fails {SyncError,std.sys.IoError} {
     if tag==PULSE && p.online && b.is_empty() {return}
+    if tag==FEED_TAIL && p.online {
+        let _=ingest_packed_feeds(journal.room,b,wall_now_sec(),mut p.feed_seen)?
+        return
+    }
+    if tag==FEED_PULL_REQ && p.online {
+        let req=decode_pull_req(b)?
+        p.feed_reply=build_pull_response(journal.room,req)?
+        return
+    }
+    if tag==FEED_PULL_RES && p.online {
+        if b.len()<8 {fail SyncError {message:"Invalid feed pull response"}}
+        let req_id=std.bytes.load_u64_be(b,0)
+        let added=ingest_packed_feeds(journal.room,b[8..b.len()],wall_now_sec(),mut p.feed_seen)?
+        write_pull_done(FeedPullStatus {id:req_id,name:"",writer:p.pk.clone(),added,done:true})
+        return
+    }
     let hello=!p.dial && !p.online
     if tag!=(if hello {INTRO} else {PATCH}) || b.len()<4 {fail SyncError {message:"Unexpected watch packet"}}
     let at=4+std.bytes.load_u32_be(b,0).to_u64()
@@ -247,9 +267,29 @@ priv fn drive(mut p:Neighbor,mut journal:Journal,me:str,now:u64)
         } else {packet(link,if intro {INTRO} else {PATCH},b)?}
         // The intro carries no records. Always send a first delta afterwards.
         if !intro {p.sent=journal.room.events.len();p.active_until=now+SECOND_NS}
+    } else if !p.feed_reply.is_empty() {
+        let reply=std.mem.replace(mut p.feed_reply,std.bytes.Bytes.new())
+        packet(link,FEED_PULL_RES,reply)?
+        p.active_until=now+SECOND_NS
+    } else if !p.feed_req_out.is_empty() {
+        let req=std.mem.replace(mut p.feed_req_out,std.bytes.Bytes.new())
+        packet(link,FEED_PULL_REQ,req)?
+        p.active_until=now+SECOND_NS
     } else {
-        if !pulse_due(p,now) {return}
-        packet(link,PULSE,[])?
+        let sent_feed=false
+        if now>=p.feed_last_push+SECOND_NS {
+            p.feed_last_push=now
+            let hot=collect_hot_feed_batch(journal.room,wall_now_sec(),mut p.feed_seen)?
+            if !hot.is_empty() {
+                packet(link,FEED_TAIL,hot)?
+                p.active_until=now+SECOND_NS
+                sent_feed=true
+            }
+        }
+        if !sent_feed {
+            if !pulse_due(p,now) {return}
+            packet(link,PULSE,[])?
+        }
     }
     p.last=now
     p.turn=false
@@ -282,6 +322,10 @@ priv fn reset_peer(mut p:Neighbor,now:u64) needs {Dht} {
     p.retry=now+p.wait
     p.wait=std.num.min(p.wait*2,15*SECOND_NS)
     p.heads=Map.new<str,Tip>()
+    p.feed_seen=Map.new<str,u64>()
+    p.feed_last_push=0
+    p.feed_reply=std.bytes.Bytes.new()
+    p.feed_req_out=std.bytes.Bytes.new()
 }
 
 priv fn tick(mut p:Neighbor,mut journal:Journal,me:str,now:u64)
@@ -330,6 +374,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
     let last=""
     let poll:u64=0
     let active_until:u64=0
+    let last_pull_id:u64=0
     while true {
         let _=Dht.run(ev,2)
         if input!=0 {
@@ -347,6 +392,21 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
         if now>=poll {
             if std.sys.Fs.exists(STOP)? {break}
             if refresh(mut journal)? {active_until=now+SECOND_NS}
+            match read_pending_pull() {
+                .Some(req)=>{
+                    if req.id!=last_pull_id {
+                        let sent_req=for i in 0..peers.len() {
+                            if peers[i].online && peers[i].pk==req.writer {
+                                peers[i].feed_req_out=encode_pull_req(req)
+                                active_until=now+SECOND_NS
+                                break true
+                            }
+                        } else {false}
+                        if sent_req {last_pull_id=req.id}
+                    }
+                },
+                .None=>{}
+            }
             poll=now+if now<active_until {10000000} else {100000000}
         }
         supervise_plugins(mut sup,now)

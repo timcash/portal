@@ -69,7 +69,7 @@ test "telemetry: Linux /proc/meminfo, /proc/net/dev, and df -Pk parsers" {
     assert disks[0].used_pct==30
 }
 
-test "telemetry: 1-hour rolling window prunes stale buckets and aggregates fleet KV" {
+test "telemetry: 1-hour rolling feed + KV hardware combine and deadband spike detection" {
     let now:u64=1800000000
     let hw=HostHardware {
         host:"build-1",os:"windows",arch:"x64",cpu_model:"AMD Ryzen 9",cpu_cores:32,mem_total_mb:65536,
@@ -79,12 +79,17 @@ test "telemetry: 1-hour rolling window prunes stale buckets and aggregates fleet
         devices:[DeviceInfo {kind:"camera",bus:"usb",id:"04b4:0498",name:"Arducam B0498"}],
         updated_at:now
     }
-    let s_old=TelemetrySample {ts:now-4000,cpu_pct:99,mem_used_mb:32000,mem_total_mb:65536,mem_pct:48,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:80,gpu_mem_used_mb:10000,gpu_mem_total_mb:32607,gpu_temp_c:70,net_rx_kbps:0,net_tx_kbps:0,usb_count:3,dev_count:5,uptime_sec:100}
-    let s1=TelemetrySample {ts:now-600,cpu_pct:10,mem_used_mb:16000,mem_total_mb:65536,mem_pct:24,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:10,gpu_mem_used_mb:2000,gpu_mem_total_mb:32607,gpu_temp_c:35,net_rx_kbps:100,net_tx_kbps:50,usb_count:3,dev_count:5,uptime_sec:200}
-    let s2=TelemetrySample {ts:now-60,cpu_pct:30,mem_used_mb:20000,mem_total_mb:65536,mem_pct:30,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:30,gpu_mem_used_mb:4000,gpu_mem_total_mb:32607,gpu_temp_c:40,net_rx_kbps:200,net_tx_kbps:100,usb_count:3,dev_count:5,uptime_sec:740}
+    let s_old=TelemetrySample {host:"build-1",ts:now-4000,cpu_pct:99,mem_used_mb:32000,mem_total_mb:65536,mem_pct:48,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:80,gpu_mem_used_mb:10000,gpu_mem_total_mb:32607,gpu_temp_c:70,net_rx_kbps:0,net_tx_kbps:0,usb_count:3,dev_count:5,uptime_sec:100}
+    let s1=TelemetrySample {host:"build-1",ts:now-600,cpu_pct:10,mem_used_mb:16000,mem_total_mb:65536,mem_pct:24,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:10,gpu_mem_used_mb:2000,gpu_mem_total_mb:32607,gpu_temp_c:35,net_rx_kbps:100,net_tx_kbps:50,usb_count:3,dev_count:5,uptime_sec:200}
+    let s2=TelemetrySample {host:"build-1",ts:now-10,cpu_pct:30,mem_used_mb:20000,mem_total_mb:65536,mem_pct:30,disk_used_gb:400,disk_total_gb:1800,disk_pct:22,gpu_pct:30,gpu_mem_used_mb:4000,gpu_mem_total_mb:32607,gpu_temp_c:40,net_rx_kbps:200,net_tx_kbps:100,usb_count:3,dev_count:5,uptime_sec:790}
 
-    let ls="telemetry/build-1/hw\t${std.json.encode(hw)}\ntelemetry/build-1/now\t${std.json.encode(s2)}\ntelemetry/build-1/h/01\t${std.json.encode(s_old)}\ntelemetry/build-1/h/10\t${std.json.encode(s1)}\ntelemetry/build-1/h/20\t${std.json.encode(s2)}\n"
-    let fleet=parse_fleet_kv(ls,now)
+    assert sample_changed_significantly(s1,s2)
+    assert !sample_changed_significantly(s1,s1)
+
+    let writer="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let kv="telemetry/build-1/hw\t${std.json.encode(hw)}\n"
+    let feed="${s_old.ts}\t$writer\t1\t${std.json.encode(s_old)}\n${s1.ts}\t$writer\t2\t${std.json.encode(s1)}\n${s2.ts}\t$writer\t3\t${std.json.encode(s2)}\n"
+    let fleet=parse_fleet_combined(kv,feed,now,3600)
     assert fleet.hosts.len()==1
     let r=fleet.hosts[0]
     assert r.host=="build-1"
@@ -94,5 +99,5 @@ test "telemetry: 1-hour rolling window prunes stale buckets and aggregates fleet
     assert r.cpu_1h.max==30
     assert r.gpu_mem_1h.min==2000
     assert r.gpu_mem_1h.max==4000
-    assert r.age_sec==60
+    assert r.age_sec==10
 }

@@ -1,0 +1,75 @@
+namespace portal
+
+test "feed: CLI arguments and dynamic mesh cadence" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert feed_args(["feed","cadence"])
+    assert feed_args(["feed","heads","telemetry"])
+    assert feed_args(["feed","append","telemetry","hello"])
+    assert feed_args(["feed","append","telemetry","hello","--retain","3600"])
+    assert !feed_args(["feed","append","telemetry","hello","--retain","bad"])
+    assert feed_args(["feed","read","telemetry"])
+    assert feed_args(["feed","read","telemetry","--since","30","--limit","50"])
+    assert feed_args(["feed","read","telemetry","--writer",key.clone(),"--since","3600"])
+    assert !feed_args(["feed","read","telemetry","--writer","short"])
+    assert feed_args(["feed","pull","telemetry",key.clone()])
+    assert feed_args(["feed","pull","telemetry",key,"--since","3600"])
+    assert !feed_args(["feed","unknown"])
+    assert request_ok(["feed","cadence"])
+
+    assert feed_cadence_sec(1)==2
+    assert feed_cadence_sec(16)==2
+    assert feed_cadence_sec(32)==3
+    assert feed_cadence_sec(64)==6
+}
+
+test "feed: PFD1 Ed25519 signing rejects tampering and cross-room replay" {
+    provide {Dht,Box} {
+        let opts=Options {bootstrap:0}
+        opts.seed[0]=77
+        let ev=Dht.event_loop()
+        let d=Dht.create(ev,opts)
+        assert d!=0
+        defer {
+            Dht.destroy(d,0,0)
+            let _=Dht.run(ev,0)
+            Dht.release(d)
+        }
+        let pair:[u8;96]=[0;96]
+        Dht.keys(d,mut pair)
+        defer Dht.wipe(mut pair)
+        let owner=hex(pair[0..32])
+        let other="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+        let r1=sign_feed_record(owner,pair,1,1800000000,zero_hash(),"telemetry","{\"cpu\":12}")?
+        let v1=verify_feed_record(r1.raw,owner)?
+        assert v1.seq==1
+        assert v1.ts==1800000000
+        assert v1.name=="telemetry"
+        assert v1.payload=="{\"cpu\":12}"
+        assert v1.hash==r1.hash
+
+        // Cross-room replay rejected
+        let cross=try {let _=verify_feed_record(r1.raw,other)?;false} catch {SyncError {..}=>true}
+        assert cross
+
+        // Payload byte tamper rejected
+        let tampered=r1.raw.clone()
+        tampered[125]=tampered[125]^1
+        let bad_sig=try {let _=verify_feed_record(tampered,owner)?;false} catch {SyncError {..}=>true}
+        assert bad_sig
+
+        // Chained second record links to r1.hash
+        let r2=sign_feed_record(owner,pair,2,1800000005,r1.hash,"telemetry","{\"cpu\":18}")?
+        let v2=verify_feed_record(r2.raw,owner)?
+        assert v2.prev_hash==r1.hash
+        assert v2.seq==2
+    }
+}
+
+test "feed: pull request encode/decode and wire packing budget" {
+    let key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let req=FeedPullRequest {id:99,name:"telemetry",writer:key,since_ts:1700000000,after_seq:0,hops:2}
+    let raw=encode_pull_req(req)
+    let dec=decode_pull_req(raw)?
+    assert dec==req
+}

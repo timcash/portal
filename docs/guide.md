@@ -381,6 +381,22 @@ portal plugin sign plugins-index.json
 
 Each plugin maintains two slots (`.portal/plugins/<name>/slots/{a,b}` plus `state.json`). Updates stage into the inactive slot, verify the optional Ed25519 index signature, SHA-256 digest and `<binary> --self-check`, then flip the active slot with `pending: true`. While `portal watch run` supervises the plugin, staying healthy promotes the new slot (`pending: false`); crashing early automatically rolls back to the previous slot and records `failed_sha256` to prevent crash loops.
 
+## Rolling sparse append-only feeds (`portal feed`)
+
+For continuous time-series streams (such as host telemetry or sensor logs) that should never bloat the permanent room journal (`.portal/cores`), each authorized writer can append to per-topic rolling signed feeds (`.portal/feeds/<name>/<writer>/<chunk>.fseg`):
+
+```sh
+portal feed append telemetry '{"cpu":12}' --retain 3600
+portal feed read telemetry --since 30
+portal feed heads telemetry
+portal feed cadence
+portal feed pull telemetry WRITER_KEY --since 3600
+```
+
+- Old 64-record chunks outside `--retain` (default 1 hour) are pruned locally while `seq` and `prev_hash` stay monotonic forever.
+- `portal watch` eagerly gossips only the hot 30-second tail across the Chord overlay under a dynamic mesh-wide byte budget (4 KB/s/node; cadence scales from 2 s up to 30 s with writer count).
+- Older history (e.g., the full 1-hour window) is pulled lazily on demand with `portal feed pull` without broadcasting history to the rest of the mesh.
+
 ### Metal test bench
 
 [ops/portal-metal](../ops/portal-metal) is an optional operator script for the configured Mac and Steam Deck test pair. It uses Dialtone for remote command execution and the Portal executable for all test traffic. Install the script as `~/.local/bin/portal-metal`. Each endpoint uses its own `~/.local/share/portal-metal/` directory containing the binary and local identity. On the Mac, place independently verified public keys there in `mac.pub`, `steamdeck-2.pub`, `vm-us.pub`, `vm-eu.pub` and `vm-asia.pub`. Do not copy identity files between hosts. Keep machine-specific files outside git.

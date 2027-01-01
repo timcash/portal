@@ -1,14 +1,17 @@
 namespace telemetry
 
 // Portal Telemetry Plugin (`portal-telemetry`):
-//   --self-check                        Verify collector + print host summary
-//   snapshot [--json]                   One-shot live hardware + metrics snapshot
-//   run [--interval SEC] [--host NAME] [--portal BIN]
-//                                       Daemon loop: publish metrics + 1-hour ring + hw into Portal KV
-//   fleet [--json] [--host NAME] [--history] [--portal BIN]
-//                                       Read replicated telemetry + 1-hour stats across all hosts in room
+//   Uses Portal's two data planes cleanly:
+//     1. Rolling sparse signed feed (`portal feed append telemetry --retain 3600`):
+//        time-series metrics with dynamic mesh-budgeted cadence, deadband spike
+//        acceleration, eager 30s hot replication, and lazy 1h on-demand backfill
+//        (ZERO growth to the permanent Autobase room log `.portal/cores`).
+//     2. Autobase KV (`telemetry/<host>/hw`):
+//        hardware inventory (CPU, GPUs, disks, NICs, USB & plugged-in devices),
+//        appended ONLY when hardware actually changes.
 
-priv const DEFAULT_INTERVAL_SEC:u64=30
+priv const FEED_NAME:str="telemetry"
+priv const DEFAULT_RETAIN_SEC:u64=3600
 
 priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
     if !explicit.is_empty() {return explicit.clone()}
@@ -23,29 +26,50 @@ priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Proce
     run_cmd(portal_bin,args)
 }
 
-priv fn publish_snapshot(portal_bin:str,snap:Snapshot,mut last_hw_fp:str) -> bool
+priv fn query_mesh_cadence(portal_bin:str) -> u64 needs {std.sys.Process} {
+    let (ok,out)=run_portal(portal_bin,["feed","cadence"])
+    if !ok {return 5}
+    let c=extract_after_u64(out,"cadence_sec=") ?? 5
+    if c<2 {2} else if c>30 {30} else {c}
+}
+
+priv fn publish_snapshot(portal_bin:str,snap:Snapshot,retain_sec:u64,mut last_hw_fp:str) -> bool
     needs {std.sys.Process,std.sys.Stdio} {
     let host=snap.hardware.host
-    let slot=minute_slot(snap.sample.ts)
     let sample_json=std.json.encode(snap.sample)
-    let (ok,_) = run_portal(portal_bin,[
-        "batch",
-        "put","telemetry/$host/now",sample_json.clone(),
-        "put","telemetry/$host/h/$slot",sample_json
+    // Append time-series sample to Portal's rolling/sparse feed (0 growth to Autobase KV log!).
+    let (ok,_)=run_portal(portal_bin,[
+        "feed","append",FEED_NAME,sample_json,"--retain","$retain_sec"
     ])
     if !ok {
-        std.sys.Stdio.eprintln("telemetry: failed to publish sample for $host via $portal_bin")
+        std.sys.Stdio.eprintln("telemetry: failed to append rolling feed sample for $host via $portal_bin")
         return false
     }
+    // Only write hardware inventory to durable Autobase KV when hardware actually changes.
     let fp=hardware_fingerprint(snap.hardware)
     if fp!=last_hw_fp {
         let hw_json=std.json.encode(snap.hardware)
         let (hw_ok,_)=run_portal(portal_bin,["put","telemetry/$host/hw",hw_json])
-        if hw_ok {
-            last_hw_fp=fp
-        }
+        if hw_ok {last_hw_fp=fp}
     }
     true
+}
+
+priv fn lazy_pull_all_peers(portal_bin:str,since_sec:u64) needs {std.sys.Process} {
+    let (ok_me,me_out)=run_portal(portal_bin,["id"])
+    let me=if ok_me {me_out.trim()} else {""}
+    let (ok,peers_out)=run_portal(portal_bin,["peers"])
+    if !ok {return}
+    for line in split_lines(peers_out) {
+        let cols=split_ws(line)
+        if cols.is_empty() {continue}
+        // `portal peers` prints lines like `owner <64-hex>` or `writer <64-hex>` or bare `<64-hex>`
+        for col in cols {
+            if col.len()==64 && col!=me {
+                let _=run_portal(portal_bin,["feed","pull",FEED_NAME,col.clone(),"--since","$since_sec"])
+            }
+        }
+    }
 }
 
 priv fn format_snapshot_human(snap:Snapshot) -> str {
@@ -79,14 +103,15 @@ priv fn format_snapshot_human(snap:Snapshot) -> str {
     out.to_str() ?? ""
 }
 
-priv fn parse_fleet_kv(ls_output:str,now:u64) -> FleetOutput {
+// Merge durable hardware inventory from Portal KV (`portal ls telemetry/`) with
+// time-series samples from Portal's rolling signed feed (`portal feed read telemetry`).
+priv fn parse_fleet_combined(kv_ls:str,feed_lines:str,now:u64,window_sec:u64) -> FleetOutput {
     let hosts=Vec.new<str>()
     let hw_map=Map.new<str,HostHardware>()
-    let now_map=Map.new<str,TelemetrySample>()
     let hist_map=Map.new<str,Vec<TelemetrySample>>()
 
-    for line in split_lines(ls_output) {
-        // Portal `ls` format: KEY<TAB>VALUE
+    // 1. Hardware inventory (and legacy KV fallback if present)
+    for line in split_lines(kv_ls) {
         let tab=find_substr(line,"\t",0) ?? continue
         let key=line[0..tab]
         let val=line[tab+1..line.len()]
@@ -97,31 +122,37 @@ priv fn parse_fleet_kv(ls_output:str,now:u64) -> FleetOutput {
         let hname=parts[0].clone()
         let known=for existing in hosts {if existing==hname {break true}} else {false}
         if !known {hosts.push(hname.clone())}
-        let field=parts[1]
-        if field=="hw" {
+        if parts[1]=="hw" {
             let dec=std.json.decode<HostHardware>(val) ?? continue
             hw_map.insert(hname,dec)
-        } else if field=="now" {
-            let dec=std.json.decode<TelemetrySample>(val) ?? continue
-            now_map.insert(hname,dec)
-        } else if field=="h" && parts.len()==3 {
-            let dec=std.json.decode<TelemetrySample>(val) ?? continue
-            let arr=hist_map.get(hname) ?? Vec.new<TelemetrySample>()
-            let next=Vec.new<TelemetrySample>()
-            for item in arr {next.push(clone_sample(item))}
-            next.push(dec)
-            hist_map.insert(hname,next)
         }
     }
+
+    // 2. Signed rolling feed records: `TS\tWRITER\tSEQ\tPAYLOAD`
+    for line in split_lines(feed_lines) {
+        let parts=split_char(line,9)
+        if parts.len()<4 {continue}
+        let dec=std.json.decode<TelemetrySample>(parts[3]) ?? continue
+        let hname=if !dec.host.is_empty() {dec.host.clone()} else {parts[1][0..12].clone()}
+        let known=for existing in hosts {if existing==hname {break true}} else {false}
+        if !known {hosts.push(hname.clone())}
+        let arr=hist_map.get(hname) ?? Vec.new<TelemetrySample>()
+        let next=Vec.new<TelemetrySample>()
+        for item in arr {next.push(clone_sample(item))}
+        next.push(dec)
+        hist_map.insert(hname,next)
+    }
+
     hosts.sort()
     let reports=Vec.new<HostFleetReport>()
     for hname in hosts {
         let hw=hw_map.get(hname) ?? empty_hardware(hname)
-        let latest=now_map.get(hname) ?? empty_sample()
         let raw_hist=hist_map.get(hname) ?? Vec.new<TelemetrySample>()
-        reports.push(build_host_report(hname,clone_hardware(hw),clone_sample(latest),raw_hist,now))
+        let filtered=filter_window(raw_hist,now,window_sec)
+        let latest=if !filtered.is_empty() {clone_sample(filtered[filtered.len()-1])} else {empty_sample()}
+        reports.push(build_host_report(hname,clone_hardware(hw),latest,filtered,now))
     }
-    FleetOutput {generated_at:now,window_sec:WINDOW_SECS,hosts:reports}
+    FleetOutput {generated_at:now,window_sec,hosts:reports}
 }
 
 priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) -> str {
@@ -130,7 +161,7 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
         out.push_str("No host telemetry in this Portal room yet. Enable the plugin with: portal plugin enable telemetry\n")
         return out.to_str() ?? ""
     }
-    out.push_str("PORTAL FLEET TELEMETRY (window=1h, hosts=${fleet.hosts.len()})\n")
+    out.push_str("PORTAL FLEET TELEMETRY (window=${fleet.window_sec}s, hosts=${fleet.hosts.len()})\n")
     for r in fleet.hosts {
         if !filter_host.is_empty() && r.host!=filter_host {continue}
         let s=r.latest
@@ -139,9 +170,9 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
         } else {
             "${r.hardware.gpus[0].name} ${s.gpu_pct}% ${s.gpu_mem_used_mb}/${s.gpu_mem_total_mb}MB"
         }
-        out.push_str("  ${r.host} (${r.hardware.os}/${r.hardware.arch}) age=${r.age_sec}s samples_1h=${r.samples_1h}\n")
+        out.push_str("  ${r.host} (${r.hardware.os}/${r.hardware.arch}) age=${r.age_sec}s samples=${r.samples_1h}\n")
         out.push_str("    now:  cpu=${s.cpu_pct}% mem=${s.mem_used_mb}/${s.mem_total_mb}MB(${s.mem_pct}%) disk=${s.disk_used_gb}/${s.disk_total_gb}GB(${s.disk_pct}%) net=${s.net_rx_kbps}rx/${s.net_tx_kbps}tx KB/s usb=${s.usb_count} devs=${s.dev_count}\n")
-        out.push_str("    1h:   cpu=${r.cpu_1h.min}/${r.cpu_1h.avg}/${r.cpu_1h.max}% mem=${r.mem_1h.min}/${r.mem_1h.avg}/${r.mem_1h.max}% gpu=${r.gpu_1h.min}/${r.gpu_1h.avg}/${r.gpu_1h.max}% vram=${r.gpu_mem_1h.min}/${r.gpu_mem_1h.avg}/${r.gpu_mem_1h.max}MB\n")
+        out.push_str("    win:  cpu=${r.cpu_1h.min}/${r.cpu_1h.avg}/${r.cpu_1h.max}% mem=${r.mem_1h.min}/${r.mem_1h.avg}/${r.mem_1h.max}% gpu=${r.gpu_1h.min}/${r.gpu_1h.avg}/${r.gpu_1h.max}% vram=${r.gpu_mem_1h.min}/${r.gpu_mem_1h.avg}/${r.gpu_mem_1h.max}MB\n")
         out.push_str("    gpu:  $gpu_col\n")
         if !filter_host.is_empty() || r.hardware.devices.len()<=8 {
             for dev in r.hardware.devices {
@@ -150,7 +181,7 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
             }
         }
         if show_history {
-            out.push_str("    history_1h (${r.history.len()} points):\n")
+            out.push_str("    history (${r.history.len()} points):\n")
             for p in r.history {
                 out.push_str("      ts=${p.ts} cpu=${p.cpu_pct}% mem=${p.mem_pct}% gpu=${p.gpu_pct}% vram=${p.gpu_mem_used_mb}MB net=${p.net_rx_kbps+p.net_tx_kbps}KB/s\n")
             }
@@ -160,7 +191,7 @@ priv fn format_fleet_human(fleet:FleetOutput,filter_host:str,show_history:bool) 
 }
 
 priv fn usage() -> str {
-    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry run [--interval SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--history] [--portal BIN]\n"
+    "portal-telemetry --self-check\nportal-telemetry snapshot [--json] [--host NAME]\nportal-telemetry run [--interval auto|SEC] [--retain SEC] [--host NAME] [--portal BIN]\nportal-telemetry fleet [--json] [--host NAME] [--since SEC] [--pull] [--history] [--portal BIN]\n"
 }
 
 pub fn main() -> u8 {
@@ -183,16 +214,33 @@ pub fn main() -> u8 {
 
         let json_mode=false
         let show_history=false
-        let interval:u64=DEFAULT_INTERVAL_SEC
+        let do_pull=false
+        let auto_interval=true
+        let fixed_interval:u64=5
+        let retain_sec:u64=DEFAULT_RETAIN_SEC
+        let since_sec:u64=DEFAULT_RETAIN_SEC
         let host_override=""
         let portal_override=""
         let i:u64=if a.is_empty() {0} else {1}
         while i<a.len() {
             if a[i]=="--json" {json_mode=true; i+=1}
             else if a[i]=="--history" {show_history=true; i+=1}
+            else if a[i]=="--pull" {do_pull=true; i+=1}
             else if a[i]=="--interval" && i+1<a.len() {
+                if a[i+1]=="auto" {auto_interval=true}
+                else {
+                    auto_interval=false
+                    let v=parse_u64_digits(a[i+1])
+                    fixed_interval=if v<2 {2} else {v}
+                }
+                i+=2
+            } else if a[i]=="--retain" && i+1<a.len() {
                 let v=parse_u64_digits(a[i+1])
-                interval=if v<5 {5} else {v}
+                retain_sec=if v<60 {60} else {v}
+                i+=2
+            } else if a[i]=="--since" && i+1<a.len() {
+                let v=parse_u64_digits(a[i+1])
+                since_sec=if v==0 {DEFAULT_RETAIN_SEC} else {v}
                 i+=2
             } else if a[i]=="--host" && i+1<a.len() {
                 host_override=sanitize_host(a[i+1])
@@ -220,12 +268,14 @@ pub fn main() -> u8 {
 
         if sub=="fleet" {
             let pbin=find_portal_bin(portal_override)
-            let (ok,ls_out)=run_portal(pbin,["ls","telemetry/"])
-            if !ok {
-                std.sys.Stdio.eprintln("Failed to query Portal KV via $pbin ls telemetry/ (run inside a Portal room directory)")
+            if do_pull {lazy_pull_all_peers(pbin,since_sec)}
+            let (ok_kv,kv_out)=run_portal(pbin,["ls","telemetry/"])
+            let (ok_fd,feed_out)=run_portal(pbin,["feed","read",FEED_NAME,"--since","$since_sec"])
+            if !ok_kv && !ok_fd {
+                std.sys.Stdio.eprintln("Failed to query Portal room via $pbin (run inside a Portal room directory)")
                 return 2
             }
-            let fleet=parse_fleet_kv(ls_out,unix_now())
+            let fleet=parse_fleet_combined(kv_out,feed_out,unix_now(),since_sec)
             if json_mode {
                 std.sys.Stdio.write_out("${std.json.encode(fleet)}\n") ?? return 8
             } else {
@@ -239,11 +289,27 @@ pub fn main() -> u8 {
             let host=if host_override.is_empty() {detect_hostname()} else {host_override}
             let state=sampler_new()
             let last_hw_fp=""
+            let last_sample=empty_sample()
+            let last_pub:u64=0
+            let idle_streak:u64=0
             while true {
+                let base_cadence=if auto_interval {query_mesh_cadence(pbin)} else {fixed_interval}
                 let now=unix_now()
                 let snap=collect_snapshot(host,mut state,now)
-                let _=publish_snapshot(pbin,snap,mut last_hw_fp)
-                std.time.sleep(std.time.seconds(interval.to_i64()))
+                let hw_changed=hardware_fingerprint(snap.hardware)!=last_hw_fp
+                let spike=sample_changed_significantly(last_sample,snap.sample)
+                // Dynamically relax cadence up to 3x (max 30s) when completely idle,
+                // and accelerate immediately back to base_cadence on spike or hardware change.
+                let mult=if spike || hw_changed {1} else if idle_streak>=3 {3} else if idle_streak>=1 {2} else {1}
+                let target_wait=std.num.min(base_cadence*mult,30)
+                if last_pub==0 || hw_changed || spike || (now>=last_pub && now-last_pub>=target_wait) {
+                    if publish_snapshot(pbin,snap,retain_sec,mut last_hw_fp) {
+                        last_sample=clone_sample(snap.sample)
+                        last_pub=now
+                        idle_streak=if spike || hw_changed {0} else {idle_streak+1}
+                    }
+                }
+                std.time.sleep(std.time.seconds(base_cadence.to_i64()))
             }
             return 0
         }

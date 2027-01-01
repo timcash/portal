@@ -664,6 +664,7 @@ priv fn assemble_snapshot(
     }
     cap_hardware_for_kv(mut hw)
     let sample=TelemetrySample {
+        host:ident.host.clone(),
         ts:now,
         cpu_pct:if cpu_pct>100 {100} else {cpu_pct},
         mem_used_mb,mem_total_mb,mem_pct:pct_of(mem_used_mb,mem_total_mb),

@@ -209,7 +209,7 @@ flowchart LR
 Each writer signs its own sequence of events. Peers exchange summaries, request missing records and verify signatures and dependencies before accepting them. A checkpoint lets Portal reopen a verified history without repeating every signature check. Each device keeps its own checkpoint.
 
 - **Trust.** Every writer receives the entire room history. The owner can add writers. There is no revocation yet. Identities, messages and indexes are unencrypted on disk.
-- **Limits.** Up to 16 writers, 65,536 events and 16 MiB per room. [Back up older rooms before migration](docs/guide.md#upgrading-a-room).
+- **Limits.** Up to 64 writers (full mesh up to 16, automatic $O(\log N)$ Chord overlay above 16), 65,536 events and 16 MiB per room. [Back up older rooms before migration](docs/guide.md#upgrading-a-room).
 - **Compatibility.** Portal uses HyperDHT for peer connections and its own room protocol. The [Holepunch comparison](docs/development.md#compare-portal-with-holepunch) runs a separate Bare application.
 
 ## What to try next

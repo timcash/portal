@@ -154,3 +154,66 @@ test "watch: quick reply turns expire even when idle peers exchange pulses" {
     assert !pulse_due(p,2*SECOND_NS+50000000)
     assert pulse_due(p,p.last+SECOND_NS)
 }
+
+test "watch: Chord overlay bounds outbound dials above 16 writers and stays connected without owner" {
+    provide {Dht,Box} {
+        let owner:[u8;96]=[0;96]
+        test_writer(1,mut owner)?
+        let room=empty_room(hex(owner[0..32]))
+        for i in 2..65 {
+            let k:[u8;96]=[0;96]
+            test_writer(i.to_u8(),mut k)?
+            record(mut room,owner,"+",hex(k[0..32]))?
+        }
+        assert room.writers.len()==64
+        let ring=Vec.new<str>()
+        for pk in room.writers.keys_view() {ring.push(pk.clone())}
+        ring.sort()
+        // Check outbound dial count per non-owner stays bounded (<=12) and every
+        // non-owner dials the owner.
+        let total_dials:u64=0
+        for i in 0..64 {
+            let me=ring[i]
+            let dials:u64=0
+            for j in 0..64 {
+                if i==j {continue}
+                if want_dial(room,me,ring[j]) {dials+=1}
+            }
+            if me==room.owner {assert dials==0}
+            else {
+                assert want_dial(room,me,room.owner)
+                assert dials>=1 && dials<=12
+                let deg:u64=0
+                for j in 0..64 {
+                    if i==j {continue}
+                    if want_dial(room,me,ring[j]) || want_dial(room,ring[j],me) {deg+=1}
+                }
+                assert deg>=10 && deg<=12
+                total_dials+=dials
+            }
+        }
+        // Far below full-mesh 64*63/2 = 2016 links
+        assert total_dials<500
+        // Verify undirected Chord graph remains fully connected even with owner removed
+        let visited=Vec.filled<bool>(64,false)
+        let owner_idx:u64=64
+        for i in 0..64 {if ring[i]==room.owner {owner_idx=i}}
+        let start:u64=if owner_idx==0 {1} else {0}
+        visited[start]=true
+        let queue=Vec.new<u64>()
+        queue.push(start)
+        let qh:u64=0
+        while qh<queue.len() {
+            let u=queue[qh]
+            qh+=1
+            for v in 0..64 {
+                if v==owner_idx || visited[v] {continue}
+                if want_dial(room,ring[u],ring[v]) || want_dial(room,ring[v],ring[u]) {
+                    visited[v]=true
+                    queue.push(v)
+                }
+            }
+        }
+        assert queue.len()==63
+    }
+}

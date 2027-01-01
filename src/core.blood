@@ -3,9 +3,9 @@ namespace portal
 // Each writer owns one sequence. Its first record cites its grant, later
 // records cite its previous tip. Additional parents capture observations
 // of other writers. All identifiers hash the complete signed record.
-priv const MAX_WRITERS:u64=16
+priv const MAX_WRITERS:u64=64
 priv const MAX_EVENTS:u64=65536
-priv const MAX_RECORD:u64=5000
+priv const MAX_RECORD:u64=8192
 priv const ROOM_FILE:str=".portal/cores"
 priv struct Event {
     id:str, writer:str, seq:u64, height:u64, topic:str, text:str, raw:Vec<u8>
@@ -44,7 +44,7 @@ priv fn check_entry(room:Room,pk:str,topic:str,text:str) fails {SyncError} {
     if !room.writers.contains(pk) {fail SyncError {message:"Writer not authorized. Sync with the owner to get the grant."}}
     if topic=="+" {
         if pk!=room.owner || !valid_key(text) || room.writers.contains(text) || room.writers.len()>=MAX_WRITERS {
-            fail SyncError {message:"Invalid writer grant. Only the owner can add a new key (16 writers max)."}
+            fail SyncError {message:"Invalid writer grant. Only the owner can add a new key (${MAX_WRITERS} writers max)."}
         }
         return
     }

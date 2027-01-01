@@ -140,3 +140,39 @@ test "cores: command parsing separates room exchanges, folders and topic writes"
     assert (try check_entry(room,key,"messages","")).is_err()
     assert (try check_entry(room,key,"messages","hello 🌎")).is_ok()
 }
+
+test "cores: 64 writers converge with max-size payloads and reject the 65th grant" {
+    provide {Dht,Box} {
+        let owner:[u8;96]=[0;96]
+        test_writer(1,mut owner)?
+        let room=empty_room(hex(owner[0..32]))
+        let keys=Vec.new<[u8;96]>()
+        keys.push(owner)
+        for i in 2..65 {
+            let k:[u8;96]=[0;96]
+            test_writer(i.to_u8(),mut k)?
+            record(mut room,owner,"+",hex(k[0..32]))?
+            keys.push(k)
+        }
+        assert room.writers.len()==64
+        // 65th writer must be rejected cleanly
+        let extra:[u8;96]=[0;96]
+        test_writer(65,mut extra)?
+        assert (try record(mut room,owner,"+",hex(extra[0..32]))).is_err()
+        // Every one of the 64 writers appends an entry, so all 64 tips are active
+        for i in 0..64 {
+            record(mut room,keys[i],"messages","from-$i")?
+        }
+        // Max 4096-byte payload citing all 64 writer tips must fit under MAX_RECORD
+        let big=std.bytes.Bytes.with_capacity(4096)
+        for _ in 0..4096 {big.push_byte(97)}
+        let payload=big.to_str() ?? ""
+        record(mut room,owner,"messages",payload)?
+        // A fresh replica catches up and computes the exact same view hash
+        let replica=empty_room(room.owner)
+        catch_up(mut replica,room)?
+        assert replica.writers.len()==64
+        assert replica.events.len()==room.events.len()
+        assert view_hash(replica)?==view_hash(room)?
+    }
+}

@@ -191,6 +191,11 @@ case "${1:-help}" in
         command -v node >/dev/null || fail "The fleet test requires Node.js 22+."
         blood build --release -o "$output" >&2
         exec node dev/workflow/fleet.cjs "$@" ;;
+    scale-test)
+        shift
+        command -v node >/dev/null || fail "The scale test requires Node.js 22+."
+        blood build --release -o "$output" >&2
+        exec node dev/workflow/scale.cjs "$@" ;;
     storage-test)
         shift
         command -v node >/dev/null || fail "The storage test requires Node.js 22+."
@@ -221,6 +226,7 @@ case "${1:-help}" in
        ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev workflow-test [--node NAME [--legion-main] [--require-lan] [--bin-dir DIR]] [--json]
        ./portal-dev fleet-test [--owner local|NAME] [--node NAME ...] [--legion-main] [--bin-dir DIR] [--json]
+       ./portal-dev scale-test [--writers 4..64] [--timeout SEC] [--json]
        ./portal-dev storage-test [--baseline PATH] [--single] [--limits] [--live]
        ./portal-dev compare [--messages 1..512] [--probes 1..50] [--kv-probes 1..50] [--rounds 1..10] [--only portal|portal-cli|holepunch] [--json]
                             [--node NAME --remote-dir DIR [--windows]]

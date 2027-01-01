@@ -7,6 +7,7 @@ priv const INTRO:u32=0x50574a31
 priv const PATCH:u32=0x50574431
 priv const PULSE:u32=0x50575031
 priv const WATCH_CAP:u64=FRAME_LIMIT+MAX_WRITERS*68+64
+priv const FULL_MESH_LIMIT:u64=16
 priv const SECOND_NS:u64=1000000000
 priv const REPLY_WAIT_NS:u64=15000000
 priv struct Neighbor {
@@ -22,11 +23,48 @@ priv fn initiates(owner:str,me:str,peer:str) -> bool {
     me!=owner && (peer==owner || std.text.cmp(me,peer)==.Less)
 }
 
+priv fn chord_distance(n:u64,i:u64,j:u64) -> u64 {
+    let d=if i>=j {i-j} else {j-i}
+    std.num.min(d,n-d)
+}
+
+priv fn is_chord_step(d:u64) -> bool {
+    d==1 || d==2 || d==4 || d==8 || d==16 || d==32
+}
+
+priv fn chord_neighbor(room:Room,me:str,peer:str) -> bool {
+    let n=room.writers.len()
+    if n<=FULL_MESH_LIMIT {return true}
+    let ring=Vec.new<str>()
+    for pk in room.writers.keys_view() {ring.push(pk.clone())}
+    ring.sort()
+    let mi:u64=n
+    let pi:u64=n
+    for i in 0..n {
+        if ring[i]==me {mi=i}
+        if ring[i]==peer {pi=i}
+    }
+    if mi==n || pi==n {return false}
+    is_chord_step(chord_distance(n,mi,pi))
+}
+
+// Keep full-mesh connectivity up to FULL_MESH_LIMIT writers. Above that, each
+// non-owner dials the owner to bootstrap its grant plus power-of-two Chord
+// neighbors on the sorted writer ring, then releases the bootstrap owner link
+// once Chord links are established so no single host holds O(N) connections.
+priv fn want_dial(room:Room,me:str,peer:str) -> bool {
+    if !initiates(room.owner,me,peer) {return false}
+    if peer==room.owner || room.writers.len()<=FULL_MESH_LIMIT {return true}
+    chord_neighbor(room,me,peer)
+}
+
 priv fn enroll(root:u64,room:Room,me:str,mut peers:Vec<Neighbor>) needs {Dht} fails {SyncError} {
     for pk in room.writers.keys_view() {
         if pk==me || (!room.writers.contains(me) && pk!=room.owner) {continue}
         let known=for p in peers {if p.pk==pk {break true}} else {false}
         if known {continue}
+        let dial=initiates(room.owner,me,pk)
+        if dial && !want_dial(room,me,pk) {continue}
         if peers.len()>=MAX_WRITERS-1 {fail SyncError {message:"Too many peers"}}
         let ctx=root+(peers.len()+1)*(DATA+WATCH_CAP)
         let key=std.bytes.Bytes.new()
@@ -34,7 +72,6 @@ priv fn enroll(root:u64,room:Room,me:str,mut peers:Vec<Neighbor>) needs {Dht} fa
         let _=Dht.write(ctx+PIN,key,32)
         put(ctx,CAPACITY,WATCH_CAP)
         put(ctx,NODE,get(root,NODE))
-        let dial=initiates(room.owner,me,pk)
         if !dial {
             put(ctx,SECOND,get(root,SECOND))
             put(root,SECOND,ctx)
@@ -334,6 +371,28 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
         if membership!=journal.room.writers.len() {
             enroll(root,journal.room,me,mut peers)?
             membership=journal.room.writers.len()
+        }
+        // Above FULL_MESH_LIMIT, non-Chord peers release their bootstrap link
+        // to the owner once >=2 Chord peers are online, keeping owner degree O(log N).
+        if me!=journal.room.owner && journal.room.writers.len()>FULL_MESH_LIMIT &&
+            !chord_neighbor(journal.room,me,journal.room.owner) {
+            for i in 0..peers.len() {
+                if peers[i].pk!=journal.room.owner {continue}
+                let chord_online=if peers[i].online {online-1} else {online}
+                if chord_online>=2 {
+                    peers[i].dial=false
+                    if peers[i].online && !peers[i].closing && peers[i].outbox.is_empty() &&
+                        peers[i].sent==journal.room.events.len() && get(peers[i].ctx,STREAM)!=0 {
+                        peers[i].online=false
+                        peers[i].closing=true
+                        Dht.close(get(peers[i].ctx,STREAM))
+                    }
+                } else if chord_online==0 && !peers[i].dial {
+                    peers[i].dial=true
+                    peers[i].turn=true
+                }
+                break
+            }
         }
         if input!=0 {
             let changes=project(mut api,journal.room,true)?

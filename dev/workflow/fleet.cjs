@@ -315,7 +315,7 @@ async function main () {
   const selected = opts.nodes.length ? opts.nodes : online
   check(selected.length > 0 && selected.every(n => online.includes(n)), 'One or more requested peers are offline')
   if (opts.owner !== 'local') check(selected.includes(opts.owner), 'Owner must be in the selected fleet')
-  check(selected.length + 1 <= 16, 'Portal rooms support at most 16 writers')
+  check(selected.length + 1 <= 64, 'Portal rooms support at most 64 writers')
 
   const root = mkdtempSync(join(tmpdir(), 'portal-fleet-'))
   const trialId = 'portal-fleet-' + randomBytes(6).toString('hex')

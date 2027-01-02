@@ -162,7 +162,7 @@ test "plugin: KV-only room defaults and per-host desired overrides work with zer
     assert !plugin_args(["plugin","mesh-enable","BAD_NAME"])
     assert !plugin_args(["plugin","mesh-enable","video","--host","BAD/HOST"])
 
-    provide {Dht,Box} {
+    provide {Dht,Box,std.sys.Host} {
         let opts=Options {bootstrap:0}
         opts.seed[0]=42
         let ev=Dht.event_loop()
@@ -214,5 +214,30 @@ test "plugin: KV-only room defaults and per-host desired overrides work with zer
         let (eff_b1_after,_)=load_room_plugins_config(room,"build-1")
         let b1_telem_back=for p in eff_b1_after.plugins {if p.name=="telemetry" && p.enabled {break true}} else {false}
         assert b1_telem_back
+
+        // Case 4: Supervisor caches KV config on room.events.len() and backs off failed boot installs
+        let sup=supervisor_new()
+        defer close_supervisor(move sup)
+        assert refresh_supervisor_config(mut sup,room,"build-1")
+        assert !refresh_supervisor_config(mut sup,room,"build-1")
+        assert sup.cached_used_kv
+        assert sup.cached_cfg.plugins.len()==2
+        assert sup.boot_retry_at==0
+        record_boot_install_result(mut sup,true,100*SECOND_NS)
+        assert sup.boot_retry_at==115*SECOND_NS
+        assert sup.boot_wait_ns==30*SECOND_NS
+        record_boot_install_result(mut sup,true,115*SECOND_NS)
+        assert sup.boot_retry_at==145*SECOND_NS
+        assert sup.boot_wait_ns==60*SECOND_NS
+        // A new room event invalidates the cache and resets backoff immediately
+        let _=append_record(["put","demo/ping","1"],pair,mut room)?
+        assert refresh_supervisor_config(mut sup,room,"build-1")
+        assert sup.boot_retry_at==0
+        assert sup.boot_wait_ns==PLUGIN_BOOT_BACKOFF_INIT_NS
+        // Successful install clears retry backoff
+        record_boot_install_result(mut sup,true,200*SECOND_NS)
+        assert sup.boot_retry_at>200*SECOND_NS
+        record_boot_install_result(mut sup,false,250*SECOND_NS)
+        assert sup.boot_retry_at==0
     }
 }

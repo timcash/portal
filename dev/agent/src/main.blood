@@ -383,13 +383,14 @@ priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.s
     if code==0 {0} else {1}
 }
 
-priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
-    publish_node_info(pbin,host)
+priv fn worker_tick(pbin:str,host:str,mut last_hb:u64) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    maybe_publish_node_info(pbin,host,mut last_hb)
+    let reqs=load_pending_requests(pbin,host)
+    if reqs.is_empty() {return 0}
     let tasks=load_all_tasks(pbin)
     let status_by_id=Map.new<str,str>()
     for t in tasks {status_by_id.insert(t.run_id.clone(),t.status.clone())}
 
-    let reqs=load_pending_requests(pbin,host)
     let executed:u64=0
     for req in reqs {
         if !is_supported_cli(req.cli) {continue}
@@ -427,9 +428,10 @@ priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock
     }
     let pbin=find_portal_bin(portal_override)
     let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let last_hb:u64=0
     write_stdout("portal-agent worker host=$host interval=${interval}s once=$once\n")
     while true {
-        let _=worker_tick(pbin,host)
+        let _=worker_tick(pbin,host,mut last_hb)
         if once {break}
         std.time.sleep(std.time.seconds(interval.to_i64()))
     }

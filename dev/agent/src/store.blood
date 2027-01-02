@@ -270,13 +270,19 @@ priv fn load_all_nodes(portal_bin:str) -> Vec<AgentNodeInfo> needs {std.sys.Proc
     out
 }
 
-priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
+priv const NODE_HEARTBEAT_SEC:u64=300
+
+priv fn maybe_publish_node_info(portal_bin:str,host:str,mut last_hb:u64) needs {std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let now=unix_now()
+    if last_hb!=0 && now<last_hb+NODE_HEARTBEAT_SEC {return}
     let (clis,has_auth)=discover_clis()
     let info=AgentNodeInfo {
         host:host.clone(),os:host_os_label(),arch:host_arch_label(),
-        clis,has_auth,updated_at:unix_now()
+        clis,has_auth,updated_at:now
     }
-    let _=portal_kv_put(portal_bin,"agent/node/$host",encode_node_info_hex(info))
+    if portal_kv_put(portal_bin,"agent/node/$host",encode_node_info_hex(info)) {
+        last_hb=now
+    }
 }
 
 priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<AgentRequest> needs {std.sys.Process} {

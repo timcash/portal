@@ -18,7 +18,7 @@ priv const TUI_MODE_NORMAL:u64=0
 priv const TUI_MODE_CHAT:u64=1
 priv const TUI_MODE_KV_PUT:u64=2
 
-priv const TUI_REFRESH_NS:u64=500000000
+priv const TUI_REFRESH_NS:u64=1000000000
 
 priv struct TuiPeerRow {
     key:str,
@@ -338,8 +338,54 @@ priv fn tui_list_feed_topics() -> Vec<str> needs {std.sys.Fs} {
     out
 }
 
-priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
-    let snap=tui_empty_snapshot(me)
+priv struct TuiCache {
+    journal:std.Option<Journal>,
+    events_len:u64=std.u64.MAX,
+    room_owner:str="",
+    hw_platforms:Map<str,str>,
+    hw_gpus:Map<str,str>,
+    plugin_cfg:PluginsConfig,
+    plugin_used_kv:bool=false,
+    feed_seq:Map<str,u64>,
+    feed_recs_by_key:Map<str,Vec<TuiFeedRecRow>>,
+    telem_by_key:Map<str,TuiTelemetryRow>,
+    logs_sig:str=""
+}
+
+priv fn tui_cache_new() -> TuiCache {
+    TuiCache {
+        journal:.None,
+        hw_platforms:Map.new<str,str>(),
+        hw_gpus:Map.new<str,str>(),
+        plugin_cfg:empty_plugins_config(),
+        feed_seq:Map.new<str,u64>(),
+        feed_recs_by_key:Map.new<str,Vec<TuiFeedRecRow>>(),
+        telem_by_key:Map.new<str,TuiTelemetryRow>()
+    }
+}
+
+priv fn tui_refresh_journal(mut jcache:std.Option<Journal>) needs {std.sys.Fs,Box} {
+    let taken=std.mem.replace(mut jcache,.None)
+    match move taken {
+        .Some(j)=>{
+            let ok=try {let _=refresh(mut j)?;true} catch {
+                SyncError {..}=>false,
+                std.sys.IoError {..}=>false
+            }
+            if ok {
+                jcache=.Some(move j)
+                return
+            }
+        },
+        .None=>{}
+    }
+    jcache=try {std.Option.Some(open_journal()?)} catch {
+        SyncError {..}=>std.Option.None,
+        std.sys.IoError {..}=>std.Option.None
+    }
+}
+
+priv fn tui_refresh_snapshot(mut snap:TuiSnapshot,mut cache:TuiCache) needs {Box,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} {
     snap.now_sec=wall_now_sec()
     snap.host_name=local_host_name()
 
@@ -357,127 +403,170 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
         snap.watch_lan=tui_parse_watch_field(snap.watch_raw,"lan")
         snap.watch_host=tui_parse_watch_field(snap.watch_raw,"host")
         snap.watch_direct=tui_parse_watch_field(snap.watch_raw,"direct")
+    } else {
+        snap.watch_raw="stopped"
+        snap.watch_connected=0
+        snap.watch_peers=0
+        snap.watch_lan=0
+        snap.watch_host=0
+        snap.watch_direct=0
     }
 
-    // Room snapshot (optional — works cleanly even before `portal init`)
-    let room_opt:std.Option<Room>=try {std.Option.Some(load_room()?)} catch {
-        SyncError {..}=>std.Option.None,
-        std.sys.IoError {..}=>std.Option.None
-    }
-    let hw_hosts=Map.new<str,str>()
-    let hw_platforms=Map.new<str,str>()
-    let hw_gpus=Map.new<str,str>()
-    let latest_telem=Map.new<str,TuiTelemetryRow>()
-
-    match room_opt {
-        .Some(room)=>{
+    // Room snapshot via persistent incremental journal (single stat() when unchanged)
+    tui_refresh_journal(mut cache.journal)
+    match cache.journal {
+        .Some(j)=>{
+            let room=j.room
             snap.has_room=true
-            snap.owner=room.owner.clone()
-            snap.is_writer=room.writers.contains(me)
-            snap.writers_count=room.writers.len()
-            snap.events_count=room.events.len()
-            snap.room_bytes=room.size
-            snap.cached_cursor=room.cached.cursor
-            snap.view_hash=try {view_hash(room)?} catch {SyncError {..}=>"(unavailable)"}
-            snap.feed_cadence=feed_cadence_sec(room.writers.len())
+            // Only recompute heavy room projections (view_hash, kv_index, order(room)) when events changed.
+            if room.events.len()!=cache.events_len || room.owner!=cache.room_owner {
+                cache.events_len=room.events.len()
+                cache.room_owner=room.owner.clone()
+                snap.owner=room.owner.clone()
+                snap.is_writer=room.writers.contains(snap.me)
+                snap.writers_count=room.writers.len()
+                snap.events_count=room.events.len()
+                snap.room_bytes=room.size
+                snap.cached_cursor=room.cached.cursor
+                snap.view_hash=try {view_hash(room)?} catch {SyncError {..}=>"(unavailable)"}
+                snap.feed_cadence=feed_cadence_sec(room.writers.len())
 
-            // KV rows (also ingest telemetry/<host>/hw and telemetry/<host>/now)
-            let idx_res:std.Option<std.BTreeMap<str,str>>=try {std.Option.Some(kv_index(room,"")?)} catch {SyncError {..}=>std.Option.None}
-            match idx_res {
-                .Some(idx)=>{
-                    let lo=std.Bound.Included {value:""}
-                    let hi:std.Bound<str>=std.Bound.Unbounded
-                    idx.for_each_range(lo,hi,|k:str,v:str| {
-                        snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
-                        if k.starts_with(PLUGINS_KV_DEFAULTS) {
-                            match decode_plugin_spec_hex(v) {
-                                .Some(sp)=>{
-                                    snap.desired_mesh.push(TuiDesiredRow {
-                                        target:"@default",name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
-                                    })
-                                },
-                                .None=>{}
-                            }
-                        } else if k.starts_with(PLUGINS_KV_DESIRED) {
-                            let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
-                            match decode_plugin_spec_hex(v) {
-                                .Some(sp)=>{
-                                    let target=if rest.starts_with("@") {
-                                        let slash=rest.find("/") ?? rest.len()
-                                        rest[0..slash].clone()
-                                    } else {"@all"}
-                                    snap.desired_mesh.push(TuiDesiredRow {
-                                        target,name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
-                                    })
-                                },
-                                .None=>{}
-                            }
-                        } else if k.starts_with("telemetry/") && k.ends_with("/hw") {
-                            // Binary THW1 (0x54485731): os(1) arch(1) cores(2) mem_mb(4) ts(8) host_str8 cpu_str8 ngpus [gpu_name_str8 ...]
-                            let b=std.bytes.Bytes.new()
-                            let hex_ok=try {b.push_hex_decoded(v)?;true} catch {std.Malformed {..}=>false}
-                            if hex_ok {
-                                let d=std.bytes.Bytes.into_vec(move b)
-                                if d.len()>=22 && std.bytes.load_u32_be(d,0)==0x54485731 {
-                                    let os_s=if d[4]==1 {"macos"} else if d[4]==2 {"linux"} else if d[4]==3 {"windows"} else {"?"}
-                                    let ar_s=if d[5]==1 {"arm64"} else if d[5]==2 {"x64"} else {"?"}
-                                    let at:u64=20
-                                    let hlen=d[at].to_u64(); at+=1
-                                    if at+hlen<=d.len() {
-                                        let h=std.text.from_utf8_slice(d[at..at+hlen]) ?? ""
-                                        at+=hlen
-                                        if !h.is_empty() && at<d.len() {
-                                            let clen=d[at].to_u64(); at+=1+clen
-                                            let gpu=""
-                                            if at<d.len() {
-                                                let ng=d[at].to_u64(); at+=1
-                                                if ng>0 && at<d.len() {
-                                                    let glen=d[at].to_u64(); at+=1
-                                                    if at+glen<=d.len() {gpu=std.text.from_utf8_slice(d[at..at+glen]) ?? ""}
+                snap.kvs.clear()
+                snap.desired_mesh.clear()
+                cache.hw_platforms.clear()
+                cache.hw_gpus.clear()
+                cache.plugin_cfg=empty_plugins_config()
+                cache.plugin_used_kv=false
+
+                // KV rows (also ingest telemetry/<host>/hw and plugins config in one pass)
+                let idx_res:std.Option<std.BTreeMap<str,str>>=try {std.Option.Some(kv_index(room,"")?)} catch {SyncError {..}=>std.Option.None}
+                match idx_res {
+                    .Some(idx)=>{
+                        let lo=std.Bound.Included {value:""}
+                        let hi:std.Bound<str>=std.Bound.Unbounded
+                        idx.for_each_range(lo,hi,|k:str,v:str| {
+                            snap.kvs.push(TuiKvRow {key:k.clone(),value:v.clone()})
+                            if k.starts_with(PLUGINS_KV_DEFAULTS) {
+                                match decode_plugin_spec_hex(v) {
+                                    .Some(sp)=>{
+                                        snap.desired_mesh.push(TuiDesiredRow {
+                                            target:"@default",name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
+                                        })
+                                    },
+                                    .None=>{}
+                                }
+                            } else if k.starts_with(PLUGINS_KV_DESIRED) {
+                                let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
+                                match decode_plugin_spec_hex(v) {
+                                    .Some(sp)=>{
+                                        let target=if rest.starts_with("@") {
+                                            let slash=rest.find("/") ?? rest.len()
+                                            rest[0..slash].clone()
+                                        } else {"@all"}
+                                        snap.desired_mesh.push(TuiDesiredRow {
+                                            target,name:sp.name,enabled:sp.enabled,args:std.text.join(sp.args," ")
+                                        })
+                                    },
+                                    .None=>{}
+                                }
+                            } else if k.starts_with("telemetry/") && k.ends_with("/hw") {
+                                let b=std.bytes.Bytes.new()
+                                let hex_ok=try {b.push_hex_decoded(v)?;true} catch {std.Malformed {..}=>false}
+                                if hex_ok {
+                                    let d=std.bytes.Bytes.into_vec(move b)
+                                    if d.len()>=22 && std.bytes.load_u32_be(d,0)==0x54485731 {
+                                        let os_s=if d[4]==1 {"macos"} else if d[4]==2 {"linux"} else if d[4]==3 {"windows"} else {"?"}
+                                        let ar_s=if d[5]==1 {"arm64"} else if d[5]==2 {"x64"} else {"?"}
+                                        let at:u64=20
+                                        let hlen=d[at].to_u64(); at+=1
+                                        if at+hlen<=d.len() {
+                                            let h=std.text.from_utf8_slice(d[at..at+hlen]) ?? ""
+                                            at+=hlen
+                                            if !h.is_empty() && at<d.len() {
+                                                let clen=d[at].to_u64(); at+=1+clen
+                                                let gpu=""
+                                                if at<d.len() {
+                                                    let ng=d[at].to_u64(); at+=1
+                                                    if ng>0 && at<d.len() {
+                                                        let glen=d[at].to_u64(); at+=1
+                                                        if at+glen<=d.len() {gpu=std.text.from_utf8_slice(d[at..at+glen]) ?? ""}
+                                                    }
                                                 }
+                                                cache.hw_platforms.insert(h.clone(),"$os_s/$ar_s")
+                                                cache.hw_gpus.insert(h,gpu)
                                             }
-                                            hw_platforms.insert(h.clone(),"$os_s/$ar_s")
-                                            hw_gpus.insert(h,gpu)
                                         }
                                     }
                                 }
                             }
-                        }
-                    })
-                },
-                .None=>{}
-            }
+                        })
+                        let (cfg,used_kv)=plugins_config_from_kv_index(idx,snap.host_name)
+                        cache.plugin_cfg=cfg
+                        cache.plugin_used_kv=used_kv
+                    },
+                    .None=>{}
+                }
 
-            // Peers (owner first, then sorted)
-            let keys=Vec.new<str>()
-            for pk in room.writers.keys_view() {keys.push(pk.clone())}
-            keys.sort()
-            for pk in keys {
-                if pk==room.owner {
-                    let h=hw_hosts.get(pk) ?? ""
-                    snap.peers.push(TuiPeerRow {
-                        key:pk.clone(),role:"owner",is_self:pk==me,entries:length(room,pk),host:h
-                    })
+                // Peers (owner first, then sorted)
+                snap.peers.clear()
+                let keys=Vec.new<str>()
+                for pk in room.writers.keys_view() {keys.push(pk.clone())}
+                keys.sort()
+                for pk in keys {
+                    if pk==room.owner {
+                        snap.peers.push(TuiPeerRow {
+                            key:pk.clone(),role:"owner",is_self:pk==snap.me,entries:length(room,pk),host:""
+                        })
+                    }
+                }
+                for pk in keys {
+                    if pk!=room.owner {
+                        snap.peers.push(TuiPeerRow {
+                            key:pk.clone(),role:"writer",is_self:pk==snap.me,entries:length(room,pk),host:""
+                        })
+                    }
+                }
+
+                // Chat messages
+                snap.chats.clear()
+                for i in order(room) {
+                    let e=room.events[i]
+                    if e.topic=="messages" {
+                        snap.chats.push(TuiChatRow {writer:e.writer.clone(),seq:e.seq,text:e.text.clone()})
+                    }
                 }
             }
-            for pk in keys {
-                if pk!=room.owner {
-                    let h=hw_hosts.get(pk) ?? ""
-                    snap.peers.push(TuiPeerRow {
-                        key:pk.clone(),role:"writer",is_self:pk==me,entries:length(room,pk),host:h
+
+            // Refresh plugin slot states (tiny files, instant)
+            snap.plugins.clear()
+            if cache.plugin_used_kv {
+                snap.plugin_index=if cache.plugin_cfg.index.is_empty() {""} else {"[kv] ${cache.plugin_cfg.index}"}
+                snap.plugin_signing_key=cache.plugin_cfg.signing_key.clone()
+                snap.plugin_interval=cache.plugin_cfg.check_interval_sec
+                for p in cache.plugin_cfg.plugins {
+                    let st=try {load_slot_state(p.name)?} catch {
+                        SyncError {..}=>empty_slot_state(),
+                        std.sys.IoError {..}=>empty_slot_state()
+                    }
+                    let args_str=std.text.join(p.args," ")
+                    snap.plugins.push(TuiPluginRow {
+                        name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,
+                        slot:st.active,version:st.active_version,
+                        prev_slot:st.prev_slot,prev_version:st.prev_version,
+                        pending:st.pending,failures:st.failures,args:args_str
                     })
                 }
+            } else {
+                snap.plugin_index=""
+                snap.plugin_signing_key=""
+                snap.plugin_interval=0
             }
 
-            // Chat messages
-            for i in order(room) {
-                let e=room.events[i]
-                if e.topic=="messages" {
-                    snap.chats.push(TuiChatRow {writer:e.writer.clone(),seq:e.seq,text:e.text.clone()})
-                }
-            }
-
-            // Rolling signed feeds
+            // Rolling signed feeds — only re-read & verify chunks when a writer's head seq advances!
+            snap.feed_heads.clear()
+            snap.feed_recs.clear()
+            let latest_telem=Map.new<str,TuiTelemetryRow>()
+            let logs_sig_buf=std.bytes.Bytes.new()
             let topics=tui_list_feed_topics()
             for topic in topics {
                 let ws=list_feed_writers(topic)
@@ -486,8 +575,11 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                         SyncError {..}=>std.Option.None,
                         std.sys.IoError {..}=>std.Option.None
                     }
+                    let cur_seq:u64=0
                     match h_opt {
                         .Some(h)=>{
+                            cur_seq=h.seq
+                            if topic==LOGS_FEED_NAME {logs_sig_buf.push_str("$w:${h.seq};")}
                             snap.feed_heads.push(TuiFeedHeadRow {
                                 name:h.name.clone(),writer:h.writer.clone(),
                                 seq:h.seq,min_seq:h.min_seq,last_ts:h.last_ts,retain_sec:h.retain_sec
@@ -495,37 +587,37 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                         },
                         .None=>{}
                     }
-                    let recs=try {read_writer_feed(topic,w,room.owner,0,0)?} catch {
-                        SyncError {..}=>Vec.new<FeedRecord>(),
-                        std.sys.IoError {..}=>Vec.new<FeedRecord>()
-                    }
-                    let start=if recs.len()>8 {recs.len()-8} else {0}
-                    for r_i in start..recs.len() {
-                        let r=recs[r_i]
-                        let dec=tui_decode_feed_payload(r.payload,r.payload_bytes)
-                        snap.feed_recs.push(TuiFeedRecRow {
-                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
-                            kind:dec.kind,payload:dec.summary
-                        })
-                    }
-                    if topic=="telemetry" && !recs.is_empty() {
-                        let last=recs[recs.len()-1]
-                        let pb=last.payload_bytes
-                        if pb.len()>=52 && std.bytes.load_u32_be(pb,0)==0x54533100 {
-                            let hlen=pb[19].to_u64()
-                            let host=if hlen>0 && 52+hlen==pb.len() {std.text.from_utf8_slice(pb[52..52+hlen]) ?? ""} else {""}
-                            let host_name=if host.is_empty() {tui_short_key(last.writer)} else {host}
-                            let existing_ts:u64=match latest_telem.lookup(host_name) {
-                                .Some(old)=>old.ts,
-                                .None=>0
-                            }
-                            if last.ts>=existing_ts {
-                                let plat_final=hw_platforms.get(host_name) ?? ""
-                                let gpu_final=hw_gpus.get(host_name) ?? ""
+                    let fkey="$topic/$w"
+                    let prev_seq=cache.feed_seq.get(fkey) ?? std.u64.MAX
+                    if cur_seq!=prev_seq {
+                        cache.feed_seq.insert(fkey.clone(),cur_seq)
+                        let recs=try {read_writer_feed(topic,w,room.owner,0,0)?} catch {
+                            SyncError {..}=>Vec.new<FeedRecord>(),
+                            std.sys.IoError {..}=>Vec.new<FeedRecord>()
+                        }
+                        let tail=Vec.new<TuiFeedRecRow>()
+                        let start=if recs.len()>8 {recs.len()-8} else {0}
+                        for r_i in start..recs.len() {
+                            let r=recs[r_i]
+                            let dec=tui_decode_feed_payload(r.payload,r.payload_bytes)
+                            tail.push(TuiFeedRecRow {
+                                name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
+                                kind:dec.kind,payload:dec.summary
+                            })
+                        }
+                        cache.feed_recs_by_key.insert(fkey.clone(),tail)
+                        if topic=="telemetry" && !recs.is_empty() {
+                            let last=recs[recs.len()-1]
+                            let pb=last.payload_bytes
+                            if pb.len()>=52 && std.bytes.load_u32_be(pb,0)==0x54533100 {
+                                let hlen=pb[19].to_u64()
+                                let host=if hlen>0 && 52+hlen==pb.len() {std.text.from_utf8_slice(pb[52..52+hlen]) ?? ""} else {""}
+                                let host_name=if host.is_empty() {tui_short_key(last.writer)} else {host}
+                                let plat_final=cache.hw_platforms.get(host_name) ?? ""
+                                let gpu_final=cache.hw_gpus.get(host_name) ?? ""
                                 let mem_u=std.bytes.load_u32_be(pb,20).to_u64()
                                 let mem_t=std.bytes.load_u32_be(pb,24).to_u64()
-                                let age=if snap.now_sec>=last.ts {snap.now_sec-last.ts} else {0}
-                                latest_telem.insert(host_name.clone(),TuiTelemetryRow {
+                                cache.telem_by_key.insert(fkey.clone(),TuiTelemetryRow {
                                     host:host_name,
                                     platform:plat_final,
                                     cpu_pct:pb[12].to_u64(),
@@ -537,7 +629,34 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                                     gpu_pct:pb[15].to_u64(),
                                     usb_count:pb[17].to_u64(),
                                     ts:last.ts,
-                                    age_sec:age
+                                    age_sec:0
+                                })
+                            }
+                        }
+                    }
+                    if cache.feed_recs_by_key.lookup(fkey) is .Some(cached_tail) {
+                        for r in cached_tail {
+                            snap.feed_recs.push(TuiFeedRecRow {
+                                name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
+                                kind:r.kind.clone(),payload:r.payload.clone()
+                            })
+                        }
+                    }
+                    if topic=="telemetry" {
+                        if cache.telem_by_key.lookup(fkey) is .Some(tr) {
+                            let existing_ts:u64=match latest_telem.lookup(tr.host) {
+                                .Some(old)=>old.ts,
+                                .None=>0
+                            }
+                            if tr.ts>=existing_ts {
+                                let age=if snap.now_sec>=tr.ts {snap.now_sec-tr.ts} else {0}
+                                let plat_final=cache.hw_platforms.get(tr.host) ?? tr.platform.clone()
+                                let gpu_final=cache.hw_gpus.get(tr.host) ?? tr.gpu_name.clone()
+                                latest_telem.insert(tr.host.clone(),TuiTelemetryRow {
+                                    host:tr.host.clone(),platform:plat_final,cpu_pct:tr.cpu_pct,
+                                    mem_used_mb:tr.mem_used_mb,mem_total_mb:tr.mem_total_mb,mem_pct:tr.mem_pct,
+                                    disk_pct:tr.disk_pct,gpu_name:gpu_final,gpu_pct:tr.gpu_pct,
+                                    usb_count:tr.usb_count,ts:tr.ts,age_sec:age
                                 })
                             }
                         }
@@ -549,6 +668,7 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                 else if x.seq!=y.seq {y.seq.cmp(x.seq)}
                 else {std.text.cmp(x.writer,y.writer)}
             }
+            snap.telemetry.clear()
             let thosts=Vec.new<str>()
             for k in latest_telem.keys_view() {thosts.push(k.clone())}
             thosts.sort()
@@ -556,48 +676,35 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                 if latest_telem.lookup(k) is .Some(row) {snap.telemetry.push(row)}
             }
 
-            // Built-in mesh logs (newest first, last 100 entries)
-            let lf=default_log_filter()
-            lf.limit=100
-            let lrows=try {load_mesh_logs(room,lf,snap.now_sec)?} catch {
-                SyncError {..}=>Vec.new<(str,u64,LogRecord)>(),
-                std.sys.IoError {..}=>Vec.new<(str,u64,LogRecord)>()
-            }
-            let lstart=if lrows.len()>100 {lrows.len()-100} else {0}
-            let li=lrows.len()
-            while li>lstart {
-                li-=1
-                let (_,_,lr)=lrows[li]
-                snap.logs.push(LogRecord {
-                    host:lr.host.clone(),app:lr.app.clone(),level:lr.level.clone(),
-                    ts:lr.ts,msg:lr.msg.clone()
-                })
+            // Built-in mesh logs (newest first, last 100 entries) — only reload when logs head seqs change!
+            let logs_sig=logs_sig_buf.to_str() ?? ""
+            if logs_sig!=cache.logs_sig {
+                cache.logs_sig=logs_sig
+                snap.logs.clear()
+                let lf=default_log_filter()
+                lf.limit=100
+                let lrows=try {load_mesh_logs(room,lf,snap.now_sec)?} catch {
+                    SyncError {..}=>Vec.new<(str,u64,LogRecord)>(),
+                    std.sys.IoError {..}=>Vec.new<(str,u64,LogRecord)>()
+                }
+                let lstart=if lrows.len()>100 {lrows.len()-100} else {0}
+                let li=lrows.len()
+                while li>lstart {
+                    li-=1
+                    let (_,_,lr)=lrows[li]
+                    snap.logs.push(LogRecord {
+                        host:lr.host.clone(),app:lr.app.clone(),level:lr.level.clone(),
+                        ts:lr.ts,msg:lr.msg.clone()
+                    })
+                }
             }
         },
-        .None=>{}
-    }
-
-    // Plugins config (replicated room KV: defaults + per-host desired state) + slot states
-    let (cfg,src)=load_effective_plugins_config()
-    if src!="none" {
-        snap.plugin_index=if cfg.index.is_empty() {""} else {"[$src] ${cfg.index}"}
-        snap.plugin_signing_key=cfg.signing_key.clone()
-        snap.plugin_interval=cfg.check_interval_sec
-        for p in cfg.plugins {
-            let st=try {load_slot_state(p.name)?} catch {
-                SyncError {..}=>empty_slot_state(),
-                std.sys.IoError {..}=>empty_slot_state()
-            }
-            let args_str=std.text.join(p.args," ")
-            snap.plugins.push(TuiPluginRow {
-                name:p.name.clone(),enabled:p.enabled,autoupdate:p.autoupdate,
-                slot:st.active,version:st.active_version,
-                prev_slot:st.prev_slot,prev_version:st.prev_version,
-                pending:st.pending,failures:st.failures,args:args_str
-            })
+        .None=>{
+            snap.has_room=false
+            cache.events_len=std.u64.MAX
+            cache.room_owner=""
         }
     }
-    snap
 }
 
 priv fn tui_list_len(snap:TuiSnapshot,tab:u64) -> u64 {
@@ -1572,8 +1679,10 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
     let me=hex(pair[0..32])
 
     // Single-frame mode (non-interactive snapshot)
+    let snap=tui_empty_snapshot(me)
+    let cache=tui_cache_new()
     if st.once {
-        let snap=tui_collect_snapshot(me)
+        tui_refresh_snapshot(mut snap,mut cache)
         tui_clamp_selections(mut st,snap)
         if st.tab==TUI_TAB_CHAT && !snap.chats.is_empty() {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
         let frame=tui_render_frame(st,snap)
@@ -1661,7 +1770,7 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
     tui_write_out(out_tty,wr_buf,init_seq)?
     alt_active=true
 
-    let snap=tui_collect_snapshot(me)
+    tui_refresh_snapshot(mut snap,mut cache)
     tui_clamp_selections(mut st,snap)
     if !snap.chats.is_empty() {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
     let last_refresh=std.sys.Clock.now()
@@ -1671,7 +1780,7 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
         let now=std.sys.Clock.now()
         if now>=last_refresh+TUI_REFRESH_NS {
             let prev_chats=snap.chats.len()
-            snap=tui_collect_snapshot(me)
+            tui_refresh_snapshot(mut snap,mut cache)
             if snap.chats.len()>prev_chats && st.sel[TUI_TAB_CHAT]+1>=prev_chats {
                 st.sel[TUI_TAB_CHAT]=snap.chats.len()-1
             }
@@ -1684,7 +1793,7 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
             tui_write_out(out_tty,wr_buf,frame)?
             st.dirty=false
         }
-        if Dht.timer_start(timer,Dht.wake_cb().raw(),150,0)!=0 {break}
+        if Dht.timer_start(timer,Dht.wake_cb().raw(),250,0)!=0 {break}
         let _=Dht.run(ev,1)
         if get(ctx,CLOSED)!=0 {break}
         let n=get(ctx,RECEIVED)
@@ -1700,7 +1809,7 @@ priv fn tui_command(a:[str]) needs {Dht,Box,std.sys.Env,std.sys.Process,std.sys.
             if !st.quit {
                 if need_refresh {
                     let prev_chats=snap.chats.len()
-                    snap=tui_collect_snapshot(me)
+                    tui_refresh_snapshot(mut snap,mut cache)
                     if snap.chats.len()>prev_chats {st.sel[TUI_TAB_CHAT]=snap.chats.len()-1}
                     tui_clamp_selections(mut st,snap)
                     last_refresh=std.sys.Clock.now()

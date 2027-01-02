@@ -110,20 +110,24 @@ priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock
     write_stdout("portal-compute worker host=$host cores=$cores interval=${interval}s once=$once\n")
     while true {
         let now=unix_now()
-        if last_hb==0 || now>=last_hb+30 {
-            let _=publish_compute_node(pbin,host,cores)
-            last_hb=now
+        if last_hb==0 || now>=last_hb+300 {
+            if publish_compute_node(pbin,host,cores) {last_hb=now}
         }
         let shards=load_all_shards(pbin)
-        let existing_res=load_results_for(pbin,"")
-        for r in existing_res {done_local.insert("${r.job_id}/${r.idx}")}
-        for sh in shards {
-            if sh.target_node!=host {continue}
-            let key="${sh.job_id}/${sh.idx}"
-            if done_local.contains(key) {continue}
-            let res=execute_shard(pbin,host,sh)
-            done_local.insert(key)
-            write_stdout("SHARD_DONE job=${res.job_id} idx=${res.idx} node=$host kind=${res.kind} value=${res.value} elapsed_ms=${res.elapsed_ms} ops_per_sec=${res.ops_per_sec}\n")
+        let has_pending=for sh in shards {
+            if sh.target_node==host && !done_local.contains("${sh.job_id}/${sh.idx}") {break true}
+        } else {false}
+        if has_pending {
+            let existing_res=load_results_for(pbin,"")
+            for r in existing_res {done_local.insert("${r.job_id}/${r.idx}")}
+            for sh in shards {
+                if sh.target_node!=host {continue}
+                let key="${sh.job_id}/${sh.idx}"
+                if done_local.contains(key) {continue}
+                let res=execute_shard(pbin,host,sh)
+                done_local.insert(key)
+                write_stdout("SHARD_DONE job=${res.job_id} idx=${res.idx} node=$host kind=${res.kind} value=${res.value} elapsed_ms=${res.elapsed_ms} ops_per_sec=${res.ops_per_sec}\n")
+            }
         }
         if once {break}
         std.time.sleep(std.time.seconds(interval.to_i64()))

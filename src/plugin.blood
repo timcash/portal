@@ -16,6 +16,8 @@ priv const DEFAULT_ROOM_CHECK_INTERVAL_SEC:u64=60
 priv const PLUGIN_INDEX_DOMAIN:str="portal-plugin-index-v1\n"
 priv const PLUGIN_PROMOTE_NS:u64=3*SECOND_NS
 priv const PLUGIN_SYNC_NS:u64=500000000
+priv const PLUGIN_BOOT_BACKOFF_INIT_NS:u64=15*SECOND_NS
+priv const PLUGIN_BOOT_BACKOFF_MAX_NS:u64=300*SECOND_NS
 priv const PLUGIN_CHECK_TIMEOUT_NS:u64=10*SECOND_NS
 priv const DEFAULT_CHECK_INTERVAL_SEC:u64=300
 priv const MAX_INDEX_BYTES:u64=2*1024*1024
@@ -260,11 +262,42 @@ priv struct ManagedPlugin {
 priv struct PluginSupervisor {
     managed:Vec<ManagedPlugin>,
     last_sync:u64=0,
-    last_update_check:u64=0
+    last_update_check:u64=0,
+    last_events_len:u64=std.u64.MAX,
+    cached_cfg:PluginsConfig,
+    cached_used_kv:bool=false,
+    boot_retry_at:u64=0,
+    boot_wait_ns:u64=PLUGIN_BOOT_BACKOFF_INIT_NS
 }
 
 priv fn supervisor_new() -> PluginSupervisor {
-    PluginSupervisor {managed:Vec.new<ManagedPlugin>()}
+    PluginSupervisor {
+        managed:Vec.new<ManagedPlugin>(),
+        cached_cfg:empty_plugins_config()
+    }
+}
+
+priv fn refresh_supervisor_config(mut sup:PluginSupervisor,room:Room,host:str) -> bool {
+    let n=room.events.len()
+    if n==sup.last_events_len {return false}
+    let (cfg,used_kv)=load_room_plugins_config(room,host)
+    sup.cached_cfg=cfg
+    sup.cached_used_kv=used_kv
+    sup.last_events_len=n
+    // Reset boot-install backoff whenever room events change so newly enabled plugins install immediately.
+    sup.boot_retry_at=0
+    sup.boot_wait_ns=PLUGIN_BOOT_BACKOFF_INIT_NS
+    true
+}
+
+priv fn record_boot_install_result(mut sup:PluginSupervisor,still_missing:bool,now:u64) {
+    if still_missing {
+        sup.boot_retry_at=now+sup.boot_wait_ns
+        sup.boot_wait_ns=std.num.min(sup.boot_wait_ns*2,PLUGIN_BOOT_BACKOFF_MAX_NS)
+    } else {
+        sup.boot_retry_at=0
+        sup.boot_wait_ns=PLUGIN_BOOT_BACKOFF_INIT_NS
+    }
 }
 
 priv fn empty_slot_state() -> SlotState {
@@ -700,88 +733,90 @@ priv fn seed_room_default_plugins(pair:[u8],mut room:Room) needs {Box} fails {Sy
     let _=append_record(["put","${PLUGINS_KV_DEFAULTS}telemetry",encode_plugin_spec_hex(telem)],pair,mut room)?
 }
 
+priv fn plugins_config_from_kv_index(idx:std.BTreeMap<str,str>,host:str) -> (PluginsConfig,bool) {
+    let cfg=empty_plugins_config()
+    let used_kv=false
+    if idx.get_view(PLUGINS_KV_INDEX) is .Some(raw_idx) {
+        match decode_mesh_index_hex(raw_idx) {
+            .Some(mi)=>{
+                if !mi.index.is_empty() {cfg.index=mi.index.clone()}
+                if !mi.signing_key.is_empty() {cfg.signing_key=mi.signing_key.clone()}
+                if mi.check_interval_sec>0 {cfg.check_interval_sec=mi.check_interval_sec}
+                used_kv=true
+            },
+            .None=>{}
+        }
+    }
+    // Pass 1: room default set (`plugins/defaults/<name>`)
+    let dlo=std.Bound.Included {value:PLUGINS_KV_DEFAULTS.clone()}
+    let dhi=prefix_end(PLUGINS_KV_DEFAULTS)
+    idx.for_each_range(dlo,dhi,|k:str,v:str| {
+        let name=k[PLUGINS_KV_DEFAULTS.len()..k.len()]
+        if valid_plugin_name(name) {
+            match decode_plugin_spec_hex(v) {
+                .Some(sp)=>{
+                    if sp.name==name {
+                        upsert_plugin_spec(mut cfg.plugins,sp)
+                        used_kv=true
+                    }
+                },
+                .None=>{}
+            }
+        }
+    })
+    // Pass 2: fleet-wide desired plugins (`plugins/desired/<name>`)
+    let lo=std.Bound.Included {value:PLUGINS_KV_DESIRED.clone()}
+    let hi=prefix_end(PLUGINS_KV_DESIRED)
+    idx.for_each_range(lo,hi,|k:str,v:str| {
+        let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
+        if !rest.starts_with("@") && valid_plugin_name(rest) {
+            match decode_plugin_spec_hex(v) {
+                .Some(sp)=>{
+                    if sp.name==rest {
+                        upsert_plugin_spec(mut cfg.plugins,sp)
+                        used_kv=true
+                    }
+                },
+                .None=>{}
+            }
+        }
+    })
+    // Pass 3: host-specific desired plugins (`plugins/desired/@<host>/<name>`)
+    if !host.is_empty() {
+        let host_prefix="${PLUGINS_KV_DESIRED}@$host/"
+        let hlo=std.Bound.Included {value:host_prefix.clone()}
+        let hhi=prefix_end(host_prefix)
+        idx.for_each_range(hlo,hhi,|k:str,v:str| {
+            let name=k[host_prefix.len()..k.len()]
+            if valid_plugin_name(name) {
+                match decode_plugin_spec_hex(v) {
+                    .Some(sp)=>{
+                        if sp.name==name {
+                            upsert_plugin_spec(mut cfg.plugins,sp)
+                            used_kv=true
+                        }
+                    },
+                    .None=>{}
+                }
+            }
+        })
+    }
+    (cfg,used_kv)
+}
+
 // Resolve effective plugin config purely from replicated room KV:
 //   1. `plugins/index` (index URL, Ed25519 signing key, check interval)
 //   2. `plugins/defaults/<name>` (room default set asked of every new/existing host)
 //   3. `plugins/desired/<name>` (fleet-wide desired overlay)
 //   4. `plugins/desired/@<host>/<name>` (host-specific desired state & overrides)
 priv fn load_room_plugins_config(room:Room,host:str) -> (PluginsConfig,bool) {
-    let cfg=empty_plugins_config()
     let idx_opt:std.Option<std.BTreeMap<str,str>>=try {std.Option.Some(kv_index(room,"")?)} catch {
         SyncError {..}=>std.Option.None
     }
-    let used_kv=false
     match idx_opt {
-        .Some(idx)=>{
-            if idx.get_view(PLUGINS_KV_INDEX) is .Some(raw_idx) {
-                match decode_mesh_index_hex(raw_idx) {
-                    .Some(mi)=>{
-                        if !mi.index.is_empty() {cfg.index=mi.index.clone()}
-                        if !mi.signing_key.is_empty() {cfg.signing_key=mi.signing_key.clone()}
-                        if mi.check_interval_sec>0 {cfg.check_interval_sec=mi.check_interval_sec}
-                        used_kv=true
-                    },
-                    .None=>{}
-                }
-            }
-            // Pass 1: room default set (`plugins/defaults/<name>`)
-            let dlo=std.Bound.Included {value:PLUGINS_KV_DEFAULTS.clone()}
-            let dhi=prefix_end(PLUGINS_KV_DEFAULTS)
-            idx.for_each_range(dlo,dhi,|k:str,v:str| {
-                let name=k[PLUGINS_KV_DEFAULTS.len()..k.len()]
-                if valid_plugin_name(name) {
-                    match decode_plugin_spec_hex(v) {
-                        .Some(sp)=>{
-                            if sp.name==name {
-                                upsert_plugin_spec(mut cfg.plugins,sp)
-                                used_kv=true
-                            }
-                        },
-                        .None=>{}
-                    }
-                }
-            })
-            // Pass 2: fleet-wide desired plugins (`plugins/desired/<name>`)
-            let lo=std.Bound.Included {value:PLUGINS_KV_DESIRED.clone()}
-            let hi=prefix_end(PLUGINS_KV_DESIRED)
-            idx.for_each_range(lo,hi,|k:str,v:str| {
-                let rest=k[PLUGINS_KV_DESIRED.len()..k.len()]
-                if !rest.starts_with("@") && valid_plugin_name(rest) {
-                    match decode_plugin_spec_hex(v) {
-                        .Some(sp)=>{
-                            if sp.name==rest {
-                                upsert_plugin_spec(mut cfg.plugins,sp)
-                                used_kv=true
-                            }
-                        },
-                        .None=>{}
-                    }
-                }
-            })
-            // Pass 3: host-specific desired plugins (`plugins/desired/@<host>/<name>`)
-            if !host.is_empty() {
-                let host_prefix="${PLUGINS_KV_DESIRED}@$host/"
-                let hlo=std.Bound.Included {value:host_prefix.clone()}
-                let hhi=prefix_end(host_prefix)
-                idx.for_each_range(hlo,hhi,|k:str,v:str| {
-                    let name=k[host_prefix.len()..k.len()]
-                    if valid_plugin_name(name) {
-                        match decode_plugin_spec_hex(v) {
-                            .Some(sp)=>{
-                                if sp.name==name {
-                                    upsert_plugin_spec(mut cfg.plugins,sp)
-                                    used_kv=true
-                                }
-                            },
-                            .None=>{}
-                        }
-                    }
-                })
-            }
-        },
-        .None=>{}
+        .Some(idx)=>plugins_config_from_kv_index(idx,host),
+        .None=>(empty_plugins_config(),false)
     }
-    (cfg,used_kv)
 }
 
 priv fn load_effective_plugins_config() -> (PluginsConfig,str) needs {Box,std.sys.Env,std.sys.Process,std.sys.Fs} {
@@ -1263,24 +1298,26 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,pair:[u8],host:str,
         }
     }
 
-    // 2. Build effective desired plugin set purely from replicated room KV (room defaults + per-host overrides).
-    let (cfg,used_kv)=load_room_plugins_config(room,host)
-    if !used_kv {
+    // 2. Build effective desired plugin set purely from replicated room KV (cached on room.events.len()).
+    let _=refresh_supervisor_config(mut sup,room,host)
+    if !sup.cached_used_kv {
         if !sup.managed.is_empty() {stop_all_plugins(mut sup)}
         return
     }
+    let cfg=sup.cached_cfg
 
-    // 3. Periodic A/B auto-update + first-boot install of missing enabled plugins.
+    // 3. Periodic A/B auto-update + first-boot install of missing enabled plugins (with exponential backoff on failure).
     let need_boot_install=for s in cfg.plugins {
         if !s.enabled {continue}
         let st=try {load_slot_state(s.name)?} catch {SyncError {..}=>empty_slot_state(),std.sys.IoError {..}=>empty_slot_state()}
         if st.active.is_empty() {break true}
     } else {false}
+    let due_boot=need_boot_install && now>=sup.boot_retry_at
     let due_auto=cfg.check_interval_sec>0 &&
         (sup.last_update_check==0 || now>=sup.last_update_check+cfg.check_interval_sec*SECOND_NS)
-    if !cfg.index.is_empty() && (need_boot_install || due_auto) {
+    if !cfg.index.is_empty() && (due_boot || due_auto) {
         if due_auto {sup.last_update_check=now}
-        let any_want=need_boot_install || (for s in cfg.plugins {if s.enabled && s.autoupdate {break true}} else {false})
+        let any_want=due_boot || (for s in cfg.plugins {if s.enabled && s.autoupdate {break true}} else {false})
         if any_want {
             let idx_opt:std.Option<PluginIndex>=try {std.Option.Some(fetch_verified_index(cfg)?)} catch {
                 SyncError {message}=>{std.sys.Stdio.eprintln("Plugin auto-update index check failed: $message");std.Option.None},
@@ -1308,6 +1345,14 @@ priv fn supervise_plugins(mut sup:PluginSupervisor,room:Room,pair:[u8],host:str,
                     }
                 },
                 .None=>{}
+            }
+            if need_boot_install {
+                let still_missing=for s in cfg.plugins {
+                    if !s.enabled {continue}
+                    let st=try {load_slot_state(s.name)?} catch {SyncError {..}=>empty_slot_state(),std.sys.IoError {..}=>empty_slot_state()}
+                    if st.active.is_empty() {break true}
+                } else {false}
+                record_boot_install_result(mut sup,still_missing,now)
             }
         }
     }

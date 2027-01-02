@@ -479,8 +479,10 @@ priv fn cmd_stream(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock
     run_or_dispatch(pbin,local_host,req,30,"")
 }
 
-priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
-    publish_node_info(pbin,host)
+priv fn worker_tick(pbin:str,host:str,mut last_hb:u64) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    maybe_publish_node_info(pbin,host,mut last_hb)
+    let reqs=load_pending_requests(pbin,host)
+    if reqs.is_empty() {return 0}
     let done_ids=Set.new<str>()
     for r in portal_kv_ls(pbin,"screen/res/") {
         let (_,v)=r
@@ -489,7 +491,6 @@ priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.
             .None=>{}
         }
     }
-    let reqs=load_pending_requests(pbin,host)
     let executed:u64=0
     for req in reqs {
         if done_ids.contains(req.req_id) {continue}
@@ -517,9 +518,10 @@ priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock
     }
     let pbin=find_portal_bin(portal_override)
     let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let last_hb:u64=0
     write_stdout("portal-screen worker host=$host interval=${interval}s once=$once\n")
     while true {
-        let _=worker_tick(pbin,host)
+        let _=worker_tick(pbin,host,mut last_hb)
         if once {break}
         std.time.sleep(std.time.seconds(interval.to_i64()))
     }

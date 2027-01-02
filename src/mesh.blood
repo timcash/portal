@@ -350,7 +350,7 @@ priv fn tick(mut p:Neighbor,mut journal:Journal,me:str,now:u64)
     }
 }
 
-priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
+priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64,watch_timer:u64)
     needs {Dht,Box,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio} fails {SyncError,std.sys.IoError} {
     let me=hex(pair[0..32])
     let peers=Vec.new<Neighbor>()
@@ -409,7 +409,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
                 },
                 .None=>{}
             }
-            poll=now+if now<active_until {10000000} else {100000000}
+            poll=now+if now<active_until {10000000} else {250000000}
         }
         supervise_plugins(mut sup,journal.room,pair,local_host,now)
         tick_log_queries(mut log_q,journal.room,pair,local_host,now)
@@ -418,7 +418,7 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
         let lan:u64=0
         let host:u64=0
         let direct:u64=0
-        let wake_ms:u64=if now<active_until {20} else {50}
+        let wake_ms:u64=if now<active_until {20} else if input==0 {250} else {50}
         for i in 0..peers.len() {
             if get(peers[i].ctx,RECEIVED)!=0 {poll=0}
             tick(mut peers[i],mut journal,me,now)?
@@ -475,15 +475,13 @@ priv fn mesh_loop(ev:u64,d:u64,root:u64,pair:[u8],mut journal:Journal,input:u64)
             }
             last=status
         }
-        if input==0 {Dht.sleep(if now<active_until {10} else {25})}
-        else {
-            // Network traffic and pipe input wake the reactor immediately.
-            // Give the application a short turn to piggyback its reply.
-            if Dht.timer_start(get(input,NODE),Dht.wake_cb().raw(),wake_ms,0)!=0 {
-                fail SyncError {message:"Cannot wake reactor"}
-            }
-            let _=Dht.run(ev,1)
+        // Network traffic (and pipe input in --stdio mode) wake the libuv reactor
+        // immediately via epoll/kqueue/IOCP; otherwise sleep up to wake_ms with zero busy-polling.
+        let wake_handle=if input!=0 {get(input,NODE)} else {watch_timer}
+        if Dht.timer_start(wake_handle,Dht.wake_cb().raw(),wake_ms,0)!=0 {
+            fail SyncError {message:"Cannot wake reactor"}
         }
+        let _=Dht.run(ev,1)
     }
 }
 
@@ -496,11 +494,17 @@ priv fn run_mesh(seed:[u8],mut journal:Journal,stdio:bool) needs {Dht,Box,std.sy
     if d==0 {fail SyncError {message:"Cannot initialize HyperDHT"}}
     let root=Dht.alloc(MAX_WRITERS,DATA+WATCH_CAP)
     let input=if stdio {Dht.alloc(1,DATA+CHUNK_BYTES)} else {0}
+    let watch_timer=if !stdio {Dht.alloc(1,Dht.handle_size(TIMER_HANDLE))} else {0}
+    if watch_timer!=0 && Dht.timer_init(ev,watch_timer)!=0 {
+        Dht.free(watch_timer)
+        watch_timer=0
+    }
     defer {
         if input!=0 {
             if get(input,STREAM)!=0 {Dht.close_handle(get(input,STREAM),0)}
             if get(input,NODE)!=0 {Dht.close_handle(get(input,NODE),0)}
         }
+        if watch_timer!=0 {Dht.close_handle(watch_timer,0)}
         if root!=0 {
             for i in 1..MAX_WRITERS {
                 let ctx=root+i*(DATA+WATCH_CAP)
@@ -511,15 +515,16 @@ priv fn run_mesh(seed:[u8],mut journal:Journal,stdio:bool) needs {Dht,Box,std.sy
         let _=Dht.run(ev,0)
         Dht.release(d)
         Dht.free(root)
+        if watch_timer!=0 {Dht.free(watch_timer)}
         if input!=0 {
             Dht.free(get(input,STREAM))
             Dht.free(get(input,NODE))
             Dht.free(input)
         }
     }
-    if root==0 || (stdio && input==0) {fail SyncError {message:"Cannot allocate watch buffers"}}
+    if root==0 || (stdio && input==0) || (!stdio && watch_timer==0) {fail SyncError {message:"Cannot allocate watch buffers"}}
     let pair:[u8;96]=[0;96]
     Dht.keys(d,mut pair)
     defer Dht.wipe(mut pair)
-    mesh_loop(ev,d,root,pair,mut journal,input)?
+    mesh_loop(ev,d,root,pair,mut journal,input,watch_timer)?
 }

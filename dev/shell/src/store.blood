@@ -279,16 +279,24 @@ priv fn read_scrollback_tail(name:str,limit:u64) -> str needs {std.sys.Fs} {
     std.text.join(kept,"\n")
 }
 
-priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+priv const NODE_HEARTBEAT_SEC:u64=300
+
+priv fn maybe_publish_node_info(portal_bin:str,host:str,mut last_hb:u64,mut last_sessions:u64)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
     let sessions=list_sessions()
     let alive_n:u64=0
     for s in sessions {if s.alive {alive_n+=1}}
+    let now=unix_now()
+    if last_hb!=0 && alive_n==last_sessions && now<last_hb+NODE_HEARTBEAT_SEC {return}
     let info=ShellNodeInfo {
         host:host.clone(),os:host_os_label(),arch:host_arch_label(),
         default_shell:resolve_shell_kind("auto",std.os.windows()),
-        shells:discover_shells(),active_sessions:alive_n,updated_at:unix_now()
+        shells:discover_shells(),active_sessions:alive_n,updated_at:now
     }
-    let _=portal_kv_put(portal_bin,"shell/node/$host",encode_node_info_hex(info))
+    if portal_kv_put(portal_bin,"shell/node/$host",encode_node_info_hex(info)) {
+        last_hb=now
+        last_sessions=alive_n
+    }
 }
 
 priv fn load_all_nodes(portal_bin:str) -> Vec<ShellNodeInfo> needs {std.sys.Process} {

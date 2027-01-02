@@ -223,7 +223,11 @@ priv fn has_ocr_backend() -> bool needs {std.sys.Process} {
     has_cli("tesseract")
 }
 
-priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+priv const NODE_HEARTBEAT_SEC:u64=300
+
+priv fn maybe_publish_node_info(portal_bin:str,host:str,mut last_hb:u64) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let now=unix_now()
+    if last_hb!=0 && now<last_hb+NODE_HEARTBEAT_SEC {return}
     let (_,pid_out)=run_portal(portal_bin,["id"])
     let mbin=find_media_bin()
     let has_media=(std.sys.Fs.exists(mbin) ?? false) || has_cli("portal-media")
@@ -231,9 +235,11 @@ priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Fs
     let info=ScreenNodeInfo {
         host:host.clone(),os:host_os_label(),arch:host_arch_label(),
         portal_id:pid_out.trim().clone(),has_media,has_ffmpeg:has_cli("ffmpeg"),
-        has_ocr:has_ocr_backend(),displays,updated_at:unix_now()
+        has_ocr:has_ocr_backend(),displays,updated_at:now
     }
-    let _=portal_kv_put(portal_bin,"screen/node/$host",encode_node_info_hex(info))
+    if portal_kv_put(portal_bin,"screen/node/$host",encode_node_info_hex(info)) {
+        last_hb=now
+    }
 }
 
 priv fn load_all_nodes(portal_bin:str) -> Vec<ScreenNodeInfo> needs {std.sys.Process} {

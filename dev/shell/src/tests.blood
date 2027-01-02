@@ -1,0 +1,87 @@
+namespace shell
+
+test "shell: typed binary SHN1, SHQ1, SHR1, SHO1, SHS1 roundtrips and KV cap" {
+    let node=ShellNodeInfo {
+        host:"build-1",os:"windows",arch:"x64",default_shell:"powershell",
+        shells:["powershell","cmd","bash"],active_sessions:2,updated_at:1800000000
+    }
+    let dn=match decode_node_info_hex(encode_node_info_hex(node)) {
+        .Some(v)=>v,
+        .None=>{assert false; node}
+    }
+    assert dn.host=="build-1"
+    assert dn.default_shell=="powershell"
+    assert dn.shells.len()==3
+    assert dn.active_sessions==2
+
+    let req=ShellRequest {
+        req_id:"sh-1800000001-aabbccdd",target_node:"vm-us",from_node:"rosie",op:"exec",
+        session:"",shell_kind:"bash",cwd:"/home/timca",cmd:"uname -a && uptime",
+        timeout_sec:45,lines:0,created_at:1800000001
+    }
+    let dq=match decode_req_hex(encode_req_hex(req)) {
+        .Some(v)=>v,
+        .None=>{assert false; req}
+    }
+    assert dq.target_node=="vm-us"
+    assert dq.cmd=="uname -a && uptime"
+    assert dq.timeout_sec==45
+
+    let big=std.bytes.Bytes.new()
+    for _ in 0..300 {big.push_str("0123456789abcdef")}
+    let res=ShellResult {
+        req_id:req.req_id.clone(),node:"vm-us",op:"exec",session:"",ok:true,timed_out:false,
+        exit_code:0,cwd:"/home/timca",out_chunks:2,out_bytes:4800,out_sha256:"deadbeef",
+        summary:"exec ok",preview:big.to_str() ?? "",updated_at:1800000002
+    }
+    let compact=compact_res_for_kv(res)
+    let enc_r=encode_res_hex(compact)
+    assert enc_r.len()<=MAX_KV_HEX
+    let dr=match decode_res_hex(enc_r) {
+        .Some(v)=>v,
+        .None=>{assert false; compact}
+    }
+    assert dr.ok && !dr.timed_out && dr.out_chunks==2
+
+    let payload=Vec.new<u8>()
+    for i in 0..12 {payload.push((65+i).to_u8())}
+    let chk=ShellOutChunk {req_id:"sh-1",chunk_idx:0,total_chunks:3,total_bytes:9000,data:payload}
+    let dc=match decode_out_chunk_hex(encode_out_chunk_hex(chk)) {
+        .Some(v)=>v,
+        .None=>{assert false; chk}
+    }
+    assert dc.total_chunks==3 && dc.data.len()==12
+
+    let sess=ShellSession {
+        name:"build",shell_kind:"bash",cwd:"/tmp/work",alive:true,
+        cmd_count:5,last_exit:0,created_at:1800000000,updated_at:1800000010
+    }
+    let ds=match decode_session_bytes(encode_session_bytes(sess)) {
+        .Some(v)=>v,
+        .None=>{assert false; sess}
+    }
+    assert ds.name=="build" && ds.alive && ds.cmd_count==5
+}
+
+test "shell: timeout parsing, shell argv builder, and session sentinel extraction" {
+    assert parse_timeout_sec("")==DEFAULT_TIMEOUT_SEC
+    assert parse_timeout_sec("45")==45
+    assert parse_timeout_sec("30s")==30
+    assert parse_timeout_sec("2m")==120
+    assert parse_timeout_sec("2h")==MAX_TIMEOUT_SEC
+
+    assert resolve_shell_kind("auto",false)=="bash"
+    assert resolve_shell_kind("auto",true)=="powershell"
+    assert resolve_shell_kind("pwsh",false)=="powershell"
+
+    let (p1,a1)=build_exec_argv("bash","echo hi")
+    assert p1=="bash" && a1[0]=="-c" && a1[1]=="echo hi"
+    let (p2,a2)=build_exec_argv("powershell","hostname")
+    assert p2=="powershell.exe" && a2[2]=="-Command" && a2[3]=="hostname"
+
+    let raw="hello world\nline two\n__MARK__:0:/tmp/subdir\n"
+    let (body,rc,cwd)=strip_session_sentinel(raw,"__MARK__","/tmp",1)
+    assert body=="hello world\nline two"
+    assert rc==0
+    assert cwd=="/tmp/subdir"
+}

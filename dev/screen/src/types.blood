@@ -16,7 +16,7 @@ priv const PSS1_MAGIC:u32=0x50535331 // PSS1: StreamState
 priv const BLOB_FEED:str="screen_blobs"
 priv const BLOB_RETAIN_SEC:u64=600
 priv const BLOB_CHUNK_BYTES:u64=3600
-priv const MAX_KV_HEX:u64=3600
+priv const MAX_KV_HEX:u64=1850
 
 priv const FLAG_DOUBLE:u8=1
 priv const FLAG_ENTER:u8=2

@@ -470,6 +470,76 @@ priv fn tui_decode_binary_packet(d:[u8]) -> std.Option<TuiDecodedVal> {
         return .Some(TuiDecodedVal {kind:"MDM1",bytes:d.len(),summary:"$doc  topic=$topic  by=$by",fields:f})
     }
 
+    // SHN1: ShellNodeInfo
+    if magic==0x53484E31 && d.len()>=22 {
+        let sess=std.bytes.load_u32_be(d,4).to_u64()
+        let at:u64=16
+        let host=pkt_read_str8(d,mut at) ?? return .None
+        let os_s=pkt_read_str8(d,mut at) ?? return .None
+        let ar_s=pkt_read_str8(d,mut at) ?? return .None
+        let def_sh=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("host",host.clone()))
+        f.push(("platform","$os_s/$ar_s"))
+        f.push(("shell",def_sh.clone()))
+        f.push(("sessions","$sess"))
+        return .Some(TuiDecodedVal {kind:"SHN1",bytes:d.len(),summary:"$host  $os_s/$ar_s  $def_sh  sess=$sess",fields:f})
+    }
+
+    // SHQ1: ShellRequest
+    if magic==0x53485131 && d.len()>=38 {
+        let at:u64=28
+        let rid=pkt_read_str8(d,mut at) ?? return .None
+        let target=pkt_read_str8(d,mut at) ?? return .None
+        let from_n=pkt_read_str8(d,mut at) ?? return .None
+        let op=pkt_read_str8(d,mut at) ?? return .None
+        let sess=pkt_read_str8(d,mut at) ?? ""
+        let _sk=pkt_read_str8(d,mut at) ?? ""
+        let _cwd=pkt_read_str16(d,mut at) ?? ""
+        let cmd=pkt_read_str16(d,mut at) ?? ""
+        f.push(("req",rid))
+        f.push(("route","$from_n -> $target"))
+        f.push(("op",op.clone()))
+        if !sess.is_empty() {f.push(("session",sess.clone()))}
+        if !cmd.is_empty() {f.push(("cmd",tui_trunc(cmd,60)))}
+        let sum="$op -> $target${if !sess.is_empty() {" [$sess]"} else {""}}  ${tui_trunc(cmd,36)}"
+        return .Some(TuiDecodedVal {kind:"SHQ1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // SHR1: ShellResult
+    if magic==0x53485231 && d.len()>=48 {
+        let ok=(d[4]&1)!=0
+        let rc=std.bytes.load_u64_be(d,5).to_i64()
+        let obytes=std.bytes.load_u64_be(d,21)
+        let at:u64=37
+        let rid=pkt_read_str8(d,mut at) ?? return .None
+        let node=pkt_read_str8(d,mut at) ?? return .None
+        let op=pkt_read_str8(d,mut at) ?? return .None
+        let sess=pkt_read_str8(d,mut at) ?? ""
+        let _cwd=pkt_read_str16(d,mut at) ?? ""
+        let _sha=pkt_read_str8(d,mut at) ?? ""
+        let summ=pkt_read_str16(d,mut at) ?? ""
+        f.push(("req",rid))
+        f.push(("op","$op@$node"))
+        f.push(("exit","$rc (${if ok {"ok"} else {"err"}})"))
+        if !sess.is_empty() {f.push(("session",sess))}
+        if obytes>0 {f.push(("out",tui_fmt_bytes(obytes)))}
+        let sum="${if ok {"ok"} else {"err"}}  $op@$node  rc=$rc  $summ"
+        return .Some(TuiDecodedVal {kind:"SHR1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // SHO1: ShellOutChunk
+    if magic==0x53484F31 && d.len()>=15 {
+        let idx=std.bytes.load_u16_be(d,4).to_u64()
+        let tot=std.bytes.load_u16_be(d,6).to_u64()
+        let tbytes=std.bytes.load_u32_be(d,8).to_u64()
+        let at:u64=12
+        let rid=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("req",rid.clone()))
+        f.push(("chunk","${idx+1}/$tot"))
+        f.push(("total",tui_fmt_bytes(tbytes)))
+        return .Some(TuiDecodedVal {kind:"SHO1",bytes:d.len(),summary:"$rid  out ${idx+1}/$tot  ${tui_fmt_bytes(tbytes)}",fields:f})
+    }
+
     .None
 }
 

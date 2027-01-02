@@ -1,0 +1,536 @@
+namespace shell
+
+// Storage, Portal KV/feed transport, SHA-256 chunked output transfer,
+// stateful session persistence, and local/remote execution engine for `portal-shell`.
+
+priv const SHELL_DIR:str=".portal/shell"
+priv const SESSIONS_DIR:str=".portal/shell/sessions"
+priv const CMD_TIMEOUT_NS:u64=20000000000
+priv const MAX_FEED_OUT_BYTES:u64=2097152 // 2 MiB max over rolling shell_out feed
+
+priv fn host_os_label() -> str {
+    if std.os.macos() {"macos"}
+    else if std.os.linux() {"linux"}
+    else if std.os.windows() {"windows"}
+    else {"unknown"}
+}
+
+priv fn host_arch_label() -> str needs {std.sys.Env} {
+    match std.os.host_arch() {
+        .Some(.Aarch64)=>"arm64",
+        .Some(.X86_64)=>"x64",
+        .None=>if std.os.windows() {"x64"} else {"unknown"}
+    }
+}
+
+priv fn ensure_shell_dirs() needs {std.sys.Fs} {
+    let _=try {std.sys.Fs.make_dir_all(SHELL_DIR)?;true} catch {std.sys.IoError {..}=>false}
+    let _=try {std.sys.Fs.make_dir_all(SESSIONS_DIR)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn run_cmd(prog:str,args:[str],cwd:str,timeout_ns:u64) -> (bool,i64,bool,str,str) needs {std.sys.Process} {
+    let cmd=std.sys.command(prog)
+    cmd.timeout_ns=timeout_ns
+    if !cwd.is_empty() {cmd.cwd=cwd.clone()}
+    for a in args {cmd.args.push(a.clone())}
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {..}=>return (false,-1,false,"","failed to spawn $prog")
+    }
+    let code:i64=match out.status {
+        .Code {code}=>code.to_i64(),
+        _=>-1
+    }
+    let ok=(code==0) && !out.timed_out
+    (ok,code,out.timed_out,out.stdout,out.stderr)
+}
+
+priv fn has_cli(bin:str) -> bool needs {std.sys.Process} {
+    if std.os.windows() {
+        let (ok,_,_,out,_)=run_cmd("where.exe",[bin.clone()],"",CMD_TIMEOUT_NS)
+        return ok && !out.trim().is_empty()
+    }
+    let (ok,_,_,out,_)=run_cmd("/bin/sh",["-c","command -v $bin >/dev/null 2>&1 && echo ok"],"",CMD_TIMEOUT_NS)
+    ok && out.contains("ok")
+}
+
+priv fn detect_hostname() -> str needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_NODE") {
+        .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("COMPUTERNAME") {
+            .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+            .None=>{}
+        }
+    }
+    let (ok,_,_,out,_)=run_cmd("hostname",["-s"],"",CMD_TIMEOUT_NS)
+    if ok && !out.trim().is_empty() {return sanitize_name(out)}
+    let (ok2,_,_,out2,_)=run_cmd("hostname",[],"",CMD_TIMEOUT_NS)
+    if ok2 && !out2.trim().is_empty() {return sanitize_name(out2)}
+    "host"
+}
+
+priv fn detect_default_cwd() -> str needs {std.sys.Env,std.sys.Process} {
+    if std.os.windows() {
+        match std.sys.Env.var("USERPROFILE") {
+            .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+            .None=>{}
+        }
+        return "C:\\"
+    }
+    let (ok,_,_,out,_)=run_cmd("pwd",[],"",CMD_TIMEOUT_NS)
+    if ok && !out.trim().is_empty() {return out.trim().clone()}
+    match std.sys.Env.var("HOME") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    "/"
+}
+
+priv fn discover_shells() -> Vec<str> needs {std.sys.Process} {
+    let out=Vec.new<str>()
+    if std.os.windows() {
+        if has_cli("powershell.exe") {out.push("powershell")}
+        if has_cli("cmd.exe") {out.push("cmd")}
+        if has_cli("bash") {out.push("bash")}
+    } else {
+        if has_cli("bash") {out.push("bash")}
+        if has_cli("zsh") {out.push("zsh")}
+        if has_cli("sh") {out.push("sh")}
+    }
+    out
+}
+
+priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if !explicit.is_empty() {return explicit.clone()}
+    match std.sys.Env.var("PORTAL_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    if !std.os.windows() {
+        match std.sys.Env.var("HOME") {
+            .Some(h)=>{
+                let local="$h/.local/bin/portal"
+                if std.sys.Fs.exists(local) ?? false {return local}
+            },
+            .None=>{}
+        }
+    } else {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d)=>{
+                let p="$d\\Programs\\Portal\\bin\\portal.exe"
+                if std.sys.Fs.exists(p) ?? false {return p}
+            },
+            .None=>{}
+        }
+    }
+    exe
+}
+
+priv fn sha256_hex(data:[u8]) -> str {
+    let digest=std.crypto.sha256(data)
+    let out=std.bytes.Bytes.with_capacity(64)
+    for b in digest {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    let (ok,_,_,out,_)=run_cmd(portal_bin,args,"",CMD_TIMEOUT_NS)
+    (ok,out)
+}
+
+priv fn portal_kv_put(portal_bin:str,key:str,value:str) -> bool needs {std.sys.Process} {
+    let (ok,_)=run_portal(portal_bin,["put",key.clone(),value.clone()])
+    ok
+}
+
+priv fn portal_kv_get(portal_bin:str,key:str) -> std.Option<str> needs {std.sys.Process} {
+    let (ok,out)=run_portal(portal_bin,["get",key.clone()])
+    if !ok {return .None}
+    let t=out.trim()
+    if t.is_empty() {.None} else {.Some(t.clone())}
+}
+
+priv fn portal_kv_ls(portal_bin:str,prefix:str) -> Vec<(str,str)> needs {std.sys.Process} {
+    let rows=Vec.new<(str,str)>()
+    let (ok,out)=run_portal(portal_bin,["ls",prefix.clone()])
+    if !ok {return rows}
+    for line in split_lines(out) {
+        if line.is_empty() {continue}
+        let tab=find_substr(line,"\t",0) ?? continue
+        rows.push((line[0..tab].clone(),line[tab+1..line.len()].clone()))
+    }
+    rows
+}
+
+priv fn publish_out_chunks(portal_bin:str,req_id:str,data:[u8]) -> (bool,u64,u64,str) needs {std.sys.Process} {
+    let total_bytes=data.len()
+    let sha=sha256_hex(data)
+    if total_bytes==0 {return (true,0,0,sha)}
+    let capped=std.num.min(total_bytes,MAX_FEED_OUT_BYTES)
+    let total_chunks=(capped+OUT_CHUNK_BYTES-1)/OUT_CHUNK_BYTES
+    for idx in 0..total_chunks {
+        let start=idx*OUT_CHUNK_BYTES
+        let end=std.num.min(start+OUT_CHUNK_BYTES,capped)
+        let part=Vec.with_capacity<u8>(end-start)
+        for i in start..end {part.push(data[i])}
+        let pkt=ShellOutChunk {req_id:req_id.clone(),chunk_idx:idx,total_chunks,total_bytes:capped,data:part}
+        let hex_pkt=encode_out_chunk_hex(pkt)
+        let (ok,_)=run_portal(portal_bin,["feed","append",OUT_FEED,hex_pkt,"--hex","--retain","$OUT_RETAIN_SEC"])
+        if !ok {return (false,capped,total_chunks,sha)}
+    }
+    (true,capped,total_chunks,sha)
+}
+
+priv fn pull_out_chunks(portal_bin:str,req_id:str,expected_chunks:u64,expected_sha:str) -> (bool,str) needs {std.sys.Process} {
+    let (ok,out)=run_portal(portal_bin,["feed","read",OUT_FEED,"--since","$OUT_RETAIN_SEC","--hex"])
+    if !ok {return (false,"")}
+    let chunks=Map.new<u64,Vec<u8>>()
+    let total_bytes:u64=0
+    for line in split_lines(out) {
+        let p=split_char(line,9)
+        if p.len()<4 {continue}
+        match decode_out_chunk_hex(p[3]) {
+            .Some(c)=>{
+                if c.req_id==req_id {
+                    total_bytes=c.total_bytes
+                    chunks.insert(c.chunk_idx,c.data)
+                }
+            },
+            .None=>{}
+        }
+    }
+    if chunks.len()<expected_chunks {return (false,"")}
+    let assembled=Vec.with_capacity<u8>(total_bytes)
+    for idx in 0..expected_chunks {
+        match chunks.lookup(idx) {
+            .Some(part)=>{for b in part {assembled.push(b)}},
+            .None=>return (false,"")
+        }
+    }
+    if !expected_sha.is_empty() && sha256_hex(assembled)!=expected_sha {return (false,"")}
+    let txt=std.text.from_utf8_slice(assembled) ?? ""
+    (true,txt)
+}
+
+// --- Stateful Session Storage (`.portal/shell/sessions/<name>/`) ---
+
+priv fn session_dir(name:str) -> str { "$SESSIONS_DIR/${sanitize_name(name)}" }
+priv fn session_state_path(name:str) -> str { "${session_dir(name)}/state.bin" }
+priv fn session_scroll_path(name:str) -> str { "${session_dir(name)}/scrollback.log" }
+priv fn session_env_path(name:str,shell_kind:str) -> str {
+    let ext=if shell_kind=="powershell" {"ps1"} else {"sh"}
+    "${session_dir(name)}/env.$ext"
+}
+
+priv fn load_session(name:str) -> std.Option<ShellSession> needs {std.sys.Fs} {
+    let raw=try {std.sys.Fs.read(session_state_path(name))?} catch {std.sys.IoError {..}=>return .None}
+    decode_session_bytes(raw)
+}
+
+priv fn save_session(st:ShellSession) needs {std.sys.Fs} {
+    let d=session_dir(st.name)
+    let _=try {std.sys.Fs.make_dir_all(d)?;true} catch {std.sys.IoError {..}=>false}
+    let _=try {std.sys.Fs.write(session_state_path(st.name),encode_session_bytes(st))?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn list_sessions() -> Vec<ShellSession> needs {std.sys.Fs} {
+    let out=Vec.new<ShellSession>()
+    let entries=try {std.sys.Fs.list(SESSIONS_DIR)?} catch {std.sys.IoError {..}=>Vec.new<std.sys.DirEntry>()}
+    for e in entries {
+        match load_session(e.name) {
+            .Some(st)=>out.push(st),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ShellSession,b:ShellSession) -> Ordering => std.text.cmp(a.name,b.name) }
+    out
+}
+
+priv fn read_text_opt(path:str) -> std.Option<str> needs {std.sys.Fs} {
+    try {std.Option.Some(std.sys.Fs.read_text(path)?)} catch {
+        std.sys.IoError {..}=>std.Option.None,
+        std.Malformed {..}=>std.Option.None
+    }
+}
+
+priv fn append_scrollback(name:str,entry:str) needs {std.sys.Fs} {
+    let p=session_scroll_path(name)
+    let prev=read_text_opt(p) ?? ""
+    let next=if prev.is_empty() {entry.clone()} else {"$prev$entry"}
+    let trimmed=if next.len()>MAX_SCROLLBACK_BYTES {
+        let keep_from=next.floor_char_boundary(next.len()-MAX_SCROLLBACK_BYTES)
+        next[keep_from..next.len()].clone()
+    } else {next}
+    let _=try {std.sys.write_text(p,trimmed)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn read_scrollback_tail(name:str,limit:u64) -> str needs {std.sys.Fs} {
+    let p=session_scroll_path(name)
+    let txt=read_text_opt(p) ?? return ""
+    let lines=split_lines(txt)
+    let n=if limit==0 {100} else {limit}
+    let start=if lines.len()>n {lines.len()-n} else {0}
+    let kept=Vec.new<str>()
+    for i in start..lines.len() {kept.push(lines[i].clone())}
+    std.text.join(kept,"\n")
+}
+
+priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let sessions=list_sessions()
+    let alive_n:u64=0
+    for s in sessions {if s.alive {alive_n+=1}}
+    let info=ShellNodeInfo {
+        host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        default_shell:resolve_shell_kind("auto",std.os.windows()),
+        shells:discover_shells(),active_sessions:alive_n,updated_at:unix_now()
+    }
+    let _=portal_kv_put(portal_bin,"shell/node/$host",encode_node_info_hex(info))
+}
+
+priv fn load_all_nodes(portal_bin:str) -> Vec<ShellNodeInfo> needs {std.sys.Process} {
+    let out=Vec.new<ShellNodeInfo>()
+    for r in portal_kv_ls(portal_bin,"shell/node/") {
+        let (_,v)=r
+        match decode_node_info_hex(v) {
+            .Some(n)=>out.push(n),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ShellNodeInfo,b:ShellNodeInfo) -> Ordering => std.text.cmp(a.host,b.host) }
+    out
+}
+
+priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<ShellRequest> needs {std.sys.Process} {
+    let out=Vec.new<ShellRequest>()
+    for r in portal_kv_ls(portal_bin,"shell/req/$host/") {
+        let (_,v)=r
+        match decode_req_hex(v) {
+            .Some(req)=>out.push(req),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ShellRequest,b:ShellRequest) -> Ordering => a.created_at.cmp(b.created_at) }
+    out
+}
+
+// --- Execution Engine (Local OR Remote Worker) ---
+
+priv fn make_res_with_output(
+    portal_bin:str,host:str,req:ShellRequest,ok:bool,timed_out:bool,code:i64,
+    cwd:str,summary:str,full_output:str,publish_feed:bool
+) -> (ShellResult,str) needs {std.sys.Clock,std.sys.Process} {
+    let raw=std.bytes.of_str(full_output)
+    let out_bytes=raw.len()
+    let out_sha=sha256_hex(raw)
+    let out_chunks:u64=0
+    if publish_feed && out_bytes>MAX_INLINE_PREVIEW {
+        let (pok,pb,pc,psha)=publish_out_chunks(portal_bin,req.req_id,raw)
+        if pok {out_bytes=pb; out_chunks=pc; out_sha=psha}
+    }
+    let res=ShellResult {
+        req_id:req.req_id.clone(),node:host.clone(),op:req.op.clone(),session:req.session.clone(),
+        ok,timed_out,exit_code:code,cwd:cwd.clone(),out_chunks,out_bytes,out_sha256:out_sha,
+        summary:summary.clone(),preview:trunc_str(full_output,MAX_INLINE_PREVIEW),updated_at:unix_now()
+    }
+    (res,full_output.clone())
+}
+
+priv fn execute_request_local(portal_bin:str,host:str,req:ShellRequest,publish_feed:bool) -> (ShellResult,str)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    ensure_shell_dirs()
+    let op=req.op
+    let eff_timeout=if req.timeout_sec==0 {DEFAULT_TIMEOUT_SEC} else if req.timeout_sec>MAX_TIMEOUT_SEC {MAX_TIMEOUT_SEC} else {req.timeout_sec}
+
+    if op=="exec" {
+        let sk=resolve_shell_kind(req.shell_kind,std.os.windows())
+        let (prog,args)=build_exec_argv(sk,req.cmd)
+        let (ok,code,timed_out,stdout,stderr)=run_cmd(prog,args,req.cwd,eff_timeout*1000000000)
+        let combined=if stderr.is_empty() {stdout}
+            else if stdout.is_empty() {stderr}
+            else if stdout.ends_with("\n") {"$stdout$stderr"}
+            else {"$stdout\n$stderr"}
+        let final_out=if timed_out {"$combined\n[portal-shell] timed out after ${eff_timeout}s\n"} else {combined}
+        let final_code:i64=if timed_out && code==0 {124} else {code}
+        let summ=if ok {"exec ok ($sk)"} else if timed_out {"exec timed out after ${eff_timeout}s"} else {"exec exit=$final_code ($sk)"}
+        return make_res_with_output(portal_bin,host,req,ok,timed_out,final_code,req.cwd,summ,final_out,publish_feed)
+    }
+
+    if op=="new" {
+        let name=sanitize_name(req.session)
+        let sk=resolve_shell_kind(req.shell_kind,std.os.windows())
+        let cwd=if req.cwd.is_empty() {detect_default_cwd()} else {req.cwd.clone()}
+        let now=unix_now()
+        let st=ShellSession {
+            name:name.clone(),shell_kind:sk.clone(),cwd:cwd.clone(),alive:true,
+            cmd_count:0,last_exit:0,created_at:now,updated_at:now
+        }
+        save_session(st)
+        let env_p=session_env_path(name,sk)
+        let _=try {std.sys.write_text(env_p,"")?;true} catch {std.sys.IoError {..}=>false}
+        let _=try {std.sys.write_text(session_scroll_path(name),"[session $name started shell=$sk cwd=$cwd]\n")?;true} catch {std.sys.IoError {..}=>false}
+        let msg="SESSION $name started on $host shell=$sk cwd=$cwd\n"
+        return make_res_with_output(portal_bin,host,req,true,false,0,cwd,"session $name started",msg,publish_feed)
+    }
+
+    if op=="send" {
+        let name=sanitize_name(req.session)
+        let st=match load_session(name) {
+            .Some(s)=>s,
+            .None=>{
+                let msg="session '$name' not found on $host (create with: portal-shell new $name)\n"
+                return make_res_with_output(portal_bin,host,req,false,false,1,"","session not found",msg,publish_feed)
+            }
+        }
+        if !st.alive {
+            let msg="session '$name' is stopped on $host (recreate with: portal-shell new $name)\n"
+            return make_res_with_output(portal_bin,host,req,false,false,1,st.cwd,"session stopped",msg,publish_feed)
+        }
+        let marker="__PORTAL_SHELL_END_${req.req_id}__"
+        let rel_env=session_env_path(name,st.shell_kind)
+        let base_cwd=detect_default_cwd()
+        let sep=if std.os.windows() {"\\"} else {"/"}
+        let env_p="$base_cwd$sep$rel_env"
+        let wrapped=build_session_wrapper(SessionWrapSpec {
+            shell_kind:st.shell_kind.clone(),cmd_text:req.cmd.clone(),env_file:env_p,marker:marker.clone()
+        })
+        let (prog,args)=build_exec_argv(st.shell_kind,wrapped)
+        let (_,code,timed_out,stdout,stderr)=run_cmd(prog,args,st.cwd,eff_timeout*1000000000)
+        let (clean_out,parsed_rc,new_cwd)=strip_session_sentinel(stdout,marker,st.cwd,code)
+        let final_rc:i64=if timed_out {124} else {parsed_rc}
+        let ok=(final_rc==0) && !timed_out
+        let combined=if stderr.is_empty() {clean_out}
+            else if clean_out.is_empty() {stderr}
+            else if clean_out.ends_with("\n") {"$clean_out$stderr"}
+            else {"$clean_out\n$stderr"}
+        let final_out=if timed_out {"$combined\n[portal-shell] timed out after ${eff_timeout}s\n"} else {combined}
+        append_scrollback(name,"$ ${req.cmd}\n$final_out\n")
+        st.cwd=new_cwd.clone()
+        st.cmd_count+=1
+        st.last_exit=final_rc
+        st.updated_at=unix_now()
+        save_session(st)
+        let summ="send $name exit=$final_rc cwd=$new_cwd"
+        return make_res_with_output(portal_bin,host,req,ok,timed_out,final_rc,new_cwd,summ,final_out,publish_feed)
+    }
+
+    if op=="capture" {
+        let name=sanitize_name(req.session)
+        let st=match load_session(name) {
+            .Some(s)=>s,
+            .None=>{
+                let msg="session '$name' not found on $host\n"
+                return make_res_with_output(portal_bin,host,req,false,false,1,"","session not found",msg,publish_feed)
+            }
+        }
+        let tail=read_scrollback_tail(name,req.lines)
+        let out_txt=if tail.is_empty() {"(empty scrollback)\n"} else {"$tail\n"}
+        return make_res_with_output(portal_bin,host,req,true,false,0,st.cwd,"captured $name",out_txt,publish_feed)
+    }
+
+    if op=="ls" {
+        let sessions=list_sessions()
+        if sessions.is_empty() {
+            return make_res_with_output(portal_bin,host,req,true,false,0,"","sessions=0","No shell sessions on $host.\n",publish_feed)
+        }
+        let b=std.bytes.Bytes.new()
+        b.push_str("NAME             STATE     SHELL       CMDS  EXIT  CWD\n")
+        for s in sessions {
+            let st_s=if s.alive {"running"} else {"stopped"}
+            b.push_str("${pad_right(s.name,16)} ${pad_right(st_s,9)} ${pad_right(s.shell_kind,11)} ${pad_right("${s.cmd_count}",5)} ${pad_right("${s.last_exit}",5)} ${s.cwd}\n")
+        }
+        let txt=b.to_str() ?? ""
+        return make_res_with_output(portal_bin,host,req,true,false,0,"","sessions=${sessions.len()}",txt,publish_feed)
+    }
+
+    if op=="interrupt" {
+        let name=sanitize_name(req.session)
+        let st=match load_session(name) {
+            .Some(s)=>s,
+            .None=>{
+                let msg="session '$name' not found on $host\n"
+                return make_res_with_output(portal_bin,host,req,false,false,1,"","session not found",msg,publish_feed)
+            }
+        }
+        append_scrollback(name,"[interrupted ^C]\n")
+        st.updated_at=unix_now()
+        save_session(st)
+        let msg="INTERRUPTED session $name on $host (cwd=${st.cwd})\n"
+        return make_res_with_output(portal_bin,host,req,true,false,0,st.cwd,"interrupted $name",msg,publish_feed)
+    }
+
+    if op=="kill" {
+        let name=sanitize_name(req.session)
+        let st=match load_session(name) {
+            .Some(s)=>s,
+            .None=>{
+                let msg="session '$name' not found on $host\n"
+                return make_res_with_output(portal_bin,host,req,false,false,1,"","session not found",msg,publish_feed)
+            }
+        }
+        st.alive=false
+        st.updated_at=unix_now()
+        save_session(st)
+        let msg="KILLED session $name on $host\n"
+        return make_res_with_output(portal_bin,host,req,true,false,0,st.cwd,"killed $name",msg,publish_feed)
+    }
+
+    make_res_with_output(portal_bin,host,req,false,false,2,"","unknown op '$op'","unknown op '$op'\n",publish_feed)
+}
+
+priv fn dispatch_remote_request(portal_bin:str,req:ShellRequest,wait_sec:u64) -> (ShellResult,str)
+    needs {std.sys.Clock,std.sys.Process} {
+    let put_ok=portal_kv_put(portal_bin,"shell/req/${req.target_node}/${req.req_id}",encode_req_hex(req))
+    if !put_ok {
+        let msg="portal-shell: failed to queue remote request via $portal_bin\n"
+        let r=ShellResult {
+            req_id:req.req_id.clone(),node:req.target_node.clone(),op:req.op.clone(),session:req.session.clone(),
+            ok:false,timed_out:false,exit_code:1,cwd:"",out_chunks:0,out_bytes:0,out_sha256:"",
+            summary:"queue failed",preview:msg.clone(),updated_at:unix_now()
+        }
+        return (r,msg)
+    }
+    let deadline=unix_now()+(if wait_sec==0 {DEFAULT_TIMEOUT_SEC+15} else {wait_sec+15})
+    let res_key="shell/res/${req.req_id}"
+    while unix_now()<=deadline {
+        match portal_kv_get(portal_bin,res_key) {
+            .Some(raw)=>{
+                match decode_res_hex(raw) {
+                    .Some(res)=>{
+                        if res.out_chunks>0 {
+                            for _ in 0..20 {
+                                let (pok,full)=pull_out_chunks(portal_bin,res.req_id,res.out_chunks,res.out_sha256)
+                                if pok {return (res,full)}
+                                std.time.sleep(std.time.millis(200))
+                            }
+                        }
+                        let prev=res.preview.clone()
+                        return (res,prev)
+                    },
+                    .None=>{}
+                }
+            },
+            .None=>{}
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+    let msg="portal-shell: timed out waiting for ${req.target_node} (ensure portal-shell worker is running on ${req.target_node})\n"
+    let r=ShellResult {
+        req_id:req.req_id.clone(),node:req.target_node.clone(),op:req.op.clone(),session:req.session.clone(),
+        ok:false,timed_out:true,exit_code:124,cwd:"",out_chunks:0,out_bytes:0,out_sha256:"",
+        summary:"remote timeout",preview:msg.clone(),updated_at:unix_now()
+    }
+    (r,msg)
+}
+
+priv fn pad_right(s:str,w:u64) -> str {
+    let t=trunc_str(s,w)
+    if t.len()>=w {return t}
+    let b=std.bytes.Bytes.with_capacity(w)
+    b.push_str(t)
+    for _ in 0..(w-t.len()) {b.push_byte(32)}
+    b.to_str() ?? t
+}

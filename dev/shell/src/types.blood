@@ -1,0 +1,510 @@
+namespace shell
+
+// Portal Shell Plugin (`portal-shell`):
+// Cross-platform remote command execution (`exec`) and persistent stateful
+// terminal sessions (`new`, `send`, `capture`, `ls`, `interrupt`, `kill`)
+// across any hosts in a Portal room running `portal-shell worker`.
+// 100% typed binary wire packets (SHN1/SHQ1/SHR1/SHO1/SHS1) — zero JSON anywhere.
+
+priv const PLUGIN_NAME:str="shell"
+priv const PLUGIN_VERSION:str="0.1.0"
+priv const PLUGIN_RUNTIME:str="blood"
+priv const SHN1_MAGIC:u32=0x53484E31 // SHN1: ShellNodeInfo
+priv const SHQ1_MAGIC:u32=0x53485131 // SHQ1: ShellRequest
+priv const SHR1_MAGIC:u32=0x53485231 // SHR1: ShellResult
+priv const SHO1_MAGIC:u32=0x53484F31 // SHO1: ShellOutChunk (rolling feed)
+priv const SHS1_MAGIC:u32=0x53485331 // SHS1: ShellSession (local state)
+priv const OUT_FEED:str="shell_out"
+priv const OUT_RETAIN_SEC:u64=600
+priv const OUT_CHUNK_BYTES:u64=3600
+priv const MAX_KV_HEX:u64=1850
+priv const MAX_INLINE_PREVIEW:u64=700
+priv const DEFAULT_TIMEOUT_SEC:u64=60
+priv const MAX_TIMEOUT_SEC:u64=3600
+priv const MAX_SCROLLBACK_BYTES:u64=262144
+
+@derive(std.Eq)
+priv struct ShellNodeInfo {
+    host:str,
+    os:str,
+    arch:str,
+    default_shell:str,
+    shells:Vec<str>,
+    active_sessions:u64,
+    updated_at:u64
+}
+
+@derive(std.Eq)
+priv struct ShellRequest {
+    req_id:str,
+    target_node:str,
+    from_node:str,
+    op:str,
+    session:str,
+    shell_kind:str,
+    cwd:str,
+    cmd:str,
+    timeout_sec:u64,
+    lines:u64,
+    created_at:u64
+}
+
+@derive(std.Eq)
+priv struct ShellResult {
+    req_id:str,
+    node:str,
+    op:str,
+    session:str,
+    ok:bool,
+    timed_out:bool,
+    exit_code:i64,
+    cwd:str,
+    out_chunks:u64,
+    out_bytes:u64,
+    out_sha256:str,
+    summary:str,
+    preview:str,
+    updated_at:u64
+}
+
+@derive(std.Eq)
+priv struct ShellOutChunk {
+    req_id:str,
+    chunk_idx:u64,
+    total_chunks:u64,
+    total_bytes:u64,
+    data:Vec<u8>
+}
+
+@derive(std.Eq)
+priv struct ShellSession {
+    name:str,
+    shell_kind:str,
+    cwd:str,
+    alive:bool,
+    cmd_count:u64,
+    last_exit:i64,
+    created_at:u64,
+    updated_at:u64
+}
+
+// --- Big-endian typed binary helpers ---
+
+priv fn h_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+priv fn h_u32(v:u64) -> u32 { if v>4294967295 {4294967295} else {v.to_u32()} }
+
+priv fn h_push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn h_push_str16(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>65535 {65535} else {raw.len()}
+    b.push_u16_be(n.to_u16())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn h_read_str8(d:[u8],mut at:u64) -> std.Option<str> {
+    if at>=d.len() {return .None}
+    let n=d[at].to_u64()
+    at+=1
+    if at+n>d.len() {return .None}
+    let s=std.text.from_utf8_slice(d[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn h_read_str16(d:[u8],mut at:u64) -> std.Option<str> {
+    if at+2>d.len() {return .None}
+    let n=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    if at+n>d.len() {return .None}
+    let s=std.text.from_utf8_slice(d[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn h_to_hex(data:[u8]) -> str {
+    let out=std.bytes.Bytes.with_capacity(data.len()*2)
+    for b in data {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn h_from_hex(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn encode_node_info_hex(n:ShellNodeInfo) -> str {
+    let b=std.bytes.Bytes.with_capacity(96)
+    b.push_u32_be(SHN1_MAGIC)
+    b.push_u32_be(h_u32(n.active_sessions))
+    b.push_u64_be(n.updated_at)
+    h_push_str8(mut b,n.host)
+    h_push_str8(mut b,n.os)
+    h_push_str8(mut b,n.arch)
+    h_push_str8(mut b,n.default_shell)
+    b.push_u16_be(h_u16(n.shells.len()))
+    for sh in n.shells {h_push_str8(mut b,sh)}
+    h_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_node_info_hex(s:str) -> std.Option<ShellNodeInfo> {
+    let d=h_from_hex(s) ?? return .None
+    if d.len()<22 || std.bytes.load_u32_be(d,0)!=SHN1_MAGIC {return .None}
+    let active_sessions=std.bytes.load_u32_be(d,4).to_u64()
+    let updated_at=std.bytes.load_u64_be(d,8)
+    let at:u64=16
+    let host=h_read_str8(d,mut at) ?? return .None
+    let os=h_read_str8(d,mut at) ?? return .None
+    let arch=h_read_str8(d,mut at) ?? return .None
+    let default_shell=h_read_str8(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let ns=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    let shells=Vec.new<str>()
+    for _ in 0..ns {shells.push(h_read_str8(d,mut at) ?? return .None)}
+    if at!=d.len() {return .None}
+    .Some(ShellNodeInfo {host,os,arch,default_shell,shells,active_sessions,updated_at})
+}
+
+priv fn encode_req_hex(r:ShellRequest) -> str {
+    let b=std.bytes.Bytes.with_capacity(96+r.cmd.len()+r.cwd.len())
+    b.push_u32_be(SHQ1_MAGIC)
+    b.push_u64_be(r.timeout_sec)
+    b.push_u64_be(r.lines)
+    b.push_u64_be(r.created_at)
+    h_push_str8(mut b,r.req_id)
+    h_push_str8(mut b,r.target_node)
+    h_push_str8(mut b,r.from_node)
+    h_push_str8(mut b,r.op)
+    h_push_str8(mut b,r.session)
+    h_push_str8(mut b,r.shell_kind)
+    h_push_str16(mut b,r.cwd)
+    h_push_str16(mut b,r.cmd)
+    h_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_req_hex(s:str) -> std.Option<ShellRequest> {
+    let d=h_from_hex(s) ?? return .None
+    if d.len()<38 || std.bytes.load_u32_be(d,0)!=SHQ1_MAGIC {return .None}
+    let timeout_sec=std.bytes.load_u64_be(d,4)
+    let lines=std.bytes.load_u64_be(d,12)
+    let created_at=std.bytes.load_u64_be(d,20)
+    let at:u64=28
+    let req_id=h_read_str8(d,mut at) ?? return .None
+    let target_node=h_read_str8(d,mut at) ?? return .None
+    let from_node=h_read_str8(d,mut at) ?? return .None
+    let op=h_read_str8(d,mut at) ?? return .None
+    let session=h_read_str8(d,mut at) ?? return .None
+    let shell_kind=h_read_str8(d,mut at) ?? return .None
+    let cwd=h_read_str16(d,mut at) ?? return .None
+    let cmd=h_read_str16(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ShellRequest {req_id,target_node,from_node,op,session,shell_kind,cwd,cmd,timeout_sec,lines,created_at})
+}
+
+priv fn encode_res_hex(r:ShellResult) -> str {
+    let b=std.bytes.Bytes.with_capacity(140+r.summary.len()+r.preview.len())
+    b.push_u32_be(SHR1_MAGIC)
+    let flags:u8=(if r.ok {1} else {0}) | (if r.timed_out {2} else {0})
+    b.push_byte(flags)
+    b.push_u64_be(r.exit_code.to_u64())
+    b.push_u64_be(r.out_chunks)
+    b.push_u64_be(r.out_bytes)
+    b.push_u64_be(r.updated_at)
+    h_push_str8(mut b,r.req_id)
+    h_push_str8(mut b,r.node)
+    h_push_str8(mut b,r.op)
+    h_push_str8(mut b,r.session)
+    h_push_str16(mut b,r.cwd)
+    h_push_str8(mut b,r.out_sha256)
+    h_push_str16(mut b,r.summary)
+    h_push_str16(mut b,r.preview)
+    h_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_res_hex(s:str) -> std.Option<ShellResult> {
+    let d=h_from_hex(s) ?? return .None
+    if d.len()<48 || std.bytes.load_u32_be(d,0)!=SHR1_MAGIC {return .None}
+    let flags=d[4]
+    let ok=(flags&1)!=0
+    let timed_out=(flags&2)!=0
+    let exit_code=std.bytes.load_u64_be(d,5).to_i64()
+    let out_chunks=std.bytes.load_u64_be(d,13)
+    let out_bytes=std.bytes.load_u64_be(d,21)
+    let updated_at=std.bytes.load_u64_be(d,29)
+    let at:u64=37
+    let req_id=h_read_str8(d,mut at) ?? return .None
+    let node=h_read_str8(d,mut at) ?? return .None
+    let op=h_read_str8(d,mut at) ?? return .None
+    let session=h_read_str8(d,mut at) ?? return .None
+    let cwd=h_read_str16(d,mut at) ?? return .None
+    let out_sha256=h_read_str8(d,mut at) ?? return .None
+    let summary=h_read_str16(d,mut at) ?? return .None
+    let preview=h_read_str16(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ShellResult {
+        req_id,node,op,session,ok,timed_out,exit_code,cwd,
+        out_chunks,out_bytes,out_sha256,summary,preview,updated_at
+    })
+}
+
+priv fn compact_res_for_kv(r:ShellResult) -> ShellResult {
+    let c=ShellResult {
+        req_id:r.req_id.clone(),node:r.node.clone(),op:r.op.clone(),session:r.session.clone(),
+        ok:r.ok,timed_out:r.timed_out,exit_code:r.exit_code,cwd:trunc_str(r.cwd,200),
+        out_chunks:r.out_chunks,out_bytes:r.out_bytes,out_sha256:r.out_sha256.clone(),
+        summary:trunc_str(r.summary,240),preview:trunc_str(r.preview,MAX_INLINE_PREVIEW),
+        updated_at:r.updated_at
+    }
+    if encode_res_hex(c).len()>MAX_KV_HEX {
+        c.preview=trunc_str(c.preview,400)
+    }
+    if encode_res_hex(c).len()>MAX_KV_HEX {
+        c.preview=""
+    }
+    c
+}
+
+priv fn encode_out_chunk_hex(c:ShellOutChunk) -> str {
+    let b=std.bytes.Bytes.with_capacity(24+c.req_id.len()+c.data.len())
+    b.push_u32_be(SHO1_MAGIC)
+    b.push_u16_be(h_u16(c.chunk_idx))
+    b.push_u16_be(h_u16(c.total_chunks))
+    b.push_u32_be(h_u32(c.total_bytes))
+    h_push_str8(mut b,c.req_id)
+    b.push_u16_be(h_u16(c.data.len()))
+    if !c.data.is_empty() {b.push_bytes(c.data)}
+    h_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_out_chunk_hex(s:str) -> std.Option<ShellOutChunk> {
+    let d=h_from_hex(s) ?? return .None
+    if d.len()<15 || std.bytes.load_u32_be(d,0)!=SHO1_MAGIC {return .None}
+    let chunk_idx=std.bytes.load_u16_be(d,4).to_u64()
+    let total_chunks=std.bytes.load_u16_be(d,6).to_u64()
+    let total_bytes=std.bytes.load_u32_be(d,8).to_u64()
+    let at:u64=12
+    let req_id=h_read_str8(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let dl=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    if at+dl!=d.len() {return .None}
+    let data=Vec.with_capacity<u8>(dl)
+    for i in at..(at+dl) {data.push(d[i])}
+    .Some(ShellOutChunk {req_id,chunk_idx,total_chunks,total_bytes,data})
+}
+
+priv fn encode_session_bytes(st:ShellSession) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(96+st.cwd.len())
+    b.push_u32_be(SHS1_MAGIC)
+    b.push_byte(if st.alive {1} else {0})
+    b.push_u64_be(st.cmd_count)
+    b.push_u64_be(st.last_exit.to_u64())
+    b.push_u64_be(st.created_at)
+    b.push_u64_be(st.updated_at)
+    h_push_str8(mut b,st.name)
+    h_push_str8(mut b,st.shell_kind)
+    h_push_str16(mut b,st.cwd)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_session_bytes(d:[u8]) -> std.Option<ShellSession> {
+    if d.len()<41 || std.bytes.load_u32_be(d,0)!=SHS1_MAGIC {return .None}
+    let alive=d[4]!=0
+    let cmd_count=std.bytes.load_u64_be(d,5)
+    let last_exit=std.bytes.load_u64_be(d,13).to_i64()
+    let created_at=std.bytes.load_u64_be(d,21)
+    let updated_at=std.bytes.load_u64_be(d,29)
+    let at:u64=37
+    let name=h_read_str8(d,mut at) ?? return .None
+    let shell_kind=h_read_str8(d,mut at) ?? return .None
+    let cwd=h_read_str16(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ShellSession {name,shell_kind,cwd,alive,cmd_count,last_exit,created_at,updated_at})
+}
+
+// --- Pure text, duration, shell argv, and sentinel parsing helpers ---
+
+priv fn sanitize_name(s:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(s.trim()) {
+        if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95 || ch==46 {
+            b.push_byte(ch)
+        } else if ch>=65 && ch<=90 {
+            b.push_byte(ch+32)
+        } else if ch==32 {
+            b.push_byte(45)
+        }
+    }
+    let out=b.to_str() ?? ""
+    if out.is_empty() {"default"} else if out.len()>48 {out[0..48].clone()} else {out}
+}
+
+priv fn trunc_str(s:str,max_bytes:u64) -> str {
+    if s.len()<=max_bytes {return s.clone()}
+    let end=s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+priv fn split_lines(text:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==10 {
+            let end=if i>start && bs[i-1]==13 {i-1} else {i}
+            out.push(text[start..end].clone())
+            start=i+1
+        }
+    }
+    if start<bs.len() {
+        let end=if bs[bs.len()-1]==13 {bs.len()-1} else {bs.len()}
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn split_char(text:str,sep:u8) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==sep {
+            out.push(text[start..i].clone())
+            start=i+1
+        }
+    }
+    out.push(text[start..bs.len()].clone())
+    out
+}
+
+priv fn find_substr(hay:str,needle:str,from:u64) -> std.Option<u64> {
+    let pos=hay.find_from(needle,from) ?? return .None
+    .Some(pos)
+}
+
+// Parse durations like "30", "30s", "2m", "1h" into seconds clamped to [1, MAX_TIMEOUT_SEC].
+priv fn parse_timeout_sec(raw:str) -> u64 {
+    let t=raw.trim()
+    if t.is_empty() {return DEFAULT_TIMEOUT_SEC}
+    let v:u64=0
+    let mult:u64=1
+    for ch in std.bytes.of_str(t) {
+        if ch>=48 && ch<=57 {
+            v=v*10+(ch-48).to_u64()
+        } else if ch==109 || ch==77 {
+            mult=60; break
+        } else if ch==104 || ch==72 {
+            mult=3600; break
+        } else {
+            break
+        }
+    }
+    let secs=v*mult
+    if secs==0 {DEFAULT_TIMEOUT_SEC} else if secs>MAX_TIMEOUT_SEC {MAX_TIMEOUT_SEC} else {secs}
+}
+
+priv fn parse_u64_digits(s:str) -> u64 {
+    let t=s.trim()
+    if t.is_empty() {return 0}
+    let v:u64=0
+    for ch in std.bytes.of_str(t) {
+        if ch>=48 && ch<=57 {v=v*10+(ch-48).to_u64()} else {break}
+    }
+    v
+}
+
+priv fn resolve_shell_kind(requested:str,is_win:bool) -> str {
+    let r=requested.trim()
+    if r.is_empty() || r=="auto" {return if is_win {"powershell"} else {"bash"}}
+    if r=="ps" || r=="ps1" || r=="pwsh" {return "powershell"}
+    r.clone()
+}
+
+priv fn build_exec_argv(shell_kind:str,cmd_text:str) -> (str,Vec<str>) {
+    let a=Vec.new<str>()
+    if shell_kind=="powershell" {
+        a.push("-NoProfile")
+        a.push("-NonInteractive")
+        a.push("-Command")
+        a.push(cmd_text.clone())
+        return ("powershell.exe",a)
+    }
+    if shell_kind=="cmd" {
+        a.push("/d")
+        a.push("/c")
+        a.push(cmd_text.clone())
+        return ("cmd.exe",a)
+    }
+    if shell_kind=="zsh" {
+        a.push("-c")
+        a.push(cmd_text.clone())
+        return ("zsh",a)
+    }
+    if shell_kind=="sh" {
+        a.push("-c")
+        a.push(cmd_text.clone())
+        return ("/bin/sh",a)
+    }
+    a.push("-c")
+    a.push(cmd_text.clone())
+    ("bash",a)
+}
+
+priv struct SessionWrapSpec {
+    shell_kind:str,
+    cmd_text:str,
+    env_file:str,
+    marker:str
+}
+
+// Wrap a command inside a stateful session so working directory and exported
+// environment variables survive across `portal-shell send <name>` invocations.
+priv fn build_session_wrapper(w:SessionWrapSpec) -> str {
+    if w.shell_kind=="powershell" {
+        return "if (Test-Path '${w.env_file}') { . '${w.env_file}' }\n${w.cmd_text}\n$$__rc = if ($$null -ne $$LASTEXITCODE) { $$LASTEXITCODE } elseif ($$?) { 0 } else { 1 }\nWrite-Output \"${w.marker}:$$__rc:$$((Get-Location).Path)\"\nexit $$__rc\n"
+    }
+    "if [ -f '${w.env_file}' ]; then . '${w.env_file}' 2>/dev/null || true; fi\n${w.cmd_text}\n__rc=$$?\nexport -p > '${w.env_file}' 2>/dev/null || true\nprintf '\\n%s:%d:%s\\n' '${w.marker}' \"$$__rc\" \"$$(pwd)\"\nexit $$__rc\n"
+}
+
+// Extract clean command output, exit code, and updated cwd from wrapped session stdout.
+priv fn strip_session_sentinel(raw_out:str,marker:str,fallback_cwd:str,fallback_rc:i64) -> (str,i64,str) {
+    let tag="$marker:"
+    let pos=find_substr(raw_out,tag,0) ?? return (raw_out.clone(),fallback_rc,fallback_cwd.clone())
+    let body=raw_out[0..pos]
+    let clean_body=if body.ends_with("\r\n") {body[0..body.len()-2].clone()}
+        else if body.ends_with("\n") {body[0..body.len()-1].clone()}
+        else {body.clone()}
+    let rest=raw_out[pos+tag.len()..raw_out.len()]
+    let line_end=find_substr(rest,"\n",0) ?? rest.len()
+    let line=rest[0..line_end].trim()
+    let colon=find_substr(line,":",0) ?? return (clean_body,fallback_rc,fallback_cwd.clone())
+    let rc_s=line[0..colon].trim()
+    let new_cwd=line[colon+1..line.len()].trim()
+    let rc:i64=if rc_s.starts_with("-") {-(parse_u64_digits(rc_s[1..rc_s.len()]).to_i64())} else {parse_u64_digits(rc_s).to_i64()}
+    let final_cwd=if new_cwd.is_empty() {fallback_cwd.clone()} else {new_cwd.clone()}
+    (clean_body,rc,final_cwd)
+}
+
+priv fn unix_now() -> u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<=0 {0} else {(ns/1000000000).to_u64()}
+}
+
+priv fn new_req_id() -> str needs {std.sys.Clock,std.sys.Random} {
+    let ts=unix_now()
+    let rand=std.sys.Random.bytes(4) ?? [0,0,0,0]
+    let hex=std.bytes.Bytes.new()
+    for b in rand {hex.push_hex(b.to_u64(),2,.Lower)}
+    let suffix=hex.to_str() ?? "00000000"
+    "sh-${ts}-${suffix}"
+}

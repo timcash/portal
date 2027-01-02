@@ -1,0 +1,289 @@
+namespace shell
+
+// CLI entrypoint for `portal-shell` (signed Portal plugin `shell`).
+// Run one-shot commands (`exec`) or persistent stateful shell sessions
+// (`new`, `send`, `capture`, `ls`, `interrupt`, `kill`) across any peer in a Portal room.
+
+priv fn write_stdout(s:[u8]) needs {std.sys.Stdio} {
+    let _=try {std.sys.Stdio.write_out(s)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn usage() -> str {
+    "usage: portal-shell --self-check | doctor | version
+       portal-shell worker [--host NAME] [--interval SEC] [--once] [--portal BIN]
+       portal-shell nodes [--portal BIN]
+       portal-shell exec [--node PEER] [--shell auto|bash|sh|zsh|powershell|cmd] [--bash|--powershell]
+                         [--cwd DIR] [--timeout 30s] [--host NAME] [--portal BIN] [--] <cmd...>
+       portal-shell new <name> [--node PEER] [--shell auto|bash|powershell] [--cwd DIR] [--host NAME] [--portal BIN]
+       portal-shell send <name> [--node PEER] [--timeout 30s] [--host NAME] [--portal BIN] [--] <cmd...>
+       portal-shell capture <name> [--node PEER] [--lines 100] [--host NAME] [--portal BIN]
+       portal-shell ls [--node PEER] [--host NAME] [--portal BIN]
+       portal-shell interrupt <name> [--node PEER] [--host NAME] [--portal BIN]
+       portal-shell kill <name> [--node PEER] [--host NAME] [--portal BIN]
+"
+}
+
+priv fn cmd_self_check() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let host=detect_hostname()
+    let shells=discover_shells()
+    let sh_list=if shells.is_empty() {"none"} else {std.text.join(shells,",")}
+    write_stdout(
+        "OK portal-shell host=$host platform=${host_os_label()}-${host_arch_label()} default=${resolve_shell_kind("auto",std.os.windows())} shells=$sh_list\n"
+    )
+    0
+}
+
+priv fn cmd_doctor(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-shell doctor: unknown flag ${args[i]}"); return 2}
+    }
+    let host=detect_hostname()
+    let pbin=find_portal_bin(portal_override)
+    let (portal_ok,_)=run_portal(pbin,["--help"])
+    let shells=discover_shells()
+    let sessions=list_sessions()
+    write_stdout(
+        "plugin:         $PLUGIN_NAME $PLUGIN_VERSION (${host_os_label()}/${host_arch_label()}, $PLUGIN_RUNTIME)\nhost:           $host\nportal:         $pbin (ok=$portal_ok)\ndefault_shell:  ${resolve_shell_kind("auto",std.os.windows())}\nshells:         ${std.text.join(shells,", ")}\nsessions:       ${sessions.len()}\n"
+    )
+    if !portal_ok {return 3}
+    0
+}
+
+priv fn cmd_nodes(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-shell nodes: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let nodes=load_all_nodes(pbin)
+    if nodes.is_empty() {
+        write_stdout("No Portal shell workers advertised yet. Run: portal-shell worker\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("HOST",18)} ${pad_right("PLATFORM",14)} ${pad_right("DEFAULT",12)} ${pad_right("SESSIONS",9)} SHELLS\n")
+    for n in nodes {
+        let shs=if n.shells.is_empty() {"none"} else {std.text.join(n.shells,",")}
+        out.push_str("${pad_right(n.host,18)} ${pad_right("${n.os}/${n.arch}",14)} ${pad_right(n.default_shell,12)} ${pad_right("${n.active_sessions}",9)} $shs\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn exit_u8(code:i64) -> u8 {
+    if code==0 {return 0}
+    if code<0 || code>255 {return 1}
+    code.to_u8()
+}
+
+priv fn run_or_dispatch(pbin:str,local_host:str,req:ShellRequest) -> u8
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let is_remote=!req.target_node.is_empty() && req.target_node!=local_host
+    let (res,out_text)=if is_remote {
+        dispatch_remote_request(pbin,req,req.timeout_sec)
+    } else {
+        execute_request_local(pbin,local_host,req,false)
+    }
+    if !out_text.is_empty() {
+        write_stdout(out_text)
+        if !out_text.ends_with("\n") {write_stdout("\n")}
+    } else if !res.ok && !res.summary.is_empty() {
+        std.sys.Stdio.eprintln("portal-shell ${res.op}: ${res.summary}")
+    }
+    exit_u8(res.exit_code)
+}
+
+priv fn cmd_exec(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let shell_kind="auto"; let cwd=""; let timeout_sec:u64=DEFAULT_TIMEOUT_SEC
+    let cmd_parts=Vec.new<str>()
+    let after_sep=false
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if after_sep {cmd_parts.push(f.clone()); i+=1; continue}
+        if f=="--" {after_sep=true; i+=1}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--shell" && i+1<args.len() {shell_kind=args[i+1].clone(); i+=2}
+        else if f=="--bash" {shell_kind="bash"; i+=1}
+        else if f=="--powershell" {shell_kind="powershell"; i+=1}
+        else if f=="--cwd" && i+1<args.len() {cwd=args[i+1].clone(); i+=2}
+        else if f=="--timeout" && i+1<args.len() {timeout_sec=parse_timeout_sec(args[i+1]); i+=2}
+        else if f.starts_with("-") && cmd_parts.is_empty() {
+            std.sys.Stdio.eprintln("portal-shell exec: unknown flag $f")
+            return 2
+        } else {
+            cmd_parts.push(f.clone()); i+=1
+        }
+    }
+    let cmd_str=std.text.join(cmd_parts," ").trim()
+    if cmd_str.is_empty() {
+        std.sys.Stdio.eprintln("portal-shell exec: command is required")
+        return 2
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=ShellRequest {
+        req_id:new_req_id(),target_node,from_node:local_host.clone(),op:"exec",
+        session:"",shell_kind,cwd,cmd:cmd_str,timeout_sec,lines:0,created_at:unix_now()
+    }
+    run_or_dispatch(pbin,local_host,req)
+}
+
+priv fn cmd_new(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let name=""; let target_node=""; let host_override=""; let portal_override=""
+    let shell_kind="auto"; let cwd=""
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--shell" && i+1<args.len() {shell_kind=args[i+1].clone(); i+=2}
+        else if f=="--bash" {shell_kind="bash"; i+=1}
+        else if f=="--powershell" {shell_kind="powershell"; i+=1}
+        else if f=="--cwd" && i+1<args.len() {cwd=args[i+1].clone(); i+=2}
+        else if name.is_empty() && !f.starts_with("-") {name=sanitize_name(f); i+=1}
+        else {std.sys.Stdio.eprintln("portal-shell new: unknown flag $f"); return 2}
+    }
+    if name.is_empty() {std.sys.Stdio.eprintln("portal-shell new: session name is required"); return 2}
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=ShellRequest {
+        req_id:new_req_id(),target_node,from_node:local_host.clone(),op:"new",
+        session:name,shell_kind,cwd,cmd:"",timeout_sec:30,lines:0,created_at:unix_now()
+    }
+    run_or_dispatch(pbin,local_host,req)
+}
+
+priv fn cmd_send(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let name=""; let target_node=""; let host_override=""; let portal_override=""
+    let timeout_sec:u64=30
+    let cmd_parts=Vec.new<str>()
+    let after_sep=false
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if after_sep {cmd_parts.push(f.clone()); i+=1; continue}
+        if f=="--" {after_sep=true; i+=1}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--timeout" && i+1<args.len() {timeout_sec=parse_timeout_sec(args[i+1]); i+=2}
+        else if name.is_empty() && !f.starts_with("-") {name=sanitize_name(f); i+=1}
+        else {cmd_parts.push(f.clone()); i+=1}
+    }
+    let cmd_str=std.text.join(cmd_parts," ").trim()
+    if name.is_empty() || cmd_str.is_empty() {
+        std.sys.Stdio.eprintln("usage: portal-shell send <name> [--node PEER] [--timeout 30s] [--] <cmd...>")
+        return 2
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=ShellRequest {
+        req_id:new_req_id(),target_node,from_node:local_host.clone(),op:"send",
+        session:name,shell_kind:"auto",cwd:"",cmd:cmd_str,timeout_sec,lines:0,created_at:unix_now()
+    }
+    run_or_dispatch(pbin,local_host,req)
+}
+
+priv fn cmd_session_op(op:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let name=""; let target_node=""; let host_override=""; let portal_override=""
+    let lines:u64=100
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if f=="--lines" && i+1<args.len() {lines=parse_u64_digits(args[i+1]); i+=2}
+        else if name.is_empty() && !f.starts_with("-") {name=sanitize_name(f); i+=1}
+        else {std.sys.Stdio.eprintln("portal-shell $op: unknown flag $f"); return 2}
+    }
+    if op!="ls" && name.is_empty() {
+        std.sys.Stdio.eprintln("portal-shell $op: session name is required")
+        return 2
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=ShellRequest {
+        req_id:new_req_id(),target_node,from_node:local_host.clone(),op:op.clone(),
+        session:name,shell_kind:"auto",cwd:"",cmd:"",timeout_sec:30,lines,created_at:unix_now()
+    }
+    run_or_dispatch(pbin,local_host,req)
+}
+
+priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    publish_node_info(pbin,host)
+    let done_ids=Set.new<str>()
+    for r in portal_kv_ls(pbin,"shell/res/") {
+        let (_,v)=r
+        match decode_res_hex(v) {
+            .Some(res)=>{let _=done_ids.insert(res.req_id.clone())},
+            .None=>{}
+        }
+    }
+    let reqs=load_pending_requests(pbin,host)
+    let executed:u64=0
+    for req in reqs {
+        if done_ids.contains(req.req_id) {continue}
+        let (res,_)=execute_request_local(pbin,host,req,true)
+        let compact=compact_res_for_kv(res)
+        let _=portal_kv_put(pbin,"shell/res/${req.req_id}",encode_res_hex(compact))
+        executed+=1
+    }
+    executed
+}
+
+priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let host_override=""; let portal_override=""; let interval:u64=1; let once=false
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--interval" && i+1<args.len() {
+            let v=parse_u64_digits(args[i+1])
+            interval=if v<1 {1} else if v>60 {60} else {v}
+            i+=2
+        }
+        else if args[i]=="--once" {once=true; i+=1}
+        else {std.sys.Stdio.eprintln("portal-shell worker: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    write_stdout("portal-shell worker host=$host interval=${interval}s once=$once\n")
+    while true {
+        let _=worker_tick(pbin,host)
+        if once {break}
+        std.time.sleep(std.time.seconds(interval.to_i64()))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.is_empty() {return cmd_worker([])}
+        let sub=a[0]
+        if sub=="-h" || sub=="--help" || sub=="help" {write_stdout(usage()); return 0}
+        if sub=="version" || sub=="--version" || sub=="-V" {write_stdout("portal-shell $PLUGIN_VERSION\n"); return 0}
+        if sub=="--self-check" {return cmd_self_check()}
+        let rest=a.view_of()[1..a.len()]
+        if sub=="doctor" {return cmd_doctor(rest)}
+        if sub=="nodes" {return cmd_nodes(rest)}
+        if sub=="worker" {return cmd_worker(rest)}
+        if sub=="exec" || sub=="run" {return cmd_exec(rest)}
+        if sub=="new" {return cmd_new(rest)}
+        if sub=="send" {return cmd_send(rest)}
+        if sub=="capture" || sub=="ls" || sub=="interrupt" || sub=="kill" {return cmd_session_op(sub,rest)}
+        std.sys.Stdio.eprintln("portal-shell: unknown command '$sub'. See portal-shell --help")
+        2
+    }
+}

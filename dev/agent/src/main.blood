@@ -10,7 +10,7 @@ priv fn usage() -> str {
     "usage: portal-agent --self-check
        portal-agent <agy|codex|claude|grok> --prompt <text> [--system-prompt <text>] [--system-prompt-file <path>]
                     [--effort <level>] [--keys svc1,svc2|none] [--model <id>] [--workdir <dir>]
-                    [--node <peer>] [--host <name>] [--dry-run] [--portal <bin>]
+                    [--timeout SEC] [--node <peer>] [--host <name>] [--dry-run] [--portal <bin>]
        portal-agent worker [--host <name>] [--interval SEC] [--once] [--portal <bin>]
        portal-agent nodes [--portal <bin>]
        portal-agent ps [--all] [--node <peer|all>] [--portal <bin>]
@@ -282,6 +282,7 @@ priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.s
     let keys_raw=""
     let has_keys_flag=false
     let workdir=""
+    let timeout_raw:u64=0
     let target_node=""
     let host_override=""
     let portal_override=""
@@ -304,6 +305,7 @@ priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.s
         else if f=="--effort" && i+1<args.len() {effort=args[i+1].clone(); i+=2}
         else if f=="--keys" && i+1<args.len() {keys_raw=args[i+1].clone(); has_keys_flag=true; i+=2}
         else if f=="--workdir" && i+1<args.len() {workdir=args[i+1].clone(); i+=2}
+        else if f=="--timeout" && i+1<args.len() {timeout_raw=parse_u64_digits(args[i+1]); i+=2}
         else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
         else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
         else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
@@ -315,10 +317,12 @@ priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.s
         std.sys.Stdio.eprintln("portal-agent $cli: --prompt is required")
         return 2
     }
-    let keys=parse_keys_flag(keys_raw,cli,has_keys_flag)
+    let eff_timeout=normalize_timeout_sec(timeout_raw)
+    let keys=resolve_launch_keys(keys_raw,cli,has_keys_flag)
     let spec=LaunchSpec {
         cli:cli.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
-        model:model.clone(),effort:effort.clone(),keys:keys.clone(),workdir:workdir.clone()
+        model:model.clone(),effort:effort.clone(),keys:keys.clone(),workdir:workdir.clone(),
+        timeout_sec:eff_timeout
     }
     let argv=build_agent_argv(spec)
     if dry_run {
@@ -339,17 +343,25 @@ priv fn cmd_launch(cli:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.s
     // Remote dispatch over Portal Autobase KV!
     if !target_node.is_empty() && target_node!=local_host {
         let now=unix_now()
+        let req_keys=if has_keys_flag {
+            parse_keys_flag(keys_raw,cli,true)
+        } else {
+            let ak=Vec.new<str>()
+            ak.push(AUTO_KEYS_SENTINEL.clone())
+            ak
+        }
         let req=AgentRequest {
             run_id:run_id.clone(),target_node:target_node.clone(),from_node:local_host.clone(),
             cli:cli.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
-            model:model.clone(),effort:effort.clone(),keys:keys.clone(),workdir:workdir.clone(),created_at:now
+            model:model.clone(),effort:effort.clone(),keys:req_keys.clone(),workdir:workdir.clone(),
+            timeout_sec:eff_timeout,created_at:now
         }
         let eff_model=if model.is_empty() {default_model_for_cli(cli)} else {model.clone()}
         let eff_effort=if effort.is_empty() {default_effort_for_cli(cli)} else {effort.clone()}
         let queued=AgentTask {
             run_id:run_id.clone(),node:target_node.clone(),status:"queued",
             provider:provider_for_cli(cli),cli:cli.clone(),model:eff_model,effort:eff_effort,
-            keys,workdir:workdir.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
+            keys:req_keys,workdir:workdir.clone(),prompt:prompt.clone(),system_prompt:system_prompt.clone(),
             started_at:now,updated_at:now,ended_at:0,exit_code:0,has_exit:false,
             session_log:"",recent_output:Vec.new<str>(),injected:Vec.new<InjectedMsg>()
         }
@@ -383,10 +395,12 @@ priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.
         if !is_supported_cli(req.cli) {continue}
         let cur=status_by_id.lookup(req.run_id) ?? ""
         if cur=="running" || cur=="completed" || cur=="failed" {continue}
+        let eff_keys=resolve_worker_keys(req.cli,req.keys)
         let _=execute_task_local(
             pbin,req.run_id,host,LaunchSpec {
                 cli:req.cli.clone(),prompt:req.prompt.clone(),system_prompt:req.system_prompt.clone(),
-                model:req.model.clone(),effort:req.effort.clone(),keys:req.keys.clone(),workdir:req.workdir.clone()
+                model:req.model.clone(),effort:req.effort.clone(),keys:eff_keys,workdir:req.workdir.clone(),
+                timeout_sec:req.timeout_sec
             }
         )
         executed+=1

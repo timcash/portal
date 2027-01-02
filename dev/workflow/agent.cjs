@@ -69,12 +69,20 @@ try {
   assert(docOut.includes('secret_leaks:   0'), docOut);
 
   const agyDry = run(AGENT, ['agy', '--prompt', 'hi', '--dry-run'], peerA, cleanEnv).trim().split('\t');
-  assert.deepEqual(agyDry, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-high', '--effort', 'high', '--print', 'hi']);
+  assert.deepEqual(agyDry, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-high', '--effort', 'high', '--print-timeout', '300s', '--print', 'hi']);
 
-  const claudeDry = run(AGENT, ['claude', '--prompt', 'fix', '--system-prompt', 'concise', '--dry-run'], peerA, cleanEnv).trim().split('\t');
-  assert.equal(claudeDry[0], 'auth');
-  assert.equal(claudeDry[2], 'anthropic');
-  assert(claudeDry.includes('--append-system-prompt'));
+  const agyTimeoutDry = run(AGENT, ['agy', '--prompt', 'hi', '--timeout', '45', '--dry-run'], peerA, cleanEnv).trim().split('\t');
+  assert.deepEqual(agyTimeoutDry, ['agy', '--dangerously-skip-permissions', '--model', 'gemini-4-neon-high', '--effort', 'high', '--print-timeout', '45s', '--print', 'hi']);
+
+  const claudeExplicitDry = run(AGENT, ['claude', '--prompt', 'fix', '--system-prompt', 'concise', '--keys', 'anthropic', '--dry-run'], peerA, cleanEnv).trim().split('\t');
+  assert.equal(claudeExplicitDry[0], 'auth');
+  assert.equal(claudeExplicitDry[2], 'anthropic');
+  assert(claudeExplicitDry.includes('--append-system-prompt'));
+
+  // Without `auth` CLI on PATH, default launch skips `auth exec` and launches CLI directly
+  const noAuthEnv = { ...cleanEnv, PATH: stubBin };
+  const claudeNativeDry = run(AGENT, ['claude', '--prompt', 'fix', '--dry-run'], peerA, noAuthEnv).trim().split('\t');
+  assert.equal(claudeNativeDry[0], 'claude');
 
   const codexDry = run(AGENT, ['codex', '--prompt', 'check', '--keys', 'openai,grok', '--dry-run'], peerA, cleanEnv).trim().split('\t');
   assert.equal(codexDry[0], 'auth');

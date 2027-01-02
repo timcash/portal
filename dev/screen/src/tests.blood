@@ -1,0 +1,127 @@
+namespace screen
+
+test "screen: typed binary PSN1, PSQ1, PSR1, PSB1, PSS1 roundtrips and KV bounds" {
+    let ds=Vec.new<DisplayInfo>()
+    ds.push(DisplayInfo {index:0,name:"DISPLAY2",x:-6144,y:0,w:2048,h:1280,work_x:-6144,work_y:0,work_w:2048,work_h:1240,scale_x100:100,primary:false})
+    ds.push(DisplayInfo {index:1,name:"DISPLAY1",x:0,y:0,w:2560,h:1440,work_x:0,work_y:0,work_w:2560,work_h:1400,scale_x100:100,primary:true})
+    let node=ScreenNodeInfo {
+        host:"legion",os:"windows",arch:"x64",portal_id:"0123456789abcdef",
+        has_media:true,has_ffmpeg:true,has_ocr:true,displays:ds,updated_at:1800000000
+    }
+    let dec_node=match decode_node_info_hex(encode_node_info_hex(node)) {
+        .Some(v)=>v,
+        .None=>{assert false; node}
+    }
+    assert dec_node.host=="legion"
+    assert dec_node.displays.len()==2
+    assert dec_node.displays[0].x==-6144
+    assert dec_node.displays[1].primary
+
+    let req=ScreenRequest {
+        req_id:"s-1800000000-abcd1234",target_node:"legion",from_node:"rosie",op:"shot",
+        x:-4096,y:100,w:640,h:480,x2:0,y2:0,display:1,count:1,duration_sec:15,fps:30,
+        flags:FLAG_PULL|FLAG_HW_ENC,str1:"Chrome",str2:"out.png",str3:"4M",created_at:1800000005
+    }
+    let dec_req=match decode_req_hex(encode_req_hex(req)) {
+        .Some(v)=>v,
+        .None=>{assert false; req}
+    }
+    assert dec_req.x==-4096
+    assert dec_req.w==640
+    assert (dec_req.flags&FLAG_PULL)!=0
+    assert dec_req.str1=="Chrome"
+
+    // Large result compacts strictly under Portal's 4096-byte KV cap
+    let many=Vec.new<str>()
+    for i in 0..40 {many.push("window $i: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")}
+    let res=ScreenResult {
+        req_id:req.req_id.clone(),node:"legion",op:"windows",ok:true,exit_code:0,
+        summary:"windows=40",blob_id:"s-1800000000-abcd1234",blob_bytes:48000,blob_chunks:14,
+        blob_sha256:"deadbeef",media_path:"out.png",lines:many,updated_at:1800000010
+    }
+    let compact=compact_res_for_kv(res)
+    let enc_res=encode_res_hex(compact)
+    assert enc_res.len()<=MAX_KV_HEX
+    let dec_res=match decode_res_hex(enc_res) {
+        .Some(v)=>v,
+        .None=>{assert false; compact}
+    }
+    assert dec_res.ok
+    assert dec_res.blob_chunks==14
+
+    // PSB1 binary blob chunk roundtrip
+    let payload=Vec.new<u8>()
+    for b in 0..16 {payload.push(b.to_u8())}
+    let chk=ScreenBlobChunk {req_id:"s-1-aa",chunk_idx:2,total_chunks:5,total_bytes:18000,data:payload}
+    let dec_chk=match decode_blob_chunk_hex(encode_blob_chunk_hex(chk)) {
+        .Some(v)=>v,
+        .None=>{assert false; chk}
+    }
+    assert dec_chk.chunk_idx==2
+    assert dec_chk.total_chunks==5
+    assert dec_chk.data.len()==16
+
+    // PSS1 stream state roundtrip
+    let st=StreamState {
+        active:true,pid:4242,target_key:"aabbccdd",display:0,x:-4096,y:0,w:1920,h:1080,
+        fps:30,bitrate:"4M",encoder:"hw",started_at:1800000099
+    }
+    let dec_st=match decode_stream_state(encode_stream_state(st)) {
+        .Some(v)=>v,
+        .None=>{assert false; st}
+    }
+    assert dec_st.active
+    assert dec_st.pid==4242
+    assert dec_st.x==-4096
+}
+
+test "screen: left-to-right display sorting and window tiling geometry" {
+    // Legion's 4 physical displays in arbitrary OS order -> sorted left-to-right
+    let tsv="DISPLAY1\t0\t0\t2560\t1440\t0\t0\t2560\t1400\t100\t1\nDISPLAY3\t-2048\t0\t2048\t1280\t-2048\t0\t2048\t1240\t100\t0\nDISPLAY2\t-6144\t0\t2048\t1280\t-6144\t0\t2048\t1240\t100\t0\nDISPLAY4\t-4096\t0\t2048\t1280\t-4096\t0\t2048\t1240\t100\t0\n"
+    let ds=parse_displays_tsv(tsv)
+    assert ds.len()==4
+    assert ds[0].name=="DISPLAY2" && ds[0].x==-6144
+    assert ds[1].name=="DISPLAY4" && ds[1].x==-4096
+    assert ds[2].name=="DISPLAY3" && ds[2].x==-2048
+    assert ds[3].name=="DISPLAY1" && ds[3].primary
+
+    let work=TileRect {x:0,y:25,w:1600,h:900}
+    let left=compute_layout_rects("left",work,1)
+    assert left[0].x==0 && left[0].w==800 && left[0].h==900
+    let right=compute_layout_rects("right",work,1)
+    assert right[0].x==800 && right[0].w==800
+
+    let grid4=compute_layout_rects("grid",work,4)
+    assert grid4.len()==4
+    assert grid4[0].x==0 && grid4[0].y==25 && grid4[0].w==800 && grid4[0].h==450
+    assert grid4[3].x==800 && grid4[3].y==475 && grid4[3].w==800 && grid4[3].h==450
+
+    let split3=compute_layout_rects("split",work,3)
+    assert split3.len()==3
+    assert split3[0].w+split3[1].w+split3[2].w==1600
+}
+
+test "screen: OCR TSV parsing, text finder, and cross-platform FFmpeg pipelines" {
+    let ocr_tsv="100\t200\t80\t24\t98\tSubmit Order\n300\t400\t60\t20\t92\tCancel\n"
+    let boxes=parse_ocr_tsv(ocr_tsv)
+    assert boxes.len()==2
+    let hit=find_ocr_match(boxes,"submit")
+    assert hit.is_some()
+    match hit {
+        .Some((_,cx,cy))=>{assert cx==140 && cy==212},
+        .None=>assert false
+    }
+
+    let mac_rec=build_record_ffmpeg_args("macos","1:none",10,20,641,481,30,5,"4M","hw","out.mp4")
+    assert mac_rec.contains("avfoundation")
+    assert mac_rec.contains("crop=640:480:10:20")
+    assert mac_rec.contains("h264_videotoolbox")
+
+    let win_stream=build_stream_ffmpeg_args("windows","desktop",-4096,0,2048,1280,24,0,"4M","hw")
+    assert win_stream.contains("gdigrab")
+    assert win_stream.contains("-offset_x")
+    assert win_stream.contains("-4096")
+    assert win_stream.contains("h264_nvenc")
+    assert win_stream.contains("mpegts")
+    assert win_stream.contains("pipe:1")
+}

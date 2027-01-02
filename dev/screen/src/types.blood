@@ -1,0 +1,928 @@
+namespace screen
+
+// Portal Screen Automation Plugin (`portal-screen`):
+// Cross-platform pure-Blood desktop control, region screenshots, OCR, window focus &
+// arrangement, desktop video recording, and live QUIC desktop streaming over Portal.
+// 100% typed binary wire packets (PSN1/PSQ1/PSR1/PSB1/PSS1) — zero JSON anywhere.
+
+priv const PLUGIN_NAME:str="screen"
+priv const PLUGIN_VERSION:str="0.1.0"
+priv const PLUGIN_RUNTIME:str="blood"
+priv const PSN1_MAGIC:u32=0x50534E31 // PSN1: ScreenNodeInfo
+priv const PSQ1_MAGIC:u32=0x50535131 // PSQ1: ScreenRequest
+priv const PSR1_MAGIC:u32=0x50535231 // PSR1: ScreenResult
+priv const PSB1_MAGIC:u32=0x50534231 // PSB1: ScreenBlobChunk
+priv const PSS1_MAGIC:u32=0x50535331 // PSS1: StreamState
+priv const BLOB_FEED:str="screen_blobs"
+priv const BLOB_RETAIN_SEC:u64=600
+priv const BLOB_CHUNK_BYTES:u64=3600
+priv const MAX_KV_HEX:u64=3600
+
+priv const FLAG_DOUBLE:u8=1
+priv const FLAG_ENTER:u8=2
+priv const FLAG_PULL:u8=4
+priv const FLAG_HW_ENC:u8=8
+priv const FLAG_SW_ENC:u8=16
+
+@derive(std.Eq)
+priv struct DisplayInfo {
+    index:u64,
+    name:str,
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64,
+    work_x:i64,
+    work_y:i64,
+    work_w:i64,
+    work_h:i64,
+    scale_x100:u64,
+    primary:bool
+}
+
+@derive(std.Eq)
+priv struct WindowInfo {
+    win_id:str,
+    pid:u64,
+    app:str,
+    title:str,
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64,
+    focused:bool,
+    minimized:bool
+}
+
+@derive(std.Eq)
+priv struct OcrBox {
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64,
+    conf_pct:u64,
+    text:str
+}
+
+@derive(std.Eq,Copy)
+priv struct TileRect {
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64
+}
+
+@derive(std.Eq)
+priv struct ScreenNodeInfo {
+    host:str,
+    os:str,
+    arch:str,
+    portal_id:str,
+    has_media:bool,
+    has_ffmpeg:bool,
+    has_ocr:bool,
+    displays:Vec<DisplayInfo>,
+    updated_at:u64
+}
+
+@derive(std.Eq)
+priv struct ScreenRequest {
+    req_id:str,
+    target_node:str,
+    from_node:str,
+    op:str,
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64,
+    x2:i64,
+    y2:i64,
+    display:i64,
+    count:u64,
+    duration_sec:u64,
+    fps:u64,
+    flags:u8,
+    str1:str,
+    str2:str,
+    str3:str,
+    created_at:u64
+}
+
+@derive(std.Eq)
+priv struct ScreenResult {
+    req_id:str,
+    node:str,
+    op:str,
+    ok:bool,
+    exit_code:i64,
+    summary:str,
+    blob_id:str,
+    blob_bytes:u64,
+    blob_chunks:u64,
+    blob_sha256:str,
+    media_path:str,
+    lines:Vec<str>,
+    updated_at:u64
+}
+
+@derive(std.Eq)
+priv struct ScreenBlobChunk {
+    req_id:str,
+    chunk_idx:u64,
+    total_chunks:u64,
+    total_bytes:u64,
+    data:Vec<u8>
+}
+
+@derive(std.Eq)
+priv struct StreamState {
+    active:bool,
+    pid:u64,
+    target_key:str,
+    display:i64,
+    x:i64,
+    y:i64,
+    w:i64,
+    h:i64,
+    fps:u64,
+    bitrate:str,
+    encoder:str,
+    started_at:u64
+}
+
+// --- Binary helpers (big-endian, zero JSON) ---
+
+priv fn s_u16(v:u64) -> u16 { if v>65535 {65535} else {v.to_u16()} }
+priv fn s_u32(v:u64) -> u32 { if v>4294967295 {4294967295} else {v.to_u32()} }
+
+priv fn s_push_str8(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>255 {255} else {raw.len()}
+    b.push_byte(n.to_u8())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn s_push_str16(mut b:std.bytes.Bytes,s:str) {
+    let raw=std.bytes.of_str(s)
+    let n=if raw.len()>65535 {65535} else {raw.len()}
+    b.push_u16_be(n.to_u16())
+    if n>0 {b.push_bytes(raw[0..n])}
+}
+
+priv fn s_read_str8(d:[u8],mut at:u64) -> std.Option<str> {
+    if at>=d.len() {return .None}
+    let n=d[at].to_u64()
+    at+=1
+    if at+n>d.len() {return .None}
+    let s=std.text.from_utf8_slice(d[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn s_read_str16(d:[u8],mut at:u64) -> std.Option<str> {
+    if at+2>d.len() {return .None}
+    let n=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    if at+n>d.len() {return .None}
+    let s=std.text.from_utf8_slice(d[at..at+n]) ?? return .None
+    at+=n
+    .Some(s)
+}
+
+priv fn s_to_hex(data:[u8]) -> str {
+    let out=std.bytes.Bytes.with_capacity(data.len()*2)
+    for b in data {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn s_from_hex(s:str) -> std.Option<Vec<u8>> {
+    let t=s.trim()
+    if t.is_empty() || t.len()%2!=0 {return .None}
+    let b=std.bytes.Bytes.with_capacity(t.len()/2)
+    let ok=try {b.push_hex_decoded(t)?;true} catch {std.Malformed {..}=>false}
+    if !ok {return .None}
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn push_display_body(mut b:std.bytes.Bytes,d:DisplayInfo) {
+    b.push_u16_be(s_u16(d.index))
+    b.push_u64_be(d.x.to_u64())
+    b.push_u64_be(d.y.to_u64())
+    b.push_u64_be(d.w.to_u64())
+    b.push_u64_be(d.h.to_u64())
+    b.push_u64_be(d.work_x.to_u64())
+    b.push_u64_be(d.work_y.to_u64())
+    b.push_u64_be(d.work_w.to_u64())
+    b.push_u64_be(d.work_h.to_u64())
+    b.push_u16_be(s_u16(d.scale_x100))
+    b.push_byte(if d.primary {1} else {0})
+    s_push_str8(mut b,d.name)
+}
+
+priv fn read_display_body(d:[u8],mut at:u64) -> std.Option<DisplayInfo> {
+    if at+70>d.len() {return .None}
+    let index=std.bytes.load_u16_be(d,at).to_u64(); at+=2
+    let x=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let y=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let w=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let h=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let work_x=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let work_y=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let work_w=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let work_h=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let scale_x100=std.bytes.load_u16_be(d,at).to_u64(); at+=2
+    let primary=d[at]!=0; at+=1
+    let name=s_read_str8(d,mut at) ?? return .None
+    .Some(DisplayInfo {index,name,x,y,w,h,work_x,work_y,work_w,work_h,scale_x100,primary})
+}
+
+priv fn encode_node_info_hex(n:ScreenNodeInfo) -> str {
+    let b=std.bytes.Bytes.with_capacity(128+n.displays.len()*80)
+    b.push_u32_be(PSN1_MAGIC)
+    let flags:u8=(if n.has_media {1} else {0}) | (if n.has_ffmpeg {2} else {0}) | (if n.has_ocr {4} else {0})
+    b.push_byte(flags)
+    b.push_u64_be(n.updated_at)
+    s_push_str8(mut b,n.host)
+    s_push_str8(mut b,n.os)
+    s_push_str8(mut b,n.arch)
+    s_push_str8(mut b,n.portal_id)
+    b.push_u16_be(s_u16(n.displays.len()))
+    for dp in n.displays {push_display_body(mut b,dp)}
+    s_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_node_info_hex(s:str) -> std.Option<ScreenNodeInfo> {
+    let d=s_from_hex(s) ?? return .None
+    if d.len()<19 || std.bytes.load_u32_be(d,0)!=PSN1_MAGIC {return .None}
+    let flags=d[4]
+    let has_media=(flags&1)!=0
+    let has_ffmpeg=(flags&2)!=0
+    let has_ocr=(flags&4)!=0
+    let updated_at=std.bytes.load_u64_be(d,5)
+    let at:u64=13
+    let host=s_read_str8(d,mut at) ?? return .None
+    let os=s_read_str8(d,mut at) ?? return .None
+    let arch=s_read_str8(d,mut at) ?? return .None
+    let portal_id=s_read_str8(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let nd=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    let displays=Vec.new<DisplayInfo>()
+    for _ in 0..nd {
+        let dp=read_display_body(d,mut at) ?? return .None
+        displays.push(dp)
+    }
+    if at!=d.len() {return .None}
+    .Some(ScreenNodeInfo {host,os,arch,portal_id,has_media,has_ffmpeg,has_ocr,displays,updated_at})
+}
+
+priv fn encode_req_hex(r:ScreenRequest) -> str {
+    let b=std.bytes.Bytes.with_capacity(160+r.str1.len()+r.str2.len()+r.str3.len())
+    b.push_u32_be(PSQ1_MAGIC)
+    b.push_byte(r.flags)
+    b.push_u64_be(r.x.to_u64())
+    b.push_u64_be(r.y.to_u64())
+    b.push_u64_be(r.w.to_u64())
+    b.push_u64_be(r.h.to_u64())
+    b.push_u64_be(r.x2.to_u64())
+    b.push_u64_be(r.y2.to_u64())
+    b.push_u64_be(r.display.to_u64())
+    b.push_u64_be(r.count)
+    b.push_u64_be(r.duration_sec)
+    b.push_u64_be(r.fps)
+    b.push_u64_be(r.created_at)
+    s_push_str8(mut b,r.req_id)
+    s_push_str8(mut b,r.target_node)
+    s_push_str8(mut b,r.from_node)
+    s_push_str8(mut b,r.op)
+    s_push_str16(mut b,r.str1)
+    s_push_str16(mut b,r.str2)
+    s_push_str16(mut b,r.str3)
+    s_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_req_hex(s:str) -> std.Option<ScreenRequest> {
+    let d=s_from_hex(s) ?? return .None
+    if d.len()<103 || std.bytes.load_u32_be(d,0)!=PSQ1_MAGIC {return .None}
+    let flags=d[4]
+    let at:u64=5
+    let x=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let y=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let w=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let h=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let x2=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let y2=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let display=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let count=std.bytes.load_u64_be(d,at); at+=8
+    let duration_sec=std.bytes.load_u64_be(d,at); at+=8
+    let fps=std.bytes.load_u64_be(d,at); at+=8
+    let created_at=std.bytes.load_u64_be(d,at); at+=8
+    let req_id=s_read_str8(d,mut at) ?? return .None
+    let target_node=s_read_str8(d,mut at) ?? return .None
+    let from_node=s_read_str8(d,mut at) ?? return .None
+    let op=s_read_str8(d,mut at) ?? return .None
+    let str1=s_read_str16(d,mut at) ?? return .None
+    let str2=s_read_str16(d,mut at) ?? return .None
+    let str3=s_read_str16(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(ScreenRequest {
+        req_id,target_node,from_node,op,x,y,w,h,x2,y2,display,count,duration_sec,fps,flags,
+        str1,str2,str3,created_at
+    })
+}
+
+priv fn encode_res_hex(r:ScreenResult) -> str {
+    let b=std.bytes.Bytes.with_capacity(180+r.summary.len()+r.lines.len()*48)
+    b.push_u32_be(PSR1_MAGIC)
+    b.push_byte(if r.ok {1} else {0})
+    b.push_u64_be(r.exit_code.to_u64())
+    b.push_u64_be(r.blob_bytes)
+    b.push_u64_be(r.blob_chunks)
+    b.push_u64_be(r.updated_at)
+    s_push_str8(mut b,r.req_id)
+    s_push_str8(mut b,r.node)
+    s_push_str8(mut b,r.op)
+    s_push_str16(mut b,r.summary)
+    s_push_str8(mut b,r.blob_id)
+    s_push_str8(mut b,r.blob_sha256)
+    s_push_str16(mut b,r.media_path)
+    b.push_u16_be(s_u16(r.lines.len()))
+    for l in r.lines {s_push_str16(mut b,l)}
+    s_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_res_hex(s:str) -> std.Option<ScreenResult> {
+    let d=s_from_hex(s) ?? return .None
+    if d.len()<48 || std.bytes.load_u32_be(d,0)!=PSR1_MAGIC {return .None}
+    let ok=d[4]!=0
+    let exit_code=std.bytes.load_u64_be(d,5).to_i64()
+    let blob_bytes=std.bytes.load_u64_be(d,13)
+    let blob_chunks=std.bytes.load_u64_be(d,21)
+    let updated_at=std.bytes.load_u64_be(d,29)
+    let at:u64=37
+    let req_id=s_read_str8(d,mut at) ?? return .None
+    let node=s_read_str8(d,mut at) ?? return .None
+    let op=s_read_str8(d,mut at) ?? return .None
+    let summary=s_read_str16(d,mut at) ?? return .None
+    let blob_id=s_read_str8(d,mut at) ?? return .None
+    let blob_sha256=s_read_str8(d,mut at) ?? return .None
+    let media_path=s_read_str16(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let nl=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    let lines=Vec.new<str>()
+    for _ in 0..nl {
+        let l=s_read_str16(d,mut at) ?? return .None
+        lines.push(l)
+    }
+    if at!=d.len() {return .None}
+    .Some(ScreenResult {
+        req_id,node,op,ok,exit_code,summary,blob_id,blob_bytes,blob_chunks,blob_sha256,
+        media_path,lines,updated_at
+    })
+}
+
+priv fn compact_res_for_kv(r:ScreenResult) -> ScreenResult {
+    let lines=Vec.new<str>()
+    for l in r.lines {lines.push(trunc_str(clean_control(l),180))}
+    let c=ScreenResult {
+        req_id:r.req_id.clone(),node:r.node.clone(),op:r.op.clone(),ok:r.ok,exit_code:r.exit_code,
+        summary:trunc_str(clean_control(r.summary),240),blob_id:r.blob_id.clone(),
+        blob_bytes:r.blob_bytes,blob_chunks:r.blob_chunks,blob_sha256:r.blob_sha256.clone(),
+        media_path:trunc_str(r.media_path,240),lines,updated_at:r.updated_at
+    }
+    while encode_res_hex(c).len()>MAX_KV_HEX && !c.lines.is_empty() {
+        let _=c.lines.pop() ?? ""
+    }
+    c
+}
+
+priv fn encode_blob_chunk_hex(c:ScreenBlobChunk) -> str {
+    let b=std.bytes.Bytes.with_capacity(24+c.req_id.len()+c.data.len())
+    b.push_u32_be(PSB1_MAGIC)
+    b.push_u16_be(s_u16(c.chunk_idx))
+    b.push_u16_be(s_u16(c.total_chunks))
+    b.push_u32_be(s_u32(c.total_bytes))
+    s_push_str8(mut b,c.req_id)
+    b.push_u16_be(s_u16(c.data.len()))
+    if !c.data.is_empty() {b.push_bytes(c.data)}
+    s_to_hex(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn decode_blob_chunk_hex(s:str) -> std.Option<ScreenBlobChunk> {
+    let d=s_from_hex(s) ?? return .None
+    if d.len()<15 || std.bytes.load_u32_be(d,0)!=PSB1_MAGIC {return .None}
+    let chunk_idx=std.bytes.load_u16_be(d,4).to_u64()
+    let total_chunks=std.bytes.load_u16_be(d,6).to_u64()
+    let total_bytes=std.bytes.load_u32_be(d,8).to_u64()
+    let at:u64=12
+    let req_id=s_read_str8(d,mut at) ?? return .None
+    if at+2>d.len() {return .None}
+    let dl=std.bytes.load_u16_be(d,at).to_u64()
+    at+=2
+    if at+dl!=d.len() {return .None}
+    let data=Vec.with_capacity<u8>(dl)
+    for i in at..(at+dl) {data.push(d[i])}
+    .Some(ScreenBlobChunk {req_id,chunk_idx,total_chunks,total_bytes,data})
+}
+
+priv fn encode_stream_state(st:StreamState) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(128)
+    b.push_u32_be(PSS1_MAGIC)
+    b.push_byte(if st.active {1} else {0})
+    b.push_u64_be(st.pid)
+    b.push_u64_be(st.display.to_u64())
+    b.push_u64_be(st.x.to_u64())
+    b.push_u64_be(st.y.to_u64())
+    b.push_u64_be(st.w.to_u64())
+    b.push_u64_be(st.h.to_u64())
+    b.push_u64_be(st.fps)
+    b.push_u64_be(st.started_at)
+    s_push_str8(mut b,st.target_key)
+    s_push_str8(mut b,st.bitrate)
+    s_push_str8(mut b,st.encoder)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_stream_state(d:[u8]) -> std.Option<StreamState> {
+    if d.len()<72 || std.bytes.load_u32_be(d,0)!=PSS1_MAGIC {return .None}
+    let active=d[4]!=0
+    let at:u64=5
+    let pid=std.bytes.load_u64_be(d,at); at+=8
+    let display=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let x=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let y=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let w=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let h=std.bytes.load_u64_be(d,at).to_i64(); at+=8
+    let fps=std.bytes.load_u64_be(d,at); at+=8
+    let started_at=std.bytes.load_u64_be(d,at); at+=8
+    let target_key=s_read_str8(d,mut at) ?? return .None
+    let bitrate=s_read_str8(d,mut at) ?? return .None
+    let encoder=s_read_str8(d,mut at) ?? return .None
+    if at!=d.len() {return .None}
+    .Some(StreamState {active,pid,target_key,display,x,y,w,h,fps,bitrate,encoder,started_at})
+}
+
+// --- Text, number, and coordinate helpers ---
+
+priv fn ascii_lower(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for ch in std.bytes.of_str(s) {
+        if ch>=65 && ch<=90 {b.push_byte(ch+32)} else {b.push_byte(ch)}
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn sanitize_name(s:str) -> str {
+    let b=std.bytes.Bytes.new()
+    for ch in std.bytes.of_str(s.trim()) {
+        if (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95 || ch==46 {
+            b.push_byte(ch)
+        } else if ch>=65 && ch<=90 {
+            b.push_byte(ch+32)
+        } else if ch==32 {
+            b.push_byte(45)
+        }
+    }
+    let out=b.to_str() ?? ""
+    if out.is_empty() {"host"} else if out.len()>48 {out[0..48].clone()} else {out}
+}
+
+priv fn trunc_str(s:str,max_bytes:u64) -> str {
+    if s.len()<=max_bytes {return s.clone()}
+    let end=s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+priv fn clean_control(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c==10 || c==13 || c==9 {b.push_byte(32)}
+        else if c>=32 && c!=127 && !(c>=128 && c<=159) {b.push_str(std.text.from_scalar(c))}
+    }
+    b.to_str() ?? ""
+}
+
+priv fn split_lines(text:str) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==10 {
+            let end=if i>start && bs[i-1]==13 {i-1} else {i}
+            out.push(text[start..end].clone())
+            start=i+1
+        }
+    }
+    if start<bs.len() {
+        let end=if bs[bs.len()-1]==13 {bs.len()-1} else {bs.len()}
+        out.push(text[start..end].clone())
+    }
+    out
+}
+
+priv fn split_char(text:str,sep:u8) -> Vec<str> {
+    let out=Vec.new<str>()
+    let start:u64=0
+    let bs=std.bytes.of_str(text)
+    for i in 0..bs.len() {
+        if bs[i]==sep {
+            out.push(text[start..i].clone())
+            start=i+1
+        }
+    }
+    out.push(text[start..bs.len()].clone())
+    out
+}
+
+priv fn parse_u64_digits(s:str) -> u64 {
+    let t=s.trim()
+    if t.is_empty() {return 0}
+    let v:u64=0
+    for ch in std.bytes.of_str(t) {
+        if ch>=48 && ch<=57 {v=v*10+(ch-48).to_u64()} else {break}
+    }
+    v
+}
+
+priv fn parse_i64_digits(s:str) -> i64 {
+    let t=s.trim()
+    if t.is_empty() {return 0}
+    let bs=std.bytes.of_str(t)
+    let neg=bs[0]==45
+    let start:u64=if neg || bs[0]==43 {1} else {0}
+    let v:i64=0
+    for i in start..bs.len() {
+        let ch=bs[i]
+        if ch>=48 && ch<=57 {v=v*10+(ch-48).to_i64()} else {break}
+    }
+    if neg {-v} else {v}
+}
+
+priv fn find_substr(hay:str,needle:str,from:u64) -> std.Option<u64> {
+    let pos=hay.find_from(needle,from) ?? return .None
+    .Some(pos)
+}
+
+// --- Pure Display Sorting, Window Layout Geometry, OCR Matching, and FFmpeg Builders ---
+
+priv fn sort_displays_ltr(mut ds:Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+    ds.sort_by { (a:DisplayInfo,b:DisplayInfo) -> Ordering =>
+        if a.x!=b.x {a.x.cmp(b.x)}
+        else if a.y!=b.y {a.y.cmp(b.y)}
+        else {std.text.cmp(a.name,b.name)}
+    }
+    let out=Vec.new<DisplayInfo>()
+    for i in 0..ds.len() {
+        let d=ds[i]
+        out.push(DisplayInfo {
+            index:i,name:d.name.clone(),x:d.x,y:d.y,w:d.w,h:d.h,
+            work_x:d.work_x,work_y:d.work_y,work_w:d.work_w,work_h:d.work_h,
+            scale_x100:d.scale_x100,primary:d.primary
+        })
+    }
+    out
+}
+
+priv fn pick_display(displays:[DisplayInfo],requested:i64) -> DisplayInfo {
+    if displays.is_empty() {
+        return DisplayInfo {
+            index:0,name:"default",x:0,y:0,w:1920,h:1080,
+            work_x:0,work_y:0,work_w:1920,work_h:1080,scale_x100:100,primary:true
+        }
+    }
+    if requested>=0 && requested.to_u64()<displays.len() {
+        let d=displays[requested.to_u64()]
+        return DisplayInfo {
+            index:d.index,name:d.name.clone(),x:d.x,y:d.y,w:d.w,h:d.h,
+            work_x:d.work_x,work_y:d.work_y,work_w:d.work_w,work_h:d.work_h,
+            scale_x100:d.scale_x100,primary:d.primary
+        }
+    }
+    for d in displays {
+        if d.primary {
+            return DisplayInfo {
+                index:d.index,name:d.name.clone(),x:d.x,y:d.y,w:d.w,h:d.h,
+                work_x:d.work_x,work_y:d.work_y,work_w:d.work_w,work_h:d.work_h,
+                scale_x100:d.scale_x100,primary:d.primary
+            }
+        }
+    }
+    let d=displays[0]
+    DisplayInfo {
+        index:d.index,name:d.name.clone(),x:d.x,y:d.y,w:d.w,h:d.h,
+        work_x:d.work_x,work_y:d.work_y,work_w:d.work_w,work_h:d.work_h,
+        scale_x100:d.scale_x100,primary:d.primary
+    }
+}
+
+// Compute crisp non-overlapping window target rectangles inside a display's usable work area.
+priv fn compute_layout_rects(layout:str,work:TileRect,count:u64) -> Vec<TileRect> {
+    let out=Vec.new<TileRect>()
+    if count==0 || work.w<=0 || work.h<=0 {return out}
+    let l=ascii_lower(layout.trim())
+    if l=="left" {
+        out.push(TileRect {x:work.x,y:work.y,w:work.w/2,h:work.h})
+        return out
+    }
+    if l=="right" {
+        let half=work.w/2
+        out.push(TileRect {x:work.x+half,y:work.y,w:work.w-half,h:work.h})
+        return out
+    }
+    if l=="top" {
+        out.push(TileRect {x:work.x,y:work.y,w:work.w,h:work.h/2})
+        return out
+    }
+    if l=="bottom" {
+        let half=work.h/2
+        out.push(TileRect {x:work.x,y:work.y+half,w:work.w,h:work.h-half})
+        return out
+    }
+    if l=="maximize" || l=="full" {
+        for _ in 0..count {out.push(TileRect {x:work.x,y:work.y,w:work.w,h:work.h})}
+        return out
+    }
+    if l=="center" {
+        let cw=(work.w*80)/100
+        let ch=(work.h*80)/100
+        let cx=work.x+(work.w-cw)/2
+        let cy=work.y+(work.h-ch)/2
+        for _ in 0..count {out.push(TileRect {x:cx,y:cy,w:cw,h:ch})}
+        return out
+    }
+    if l=="split" {
+        let cw=work.w/count.to_i64()
+        for i in 0..count {
+            let rx=work.x+i.to_i64()*cw
+            let rw=if i+1==count {work.w-i.to_i64()*cw} else {cw}
+            out.push(TileRect {x:rx,y:work.y,w:rw,h:work.h})
+        }
+        return out
+    }
+    if l=="cascade" {
+        let step:i64=36
+        let cw=(work.w*72)/100
+        let ch=(work.h*72)/100
+        for i in 0..count {
+            let dx=(i.to_i64()*step)%(std.num.max(work.w-cw,1))
+            let dy=(i.to_i64()*step)%(std.num.max(work.h-ch,1))
+            out.push(TileRect {x:work.x+dx,y:work.y+dy,w:cw,h:ch})
+        }
+        return out
+    }
+    // Default: balanced grid (1->1x1, 2->2x1, 3-4->2x2, 5-6->3x2, ...)
+    let cols:u64=1
+    while cols*cols<count {cols+=1}
+    let rows:u64=(count+cols-1)/cols
+    let cw=work.w/cols.to_i64()
+    let ch=work.h/rows.to_i64()
+    for i in 0..count {
+        let r=i/cols
+        let c=i%cols
+        let rx=work.x+c.to_i64()*cw
+        let ry=work.y+r.to_i64()*ch
+        let rw=if c+1==cols {work.w-c.to_i64()*cw} else {cw}
+        let rh=if r+1==rows {work.h-r.to_i64()*ch} else {ch}
+        out.push(TileRect {x:rx,y:ry,w:rw,h:rh})
+    }
+    out
+}
+
+// Parse TSV lines produced by OS backends (zero JSON)
+priv fn parse_displays_tsv(raw:str) -> Vec<DisplayInfo> {
+    let ds=Vec.new<DisplayInfo>()
+    for line in split_lines(raw) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let p=split_char(t,9)
+        if p.len()<11 {continue}
+        ds.push(DisplayInfo {
+            index:ds.len(),name:p[0].trim().clone(),
+            x:parse_i64_digits(p[1]),y:parse_i64_digits(p[2]),
+            w:parse_i64_digits(p[3]),h:parse_i64_digits(p[4]),
+            work_x:parse_i64_digits(p[5]),work_y:parse_i64_digits(p[6]),
+            work_w:parse_i64_digits(p[7]),work_h:parse_i64_digits(p[8]),
+            scale_x100:parse_u64_digits(p[9]),primary:p[10].trim()=="1" || ascii_lower(p[10].trim())=="true"
+        })
+    }
+    sort_displays_ltr(mut ds)
+}
+
+priv fn parse_windows_tsv(raw:str) -> Vec<WindowInfo> {
+    let ws=Vec.new<WindowInfo>()
+    for line in split_lines(raw) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let p=split_char(t,9)
+        if p.len()<10 {continue}
+        ws.push(WindowInfo {
+            win_id:p[0].trim().clone(),pid:parse_u64_digits(p[1]),
+            app:p[2].trim().clone(),title:p[3].trim().clone(),
+            x:parse_i64_digits(p[4]),y:parse_i64_digits(p[5]),
+            w:parse_i64_digits(p[6]),h:parse_i64_digits(p[7]),
+            focused:p[8].trim()=="1" || ascii_lower(p[8].trim())=="true",
+            minimized:p[9].trim()=="1" || ascii_lower(p[9].trim())=="true"
+        })
+    }
+    ws
+}
+
+priv fn parse_ocr_tsv(raw:str) -> Vec<OcrBox> {
+    let out=Vec.new<OcrBox>()
+    for line in split_lines(raw) {
+        let t=line.trim()
+        if t.is_empty() {continue}
+        let p=split_char(t,9)
+        if p.len()<6 {continue}
+        let txt=p[5].trim()
+        if txt.is_empty() {continue}
+        out.push(OcrBox {
+            x:parse_i64_digits(p[0]),y:parse_i64_digits(p[1]),
+            w:parse_i64_digits(p[2]),h:parse_i64_digits(p[3]),
+            conf_pct:parse_u64_digits(p[4]),text:txt.clone()
+        })
+    }
+    out
+}
+
+priv fn find_ocr_match(boxes:[OcrBox],needle:str) -> std.Option<(OcrBox,i64,i64)> {
+    let q=ascii_lower(needle.trim())
+    if q.is_empty() {return .None}
+    for b in boxes {
+        if ascii_lower(b.text).contains(q) {
+            let cx=b.x+b.w/2
+            let cy=b.y+b.h/2
+            return .Some((OcrBox {x:b.x,y:b.y,w:b.w,h:b.h,conf_pct:b.conf_pct,text:b.text.clone()},cx,cy))
+        }
+    }
+    .None
+}
+
+// Pure cross-platform FFmpeg argument builders for desktop recording (MP4) and live QUIC streaming (MPEG-TS).
+priv fn build_record_ffmpeg_args(
+    os_name:str,screen_input:str,x:i64,y:i64,w:i64,h:i64,
+    fps:u64,duration_sec:u64,bitrate:str,encoder:str,out_path:str
+) -> Vec<str> {
+    let a=Vec.new<str>()
+    a.push("-y")
+    a.push("-nostdin")
+    a.push("-hide_banner")
+    a.push("-loglevel")
+    a.push("error")
+    let eff_fps=if fps==0 {30} else if fps>60 {60} else {fps}
+    let eff_dur=if duration_sec==0 {10} else if duration_sec>3600 {3600} else {duration_sec}
+    let eff_br=if bitrate.is_empty() {"5M"} else {bitrate.clone()}
+    let has_crop=w>0 && h>0
+
+    if os_name=="macos" {
+        a.push("-f"); a.push("avfoundation")
+        a.push("-framerate"); a.push("$eff_fps")
+        a.push("-capture_cursor"); a.push("1")
+        a.push("-i"); a.push(if screen_input.is_empty() {"1:none"} else {screen_input.clone()})
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-vf"); a.push("crop=$ew:$eh:$x:$y")
+        }
+    } else if os_name=="windows" {
+        a.push("-f"); a.push("gdigrab")
+        a.push("-framerate"); a.push("$eff_fps")
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-offset_x"); a.push("$x")
+            a.push("-offset_y"); a.push("$y")
+            a.push("-video_size"); a.push("${ew}x${eh}")
+        }
+        a.push("-i"); a.push(if screen_input.is_empty() {"desktop"} else {screen_input.clone()})
+    } else {
+        a.push("-f"); a.push("x11grab")
+        a.push("-framerate"); a.push("$eff_fps")
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-video_size"); a.push("${ew}x${eh}")
+            let disp=if screen_input.is_empty() {":0.0"} else {screen_input.clone()}
+            a.push("-i"); a.push("$disp+$x,$y")
+        } else {
+            a.push("-i"); a.push(if screen_input.is_empty() {":0.0"} else {screen_input.clone()})
+        }
+    }
+
+    a.push("-t"); a.push("$eff_dur")
+    let enc=if encoder=="hw" && os_name=="macos" {
+        "h264_videotoolbox"
+    } else if encoder=="hw" && os_name=="windows" {
+        "h264_nvenc"
+    } else if !encoder.is_empty() && encoder!="auto" && encoder!="sw" {
+        encoder.clone()
+    } else {
+        "libx264"
+    }
+    a.push("-c:v"); a.push(enc.clone())
+    if enc=="libx264" {
+        a.push("-preset"); a.push("veryfast")
+    } else if enc=="h264_videotoolbox" {
+        a.push("-realtime"); a.push("1")
+    }
+    a.push("-pix_fmt"); a.push("yuv420p")
+    a.push("-b:v"); a.push(eff_br)
+    a.push("-movflags"); a.push("+faststart")
+    a.push(out_path.clone())
+    a
+}
+
+// Low-latency 188-byte MPEG-TS stream profile directly compatible with `portal-media send` (portal-live/1 QUIC).
+priv fn build_stream_ffmpeg_args(
+    os_name:str,screen_input:str,x:i64,y:i64,w:i64,h:i64,
+    fps:u64,duration_sec:u64,bitrate:str,encoder:str
+) -> Vec<str> {
+    let a=Vec.new<str>()
+    a.push("-nostdin")
+    a.push("-hide_banner")
+    a.push("-loglevel")
+    a.push("error")
+    let eff_fps=if fps==0 {24} else if fps>60 {60} else {fps}
+    let eff_br=if bitrate.is_empty() {"4M"} else {bitrate.clone()}
+    let has_crop=w>0 && h>0
+
+    if os_name=="macos" {
+        a.push("-f"); a.push("avfoundation")
+        a.push("-framerate"); a.push("$eff_fps")
+        a.push("-capture_cursor"); a.push("1")
+        a.push("-i"); a.push(if screen_input.is_empty() {"1:none"} else {screen_input.clone()})
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-vf"); a.push("crop=$ew:$eh:$x:$y")
+        }
+    } else if os_name=="windows" {
+        a.push("-f"); a.push("gdigrab")
+        a.push("-framerate"); a.push("$eff_fps")
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-offset_x"); a.push("$x")
+            a.push("-offset_y"); a.push("$y")
+            a.push("-video_size"); a.push("${ew}x${eh}")
+        }
+        a.push("-i"); a.push(if screen_input.is_empty() {"desktop"} else {screen_input.clone()})
+    } else {
+        a.push("-f"); a.push("x11grab")
+        a.push("-framerate"); a.push("$eff_fps")
+        if has_crop {
+            let ew=w-(w%2)
+            let eh=h-(h%2)
+            a.push("-video_size"); a.push("${ew}x${eh}")
+            let disp=if screen_input.is_empty() {":0.0"} else {screen_input.clone()}
+            a.push("-i"); a.push("$disp+$x,$y")
+        } else {
+            a.push("-i"); a.push(if screen_input.is_empty() {":0.0"} else {screen_input.clone()})
+        }
+    }
+
+    if duration_sec>0 {a.push("-t"); a.push("$duration_sec")}
+    let enc=if (encoder=="auto" || encoder=="hw") && os_name=="macos" {
+        "h264_videotoolbox"
+    } else if encoder=="hw" && os_name=="windows" {
+        "h264_nvenc"
+    } else if !encoder.is_empty() && encoder!="auto" && encoder!="sw" {
+        encoder.clone()
+    } else {
+        "libx264"
+    }
+    a.push("-c:v"); a.push(enc.clone())
+    if enc=="libx264" {
+        a.push("-preset"); a.push("ultrafast")
+        a.push("-tune"); a.push("zerolatency")
+    } else if enc=="h264_videotoolbox" {
+        a.push("-allow_sw"); a.push("0")
+        a.push("-realtime"); a.push("1")
+        a.push("-bf"); a.push("0")
+    }
+    a.push("-pix_fmt"); a.push("yuv420p")
+    a.push("-g"); a.push("1")
+    a.push("-b:v"); a.push(eff_br)
+    a.push("-muxdelay"); a.push("0")
+    a.push("-pes_payload_size"); a.push("0")
+    a.push("-omit_video_pes_length"); a.push("0")
+    a.push("-mpegts_flags"); a.push("+pat_pmt_at_frames")
+    a.push("-f"); a.push("mpegts")
+    a.push("pipe:1")
+    a
+}
+
+priv fn unix_now() -> u64 needs {std.sys.Clock} {
+    let ns=std.sys.Clock.wall().ns
+    if ns<=0 {0} else {(ns/1000000000).to_u64()}
+}
+
+priv fn new_req_id() -> str needs {std.sys.Clock,std.sys.Random} {
+    let ts=unix_now()
+    let rand=std.sys.Random.bytes(4) ?? [0,0,0,0]
+    let hex=std.bytes.Bytes.new()
+    for b in rand {hex.push_hex(b.to_u64(),2,.Lower)}
+    let suffix=hex.to_str() ?? "00000000"
+    "s-${ts}-${suffix}"
+}

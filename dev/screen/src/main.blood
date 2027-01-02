@@ -1,0 +1,555 @@
+namespace screen
+
+// CLI entrypoint for `portal-screen` (signed Portal plugin `screen`).
+// Full cross-platform desktop automation: click, move, drag, scroll, type, key,
+// screenshot & region crop, native OCR (+ click-by-text), app focus, window tiling &
+// organization, desktop MP4 video recording, and live QUIC desktop streaming via portal-media.
+
+priv fn write_stdout(s:[u8]) needs {std.sys.Stdio} {
+    let _=try {std.sys.Stdio.write_out(s)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn usage() -> str {
+    "usage: portal-screen --self-check | doctor | version
+       portal-screen worker [--host NAME] [--interval SEC] [--once] [--portal BIN]
+       portal-screen nodes [--portal BIN]
+       portal-screen displays [--node PEER] [--portal BIN]
+       portal-screen windows [--app FILTER] [--node PEER] [--portal BIN]
+       portal-screen click (--x X --y Y | --text TEXT) [--button left|right|middle] [--double]
+                           [--display N] [--node PEER] [--portal BIN]
+       portal-screen move --x X --y Y [--node PEER] [--portal BIN]
+       portal-screen drag --x1 X --y1 Y --x2 X --y2 Y [--node PEER] [--portal BIN]
+       portal-screen scroll --x X --y Y --dy N [--dx N] [--node PEER] [--portal BIN]
+       portal-screen type <text> [--enter] [--delay-ms N] [--node PEER] [--portal BIN]
+       portal-screen key <Key> [--mods cmd,ctrl,alt,shift] [--node PEER] [--portal BIN]
+       portal-screen shot [--out FILE.png] [--x X --y Y --w W --h H] [--display N] [--window TITLE]
+                          [--node PEER] [--portal BIN]
+       portal-screen ocr [--image FILE.png | --x X --y Y --w W --h H | --display N | --window TITLE]
+                         [--find TEXT] [--node PEER] [--portal BIN]
+       portal-screen focus <app-or-title> [--pid PID] [--node PEER] [--portal BIN]
+       portal-screen arrange <left|right|top|bottom|maximize|center|minimize|move|split|grid|cascade>
+                             [--app NAME] [--apps A,B,...] [--display N] [--x X --y Y --w W --h H]
+                             [--node PEER] [--portal BIN]
+       portal-screen record [--out FILE.mp4] [--duration SEC] [--fps N] [--x X --y Y --w W --h H]
+                            [--display N] [--bitrate 5M] [--encoder auto|hw|sw] [--dry-run]
+                            [--pull] [--node PEER] [--portal BIN]
+       portal-screen stream start --to RECEIVER_KEY [--display N] [--x X --y Y --w W --h H]
+                                  [--fps 24] [--bitrate 4M] [--encoder auto|hw|sw] [--duration SEC]
+                                  [--dry-run] [--node PEER] [--portal BIN]
+       portal-screen stream recv SENDER_KEY [--out FILE.ts] [--dry-run]
+       portal-screen stream status | stop [--node PEER] [--portal BIN]
+"
+}
+
+priv fn pad_right(s:str,w:u64) -> str {
+    let t=trunc_str(clean_control(s),w)
+    if t.len()>=w {return t}
+    let b=std.bytes.Bytes.with_capacity(w)
+    b.push_str(t)
+    for _ in 0..(w-t.len()) {b.push_byte(32)}
+    b.to_str() ?? t
+}
+
+priv fn cmd_self_check() -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let host=detect_hostname()
+    let mbin=find_media_bin()
+    let has_media=(std.sys.Fs.exists(mbin) ?? false) || has_cli("portal-media")
+    write_stdout(
+        "OK portal-screen host=$host platform=${host_os_label()}-${host_arch_label()} ffmpeg=${has_cli("ffmpeg")} media=$has_media ocr=${has_ocr_backend()}\n"
+    )
+    0
+}
+
+priv fn cmd_doctor(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen doctor: unknown flag ${args[i]}"); return 2}
+    }
+    let host=detect_hostname()
+    let pbin=find_portal_bin(portal_override)
+    let (portal_ok,_)=run_portal(pbin,["--help"])
+    let mbin=find_media_bin()
+    let has_media=(std.sys.Fs.exists(mbin) ?? false) || has_cli("portal-media")
+    let ds=os_list_displays()
+    let perms_line=""
+    if std.os.macos() {
+        let (pok,pout,_)=run_mac_helper(["perms"],CMD_TIMEOUT_NS)
+        if pok {perms_line="macos_perms:    ${pout.trim()}\n"}
+    }
+    write_stdout(
+        "plugin:         $PLUGIN_NAME $PLUGIN_VERSION (${host_os_label()}/${host_arch_label()}, $PLUGIN_RUNTIME)\nhost:           $host\nportal:         $pbin (ok=$portal_ok)\nportal_media:   $mbin (ok=$has_media)\nffmpeg:         ${has_cli("ffmpeg")}\nocr_backend:    ${has_ocr_backend()}\ndisplays:       ${ds.len()}\n$perms_line"
+    )
+    if !portal_ok {return 3}
+    0
+}
+
+priv fn cmd_nodes(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let portal_override=""
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen nodes: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let nodes=load_all_nodes(pbin)
+    if nodes.is_empty() {
+        write_stdout("No Portal screen workers advertised yet. Run: portal-screen worker\n")
+        return 0
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_str("${pad_right("HOST",16)} ${pad_right("PLATFORM",12)} ${pad_right("DISPLAYS",9)} ${pad_right("OCR",5)} ${pad_right("FFMPEG",7)} ${pad_right("QUIC",6)} PORTAL_ID\n")
+    for n in nodes {
+        let pid_s=if n.portal_id.len()>12 {n.portal_id[0..12]} else {n.portal_id}
+        out.push_str("${pad_right(n.host,16)} ${pad_right("${n.os}/${n.arch}",12)} ${pad_right("${n.displays.len()}",9)} ${pad_right(if n.has_ocr {"yes"} else {"no"},5)} ${pad_right(if n.has_ffmpeg {"yes"} else {"no"},7)} ${pad_right(if n.has_media {"yes"} else {"no"},6)} $pid_s\n")
+    }
+    write_stdout(out)
+    0
+}
+
+priv fn print_result(res:ScreenResult) -> u8 needs {std.sys.Stdio} {
+    for l in res.lines {write_stdout("$l\n")}
+    if !res.summary.is_empty() {
+        if res.ok {write_stdout("${res.summary}\n")}
+        else {std.sys.Stdio.eprintln("portal-screen ${res.op}: ${res.summary}")}
+    }
+    if res.ok {0} else {1}
+}
+
+priv fn run_or_dispatch(
+    pbin:str,local_host:str,req:ScreenRequest,wait_sec:u64,local_out:str
+) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    if !req.target_node.is_empty() && req.target_node!=local_host {
+        let (_,res)=dispatch_remote_request(pbin,req,wait_sec,local_out)
+        return print_result(res)
+    }
+    let res=execute_request_local(pbin,local_host,req)
+    print_result(res)
+}
+
+priv fn empty_req(op:str,from_node:str,target_node:str) -> ScreenRequest needs {std.sys.Clock,std.sys.Random} {
+    ScreenRequest {
+        req_id:new_req_id(),target_node:target_node.clone(),from_node:from_node.clone(),
+        op:op.clone(),x:0,y:0,w:0,h:0,x2:0,y2:0,display:-1,count:0,duration_sec:0,fps:0,
+        flags:0,str1:"",str2:"",str3:"",created_at:unix_now()
+    }
+}
+
+priv fn cmd_simple_query(op:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""; let filter=""
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if (f=="--app" || f=="--filter") && i+1<args.len() {filter=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen $op: unknown flag $f"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req(op,local_host,target_node)
+    req.str1=filter
+    run_or_dispatch(pbin,local_host,req,20,"")
+}
+
+priv fn cmd_click(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let x:i64=0; let y:i64=0; let has_xy=false; let btn="left"; let dbl=false; let text_q=""; let disp:i64=-1
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--x" && i+1<args.len() {x=parse_i64_digits(args[i+1]); has_xy=true; i+=2}
+        else if f=="--y" && i+1<args.len() {y=parse_i64_digits(args[i+1]); has_xy=true; i+=2}
+        else if f=="--button" && i+1<args.len() {btn=args[i+1].clone(); i+=2}
+        else if f=="--double" {dbl=true; i+=1}
+        else if f=="--text" && i+1<args.len() {text_q=args[i+1].clone(); i+=2}
+        else if f=="--display" && i+1<args.len() {disp=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen click: unknown flag $f"); return 2}
+    }
+    if !has_xy && text_q.is_empty() {
+        std.sys.Stdio.eprintln("portal-screen click: pass --x X --y Y or --text TEXT")
+        return 2
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("click",local_host,target_node)
+    req.x=x; req.y=y; req.display=disp; req.str1=btn; req.str2=text_q
+    if dbl {req.flags=req.flags|FLAG_DOUBLE}
+    run_or_dispatch(pbin,local_host,req,30,"")
+}
+
+priv fn cmd_pointer(op:str,args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let x:i64=0; let y:i64=0; let x2:i64=0; let y2:i64=0
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if (f=="--x" || f=="--x1") && i+1<args.len() {x=parse_i64_digits(args[i+1]); i+=2}
+        else if (f=="--y" || f=="--y1") && i+1<args.len() {y=parse_i64_digits(args[i+1]); i+=2}
+        else if (f=="--x2" || f=="--dx") && i+1<args.len() {x2=parse_i64_digits(args[i+1]); i+=2}
+        else if (f=="--y2" || f=="--dy") && i+1<args.len() {y2=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen $op: unknown flag $f"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req(op,local_host,target_node)
+    req.x=x; req.y=y; req.x2=x2; req.y2=y2
+    run_or_dispatch(pbin,local_host,req,20,"")
+}
+
+priv fn cmd_type(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let enter=false; let delay_ms:u64=6; let parts=Vec.new<str>()
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--enter" {enter=true; i+=1}
+        else if f=="--delay-ms" && i+1<args.len() {delay_ms=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {parts.push(f.clone()); i+=1}
+    }
+    let text=std.text.join(parts," ")
+    if text.is_empty() {std.sys.Stdio.eprintln("portal-screen type: text is required"); return 2}
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("type",local_host,target_node)
+    req.str1=text; req.count=delay_ms
+    if enter {req.flags=req.flags|FLAG_ENTER}
+    run_or_dispatch(pbin,local_host,req,20,"")
+}
+
+priv fn cmd_key(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""; let key_name=""; let mods=""
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--mods" && i+1<args.len() {mods=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if key_name.is_empty() && !f.starts_with("-") {key_name=f.clone(); i+=1}
+        else {std.sys.Stdio.eprintln("portal-screen key: unknown flag $f"); return 2}
+    }
+    if key_name.is_empty() {std.sys.Stdio.eprintln("portal-screen key: key name is required"); return 2}
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("key",local_host,target_node)
+    req.str1=key_name; req.str2=mods
+    run_or_dispatch(pbin,local_host,req,20,"")
+}
+
+priv fn cmd_shot(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let out_path=""; let win_title=""; let x:i64=0; let y:i64=0; let w:i64=0; let h:i64=0; let disp:i64=-1
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--out" && i+1<args.len() {out_path=args[i+1].clone(); i+=2}
+        else if f=="--x" && i+1<args.len() {x=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--y" && i+1<args.len() {y=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--w" && i+1<args.len() {w=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--h" && i+1<args.len() {h=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--display" && i+1<args.len() {disp=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--window" && i+1<args.len() {win_title=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen shot: unknown flag $f"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("shot",local_host,target_node)
+    req.x=x; req.y=y; req.w=w; req.h=h; req.display=disp; req.str1=win_title
+    let is_remote=!target_node.is_empty() && target_node!=local_host
+    if is_remote {
+        req.flags=req.flags|FLAG_PULL
+        let local_save=if out_path.is_empty() {"${req.req_id}.png"} else {out_path}
+        return run_or_dispatch(pbin,local_host,req,45,local_save)
+    }
+    req.str2=out_path
+    run_or_dispatch(pbin,local_host,req,30,"")
+}
+
+priv fn cmd_ocr(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let img_path=""; let find_q=""; let win_title=""; let x:i64=0; let y:i64=0; let w:i64=0; let h:i64=0; let disp:i64=-1
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--image" && i+1<args.len() {img_path=args[i+1].clone(); i+=2}
+        else if f=="--find" && i+1<args.len() {find_q=args[i+1].clone(); i+=2}
+        else if f=="--x" && i+1<args.len() {x=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--y" && i+1<args.len() {y=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--w" && i+1<args.len() {w=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--h" && i+1<args.len() {h=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--display" && i+1<args.len() {disp=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--window" && i+1<args.len() {win_title=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen ocr: unknown flag $f"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("ocr",local_host,target_node)
+    req.x=x; req.y=y; req.w=w; req.h=h; req.display=disp
+    req.str1=img_path; req.str2=find_q; req.str3=win_title
+    run_or_dispatch(pbin,local_host,req,45,"")
+}
+
+priv fn cmd_focus(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""; let query=""; let pid:u64=0
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--pid" && i+1<args.len() {pid=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--app" && i+1<args.len() {query=args[i+1].clone(); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if query.is_empty() && !f.starts_with("-") {query=f.clone(); i+=1}
+        else {std.sys.Stdio.eprintln("portal-screen focus: unknown flag $f"); return 2}
+    }
+    if query.is_empty() && pid==0 {std.sys.Stdio.eprintln("portal-screen focus: app name or --pid is required"); return 2}
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("focus",local_host,target_node)
+    req.str1=query; req.count=pid
+    run_or_dispatch(pbin,local_host,req,20,"")
+}
+
+priv fn cmd_arrange(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let layout=""; let apps=""; let disp:i64=-1; let x:i64=0; let y:i64=0; let w:i64=0; let h:i64=0
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if (f=="--app" || f=="--apps") && i+1<args.len() {apps=args[i+1].clone(); i+=2}
+        else if f=="--display" && i+1<args.len() {disp=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--x" && i+1<args.len() {x=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--y" && i+1<args.len() {y=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--w" && i+1<args.len() {w=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--h" && i+1<args.len() {h=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if layout.is_empty() && !f.starts_with("-") {layout=f.clone(); i+=1}
+        else {std.sys.Stdio.eprintln("portal-screen arrange: unknown flag $f"); return 2}
+    }
+    if layout.is_empty() {layout="grid"}
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("arrange",local_host,target_node)
+    req.str1=layout; req.str2=apps; req.display=disp; req.x=x; req.y=y; req.w=w; req.h=h
+    run_or_dispatch(pbin,local_host,req,25,"")
+}
+
+priv fn cmd_record(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    let target_node=""; let host_override=""; let portal_override=""
+    let out_path=""; let dur:u64=10; let fps:u64=30; let bitrate="5M"; let enc="auto"
+    let x:i64=0; let y:i64=0; let w:i64=0; let h:i64=0; let disp:i64=-1
+    let dry_run=false; let pull=false
+    let i:u64=0
+    while i<args.len() {
+        let f=args[i]
+        if f=="--out" && i+1<args.len() {out_path=args[i+1].clone(); i+=2}
+        else if f=="--duration" && i+1<args.len() {dur=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--fps" && i+1<args.len() {fps=parse_u64_digits(args[i+1]); i+=2}
+        else if f=="--bitrate" && i+1<args.len() {bitrate=args[i+1].clone(); i+=2}
+        else if f=="--encoder" && i+1<args.len() {enc=args[i+1].clone(); i+=2}
+        else if f=="--x" && i+1<args.len() {x=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--y" && i+1<args.len() {y=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--w" && i+1<args.len() {w=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--h" && i+1<args.len() {h=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--display" && i+1<args.len() {disp=parse_i64_digits(args[i+1]); i+=2}
+        else if f=="--dry-run" {dry_run=true; i+=1}
+        else if f=="--pull" {pull=true; i+=1}
+        else if f=="--node" && i+1<args.len() {target_node=sanitize_name(args[i+1]); i+=2}
+        else if f=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if f=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen record: unknown flag $f"); return 2}
+    }
+    if dry_run {
+        let os_name=host_os_label()
+        let ff=build_record_ffmpeg_args(os_name,"",x,y,w,h,fps,dur,bitrate,enc,if out_path.is_empty() {"capture.mp4"} else {out_path})
+        write_stdout("ffmpeg\t${std.text.join(ff,"\t")}\n")
+        return 0
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("record",local_host,target_node)
+    req.x=x; req.y=y; req.w=w; req.h=h; req.display=disp; req.fps=fps; req.duration_sec=dur
+    req.str3=bitrate
+    if enc=="hw" {req.flags=req.flags|FLAG_HW_ENC} else if enc=="sw" {req.flags=req.flags|FLAG_SW_ENC}
+    let is_remote=!target_node.is_empty() && target_node!=local_host
+    if is_remote {
+        if pull {req.flags=req.flags|FLAG_PULL}
+        let save_as=if pull {if out_path.is_empty() {"${req.req_id}.mp4"} else {out_path}} else {""}
+        return run_or_dispatch(pbin,local_host,req,dur+45,save_as)
+    }
+    req.str2=out_path
+    run_or_dispatch(pbin,local_host,req,dur+45,"")
+}
+
+priv fn cmd_stream(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Process,std.sys.Stdio} {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: portal-screen stream <start|recv|status|stop> [flags]")
+        return 2
+    }
+    let sub=args[0]
+    let rest=args[1..args.len()]
+    if sub=="status" || sub=="stop" {
+        return cmd_simple_query("stream_$sub",rest)
+    }
+    if sub=="recv" {
+        let sender_key=""; let out_file=""; let dry_run=false
+        let i:u64=0
+        while i<rest.len() {
+            let f=rest[i]
+            if f=="--out" && i+1<rest.len() {out_file=rest[i+1].clone(); i+=2}
+            else if f=="--dry-run" {dry_run=true; i+=1}
+            else if sender_key.is_empty() && !f.starts_with("-") {sender_key=f.clone(); i+=1}
+            else {std.sys.Stdio.eprintln("portal-screen stream recv: unknown flag $f"); return 2}
+        }
+        if sender_key.is_empty() {std.sys.Stdio.eprintln("portal-screen stream recv: SENDER_KEY is required"); return 2}
+        let mbin=find_media_bin()
+        if dry_run {
+            let tail=if out_file.is_empty() {""} else {" > $out_file"}
+            write_stdout("$mbin recv $sender_key$tail\n")
+            return 0
+        }
+        let (ok,code,_,out,err)=run_cmd(mbin,["recv",sender_key.clone()],"",3600000000000)
+        if !out_file.is_empty() {
+            let _=try {std.sys.write_text(out_file,out)?;true} catch {std.sys.IoError {..}=>false}
+        } else if !out.is_empty() {
+            write_stdout(out)
+        }
+        if !err.is_empty() {std.sys.Stdio.eprintln(err.trim())}
+        return if ok && code==0 {0} else {1}
+    }
+    if sub!="start" {
+        std.sys.Stdio.eprintln("portal-screen stream: unknown subcommand '$sub'")
+        return 2
+    }
+    let target_node=""; let host_override=""; let portal_override=""
+    let to_key=""; let fps:u64=24; let dur:u64=0; let bitrate="4M"; let enc="auto"
+    let x:i64=0; let y:i64=0; let w:i64=0; let h:i64=0; let disp:i64=-1; let dry_run=false
+    let i:u64=0
+    while i<rest.len() {
+        let f=rest[i]
+        if f=="--to" && i+1<rest.len() {to_key=rest[i+1].clone(); i+=2}
+        else if f=="--fps" && i+1<rest.len() {fps=parse_u64_digits(rest[i+1]); i+=2}
+        else if f=="--duration" && i+1<rest.len() {dur=parse_u64_digits(rest[i+1]); i+=2}
+        else if f=="--bitrate" && i+1<rest.len() {bitrate=rest[i+1].clone(); i+=2}
+        else if f=="--encoder" && i+1<rest.len() {enc=rest[i+1].clone(); i+=2}
+        else if f=="--x" && i+1<rest.len() {x=parse_i64_digits(rest[i+1]); i+=2}
+        else if f=="--y" && i+1<rest.len() {y=parse_i64_digits(rest[i+1]); i+=2}
+        else if f=="--w" && i+1<rest.len() {w=parse_i64_digits(rest[i+1]); i+=2}
+        else if f=="--h" && i+1<rest.len() {h=parse_i64_digits(rest[i+1]); i+=2}
+        else if f=="--display" && i+1<rest.len() {disp=parse_i64_digits(rest[i+1]); i+=2}
+        else if f=="--dry-run" {dry_run=true; i+=1}
+        else if f=="--node" && i+1<rest.len() {target_node=sanitize_name(rest[i+1]); i+=2}
+        else if f=="--host" && i+1<rest.len() {host_override=sanitize_name(rest[i+1]); i+=2}
+        else if f=="--portal" && i+1<rest.len() {portal_override=rest[i+1].clone(); i+=2}
+        else {std.sys.Stdio.eprintln("portal-screen stream start: unknown flag $f"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let local_host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    let req=empty_req("stream_start",local_host,target_node)
+    req.x=x; req.y=y; req.w=w; req.h=h; req.display=disp; req.fps=fps; req.duration_sec=dur
+    req.str2=to_key; req.str3=bitrate
+    if enc=="hw" {req.flags=req.flags|FLAG_HW_ENC} else if enc=="sw" {req.flags=req.flags|FLAG_SW_ENC}
+    if dry_run {
+        let (ok,msg,lines)=start_desktop_stream(req,true)
+        for l in lines {write_stdout("$l\n")}
+        if ok {write_stdout("$msg\n"); return 0}
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    run_or_dispatch(pbin,local_host,req,30,"")
+}
+
+priv fn worker_tick(pbin:str,host:str) -> u64 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    publish_node_info(pbin,host)
+    let done_ids=Set.new<str>()
+    for r in portal_kv_ls(pbin,"screen/res/") {
+        let (_,v)=r
+        match decode_res_hex(v) {
+            .Some(res)=>{let _=done_ids.insert(res.req_id.clone())},
+            .None=>{}
+        }
+    }
+    let reqs=load_pending_requests(pbin,host)
+    let executed:u64=0
+    for req in reqs {
+        if done_ids.contains(req.req_id) {continue}
+        let res=execute_request_local(pbin,host,req)
+        let compact=compact_res_for_kv(res)
+        let _=portal_kv_put(pbin,"screen/res/${req.req_id}",encode_res_hex(compact))
+        executed+=1
+    }
+    executed
+}
+
+priv fn cmd_worker(args:[str]) -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let host_override=""; let portal_override=""; let interval:u64=2; let once=false
+    let i:u64=0
+    while i<args.len() {
+        if args[i]=="--host" && i+1<args.len() {host_override=sanitize_name(args[i+1]); i+=2}
+        else if args[i]=="--portal" && i+1<args.len() {portal_override=args[i+1].clone(); i+=2}
+        else if args[i]=="--interval" && i+1<args.len() {
+            let v=parse_u64_digits(args[i+1])
+            interval=if v<1 {1} else if v>60 {60} else {v}
+            i+=2
+        }
+        else if args[i]=="--once" {once=true; i+=1}
+        else {std.sys.Stdio.eprintln("portal-screen worker: unknown flag ${args[i]}"); return 2}
+    }
+    let pbin=find_portal_bin(portal_override)
+    let host=if host_override.is_empty() {detect_hostname()} else {host_override}
+    write_stdout("portal-screen worker host=$host interval=${interval}s once=$once\n")
+    while true {
+        let _=worker_tick(pbin,host)
+        if once {break}
+        std.time.sleep(std.time.seconds(interval.to_i64()))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide {std.sys.Host} {
+        let a=std.os.args()
+        if a.is_empty() {return cmd_worker([])}
+        let sub=a[0]
+        if sub=="-h" || sub=="--help" || sub=="help" {write_stdout(usage()); return 0}
+        if sub=="version" || sub=="--version" || sub=="-V" {write_stdout("portal-screen $PLUGIN_VERSION\n"); return 0}
+        if sub=="--self-check" {return cmd_self_check()}
+        let rest=a.view_of()[1..a.len()]
+        if sub=="doctor" {return cmd_doctor(rest)}
+        if sub=="nodes" {return cmd_nodes(rest)}
+        if sub=="worker" {return cmd_worker(rest)}
+        if sub=="displays" || sub=="windows" {return cmd_simple_query(sub,rest)}
+        if sub=="click" {return cmd_click(rest)}
+        if sub=="move" || sub=="drag" || sub=="scroll" {return cmd_pointer(sub,rest)}
+        if sub=="type" {return cmd_type(rest)}
+        if sub=="key" {return cmd_key(rest)}
+        if sub=="shot" || sub=="screenshot" {return cmd_shot(rest)}
+        if sub=="ocr" {return cmd_ocr(rest)}
+        if sub=="focus" {return cmd_focus(rest)}
+        if sub=="arrange" || sub=="tile" {return cmd_arrange(rest)}
+        if sub=="record" {return cmd_record(rest)}
+        if sub=="stream" {return cmd_stream(rest)}
+        std.sys.Stdio.eprintln("portal-screen: unknown command '$sub'. See portal-screen --help")
+        2
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "portal_screen"
+    src: "src"
+    entry: "screen.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
+    toolchain: "0.0.30"
+}

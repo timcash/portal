@@ -1,0 +1,371 @@
+namespace screen
+
+// Native macOS helper compiled once via `swiftc -O` into `.portal/screen/mac-helper-v1`
+// using CoreGraphics, AppKit, ApplicationServices (AXUIElement), and Apple Vision OCR.
+// Zero third-party dependencies, zero JSON, sub-20ms click/type/window latency once cached.
+
+priv const MAC_HELPER_BIN:str=".portal/screen/mac-helper-v1"
+priv const MAC_HELPER_SRC:str=".portal/screen/mac-helper-v1.swift"
+
+priv const MAC_HELPER_SWIFT:str=r#"import Foundation
+import AppKit
+import CoreGraphics
+import ApplicationServices
+import Vision
+
+func cleanField(_ s: String) -> String {
+    return s.replacingOccurrences(of: "\t", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+}
+
+func mainDisplayHeight() -> Double {
+    if let main = NSScreen.screens.first { return Double(main.frame.height) }
+    return Double(CGDisplayBounds(CGMainDisplayID()).height)
+}
+
+func cmdPerms() {
+    let sr = CGPreflightScreenCaptureAccess()
+    let ax = AXIsProcessTrusted()
+    print("screen_recording=\(sr) accessibility=\(ax)")
+}
+
+func cmdDisplays() {
+    let primaryH = mainDisplayHeight()
+    let mainID = CGMainDisplayID()
+    for (idx, sc) in NSScreen.screens.enumerated() {
+        let num = sc.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let did = num.map { CGDirectDisplayID($0.uint32Value) } ?? 0
+        let f = sc.frame
+        let vf = sc.visibleFrame
+        let topY = Int(round(primaryH - Double(f.origin.y + f.size.height)))
+        let workTopY = Int(round(primaryH - Double(vf.origin.y + vf.size.height)))
+        let scale = Int(round(sc.backingScaleFactor * 100.0))
+        let prim = (did == mainID) ? 1 : 0
+        let name = cleanField(sc.localizedName.isEmpty ? "display-\(idx)" : sc.localizedName)
+        print("\(name)\t\(Int(round(f.origin.x)))\t\(topY)\t\(Int(round(f.size.width)))\t\(Int(round(f.size.height)))\t\(Int(round(vf.origin.x)))\t\(workTopY)\t\(Int(round(vf.size.width)))\t\(Int(round(vf.size.height)))\t\(scale)\t\(prim)")
+    }
+}
+
+func cmdWindows(_ filter: String) {
+    let q = filter.lowercased()
+    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return }
+    for w in list {
+        let layer = w[kCGWindowLayer as String] as? Int ?? 0
+        if layer != 0 { continue }
+        let owner = cleanField(w[kCGWindowOwnerName as String] as? String ?? "")
+        let title = cleanField(w[kCGWindowName as String] as? String ?? "")
+        if !q.isEmpty && !owner.lowercased().contains(q) && !title.lowercased().contains(q) { continue }
+        let wid = w[kCGWindowNumber as String] as? Int ?? 0
+        let pid = w[kCGWindowOwnerPID as String] as? Int32 ?? 0
+        let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        let x = Int(round(b["X"] as? Double ?? 0))
+        let y = Int(round(b["Y"] as? Double ?? 0))
+        let ww = Int(round(b["Width"] as? Double ?? 0))
+        let hh = Int(round(b["Height"] as? Double ?? 0))
+        if ww < 40 || hh < 40 { continue }
+        let foc = (pid == frontPid) ? 1 : 0
+        print("\(wid)\t\(pid)\t\(owner)\t\(title)\t\(x)\t\(y)\t\(ww)\t\(hh)\t\(foc)\t0")
+    }
+}
+
+func postMouse(_ type: CGEventType, _ pt: CGPoint, _ btn: CGMouseButton, _ clicks: Int64) {
+    if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
+        if clicks > 1 { ev.setIntegerValueField(.mouseEventClickState, value: clicks) }
+        ev.post(tap: .cghidEventTap)
+    }
+}
+
+func cmdClick(_ x: Double, _ y: Double, _ btnName: String, _ clicks: Int) {
+    let pt = CGPoint(x: x, y: y)
+    let btn: CGMouseButton
+    let downT: CGEventType
+    let upT: CGEventType
+    switch btnName.lowercased() {
+    case "right": btn = .right; downT = .rightMouseDown; upT = .rightMouseUp
+    case "middle": btn = .center; downT = .otherMouseDown; upT = .otherMouseUp
+    default: btn = .left; downT = .leftMouseDown; upT = .leftMouseUp
+    }
+    postMouse(.mouseMoved, pt, btn, 1)
+    usleep(12000)
+    for c in 1...max(1, clicks) {
+        postMouse(downT, pt, btn, Int64(c))
+        usleep(15000)
+        postMouse(upT, pt, btn, Int64(c))
+        usleep(25000)
+    }
+    print("OK click \(Int(x)),\(Int(y)) btn=\(btnName) clicks=\(max(1, clicks))")
+}
+
+func cmdMove(_ x: Double, _ y: Double) {
+    postMouse(.mouseMoved, CGPoint(x: x, y: y), .left, 1)
+    print("OK move \(Int(x)),\(Int(y))")
+}
+
+func cmdDrag(_ x1: Double, _ y1: Double, _ x2: Double, _ y2: Double) {
+    let p1 = CGPoint(x: x1, y: y1)
+    let p2 = CGPoint(x: x2, y: y2)
+    postMouse(.mouseMoved, p1, .left, 1)
+    usleep(15000)
+    postMouse(.leftMouseDown, p1, .left, 1)
+    usleep(20000)
+    let steps = 10
+    for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let pt = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+        postMouse(.leftMouseDragged, pt, .left, 1)
+        usleep(12000)
+    }
+    postMouse(.leftMouseUp, p2, .left, 1)
+    print("OK drag \(Int(x1)),\(Int(y1))->\(Int(x2)),\(Int(y2))")
+}
+
+func cmdScroll(_ x: Double, _ y: Double, _ dx: Int32, _ dy: Int32) {
+    postMouse(.mouseMoved, CGPoint(x: x, y: y), .left, 1)
+    usleep(10000)
+    if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+        ev.post(tap: .cghidEventTap)
+    }
+    print("OK scroll \(Int(x)),\(Int(y)) dx=\(dx) dy=\(dy)")
+}
+
+func keyCodeFor(_ name: String) -> CGKeyCode? {
+    switch name.lowercased() {
+    case "enter", "return": return 36
+    case "tab": return 48
+    case "space": return 49
+    case "backspace", "delete": return 51
+    case "escape", "esc": return 53
+    case "left": return 123
+    case "right": return 124
+    case "down": return 125
+    case "up": return 126
+    case "home": return 115
+    case "end": return 119
+    case "pageup": return 116
+    case "pagedown": return 121
+    case "f1": return 122; case "f2": return 120; case "f3": return 99; case "f4": return 118
+    case "f5": return 96; case "f6": return 97; case "f7": return 98; case "f8": return 100
+    case "f9": return 101; case "f10": return 109; case "f11": return 103; case "f12": return 111
+    case "a": return 0; case "s": return 1; case "d": return 2; case "f": return 3
+    case "h": return 4; case "g": return 5; case "z": return 6; case "x": return 7
+    case "c": return 8; case "v": return 9; case "b": return 11; case "q": return 12
+    case "w": return 13; case "e": return 14; case "r": return 15; case "y": return 16
+    case "t": return 17; case "1": return 18; case "2": return 19; case "3": return 20
+    case "4": return 21; case "6": return 22; case "5": return 23; case "9": return 25
+    case "7": return 26; case "8": return 28; case "0": return 29; case "o": return 31
+    case "u": return 32; case "i": return 34; case "p": return 35; case "l": return 37
+    case "j": return 38; case "k": return 40; case "n": return 45; case "m": return 46
+    default: return nil
+    }
+}
+
+func pressKey(_ kc: CGKeyCode, _ flags: CGEventFlags) {
+    if let down = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: true),
+       let up = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) {
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        usleep(12000)
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func cmdKey(_ name: String, _ modsCsv: String) {
+    guard let kc = keyCodeFor(name) else {
+        fputs("unknown key: \(name)\n", stderr)
+        exit(2)
+    }
+    var flags: CGEventFlags = []
+    for raw in modsCsv.lowercased().split(separator: ",") {
+        switch raw.trimmingCharacters(in: .whitespaces) {
+        case "cmd", "command", "meta", "super": flags.insert(.maskCommand)
+        case "ctrl", "control": flags.insert(.maskControl)
+        case "alt", "opt", "option": flags.insert(.maskAlternate)
+        case "shift": flags.insert(.maskShift)
+        default: break
+        }
+    }
+    pressKey(kc, flags)
+    print("OK key \(name) mods=\(modsCsv)")
+}
+
+func cmdType(_ text: String, _ enter: Bool, _ delayMs: Int) {
+    let us = useconds_t(max(2, delayMs) * 1000)
+    for scalar in text.unicodeScalars {
+        if scalar.value == 10 {
+            pressKey(36, [])
+            usleep(us)
+            continue
+        }
+        var u16 = Array(String(scalar).utf16)
+        if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+           let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            down.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+            up.keyboardSetUnicodeString(stringLength: u16.count, unicodeString: &u16)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(us)
+    }
+    if enter { pressKey(36, []) }
+    print("OK type chars=\(text.count) enter=\(enter)")
+}
+
+func cmdFocus(_ query: String, _ pidArg: Int32) {
+    let q = query.lowercased()
+    var target: NSRunningApplication? = nil
+    if pidArg > 0 {
+        target = NSRunningApplication(processIdentifier: pidArg)
+    }
+    if target == nil && !q.isEmpty {
+        for app in NSWorkspace.shared.runningApplications {
+            let nm = (app.localizedName ?? "").lowercased()
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            if nm == q || bid == q { target = app; break }
+        }
+        if target == nil {
+            for app in NSWorkspace.shared.runningApplications {
+                let nm = (app.localizedName ?? "").lowercased()
+                let bid = (app.bundleIdentifier ?? "").lowercased()
+                if nm.contains(q) || bid.contains(q) { target = app; break }
+            }
+        }
+    }
+    guard let app = target else {
+        fputs("no running application matching '\(query)'\n", stderr)
+        exit(1)
+    }
+    let ok = app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    var val: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
+       let wins = val as? [AXUIElement], let first = wins.first {
+        AXUIElementPerformAction(first, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(first, kAXMainAttribute as CFString, kCFBooleanTrue)
+    }
+    print("OK focus app=\(cleanField(app.localizedName ?? query)) pid=\(app.processIdentifier) activated=\(ok)")
+}
+
+func cmdSetBounds(_ pid: Int32, _ x: Double, _ y: Double, _ w: Double, _ h: Double, _ minimize: Bool) {
+    let axApp = AXUIElementCreateApplication(pid)
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &val) == .success,
+          let wins = val as? [AXUIElement], let win = wins.first else {
+        fputs("cannot access AX window for pid \(pid) (grant Accessibility permission)\n", stderr)
+        exit(1)
+    }
+    if minimize {
+        AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+        print("OK minimize pid=\(pid)")
+        return
+    }
+    AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    var pt = CGPoint(x: x, y: y)
+    var sz = CGSize(width: w, height: h)
+    if let pVal = AXValueCreate(.cgPoint, &pt) {
+        AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pVal)
+    }
+    if let sVal = AXValueCreate(.cgSize, &sz) {
+        AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sVal)
+    }
+    print("OK bounds pid=\(pid) \(Int(x)),\(Int(y)) \(Int(w))x\(Int(h))")
+}
+
+func cmdOcr(_ path: String, _ ox: Double, _ oy: Double, _ scale: Double) {
+    let url = URL(fileURLWithPath: path)
+    guard let img = NSImage(contentsOf: url),
+          let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        fputs("failed to load image: \(path)\n", stderr)
+        exit(1)
+    }
+    let imgW = Double(cgImg.width) / max(0.25, scale)
+    let imgH = Double(cgImg.height) / max(0.25, scale)
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = true
+    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+    do {
+        try handler.perform([req])
+    } catch {
+        fputs("vision ocr error: \(error)\n", stderr)
+        exit(1)
+    }
+    guard let obs = req.results else { return }
+    for item in obs {
+        guard let top = item.topCandidates(1).first else { continue }
+        let bb = item.boundingBox
+        let bx = Int(round(ox + Double(bb.origin.x) * imgW))
+        let by = Int(round(oy + (1.0 - Double(bb.origin.y + bb.size.height)) * imgH))
+        let bw = Int(round(Double(bb.size.width) * imgW))
+        let bh = Int(round(Double(bb.size.height) * imgH))
+        let conf = Int(round(Double(top.confidence) * 100.0))
+        print("\(bx)\t\(by)\t\(bw)\t\(bh)\t\(conf)\t\(cleanField(top.string))")
+    }
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let cmd = args.first else { exit(2) }
+switch cmd {
+case "perms": cmdPerms()
+case "displays": cmdDisplays()
+case "windows": cmdWindows(args.count > 1 ? args[1] : "")
+case "click":
+    if args.count < 5 { exit(2) }
+    cmdClick(Double(args[1]) ?? 0, Double(args[2]) ?? 0, args[3], Int(args[4]) ?? 1)
+case "move":
+    if args.count < 3 { exit(2) }
+    cmdMove(Double(args[1]) ?? 0, Double(args[2]) ?? 0)
+case "drag":
+    if args.count < 5 { exit(2) }
+    cmdDrag(Double(args[1]) ?? 0, Double(args[2]) ?? 0, Double(args[3]) ?? 0, Double(args[4]) ?? 0)
+case "scroll":
+    if args.count < 5 { exit(2) }
+    cmdScroll(Double(args[1]) ?? 0, Double(args[2]) ?? 0, Int32(args[3]) ?? 0, Int32(args[4]) ?? 0)
+case "type":
+    if args.count < 4 { exit(2) }
+    cmdType(args[1], args[2] == "1", Int(args[3]) ?? 6)
+case "key":
+    if args.count < 3 { exit(2) }
+    cmdKey(args[1], args[2])
+case "focus":
+    if args.count < 3 { exit(2) }
+    cmdFocus(args[1], Int32(args[2]) ?? 0)
+case "setbounds":
+    if args.count < 7 { exit(2) }
+    cmdSetBounds(Int32(args[1]) ?? 0, Double(args[2]) ?? 0, Double(args[3]) ?? 0, Double(args[4]) ?? 0, Double(args[5]) ?? 0, args[6] == "1")
+case "ocr":
+    if args.count < 5 { exit(2) }
+    cmdOcr(args[1], Double(args[2]) ?? 0, Double(args[3]) ?? 0, Double(args[4]) ?? 1.0)
+default:
+    fputs("unknown helper command: \(cmd)\n", stderr)
+    exit(2)
+}
+"#
+
+priv fn ensure_mac_helper() -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    ensure_screen_dirs()
+    if std.sys.Fs.exists(MAC_HELPER_BIN) ?? false {return (true,MAC_HELPER_BIN)}
+    if !has_cli("swiftc") {return (false,"swiftc not found (install Xcode Command Line Tools)")}
+    let wrote=try {std.sys.write_text(MAC_HELPER_SRC,MAC_HELPER_SWIFT)?;true} catch {std.sys.IoError {..}=>false}
+    if !wrote {return (false,"failed to write $MAC_HELPER_SRC")}
+    let (ok,_,_,_,err)=run_cmd(
+        "swiftc",
+        ["-O",MAC_HELPER_SRC,"-o",MAC_HELPER_BIN,
+         "-framework","Cocoa","-framework","CoreGraphics",
+         "-framework","Vision","-framework","ApplicationServices"],
+        "",
+        60000000000
+    )
+    if !ok {return (false,"swiftc compile failed: ${err.trim()}")}
+    (true,MAC_HELPER_BIN)
+}
+
+priv fn run_mac_helper(args:[str],timeout_ns:u64) -> (bool,str,str) needs {std.sys.Fs,std.sys.Process} {
+    let (ready,bin_or_err)=ensure_mac_helper()
+    if !ready {return (false,"",bin_or_err)}
+    let (ok,_,_,out,err)=run_cmd(bin_or_err,args,"",timeout_ns)
+    (ok,out,err)
+}

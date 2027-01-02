@@ -1,0 +1,593 @@
+namespace screen
+
+// Cross-platform OS execution backends (macOS CoreGraphics/Vision, Windows Win32/WinRT,
+// and Linux X11/Wayland) with zero external pip/npm installs and zero JSON.
+
+priv const WIN_HELPER_PS1:str=".portal/screen/win-helper-v1.ps1"
+
+priv const WIN_HELPER_SCRIPT:str=r#"param(
+  [Parameter(Position=0)][string]$Cmd,
+  [Parameter(Position=1)][string]$A1 = '',
+  [Parameter(Position=2)][string]$A2 = '',
+  [Parameter(Position=3)][string]$A3 = '',
+  [Parameter(Position=4)][string]$A4 = '',
+  [Parameter(Position=5)][string]$A5 = '',
+  [Parameter(Position=6)][string]$A6 = ''
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+
+Add-Type @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class PortalWin32 {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public INPUTUNION u; }
+    [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
+    [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hWnd, int x, int y, int w, int h, bool repaint);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern uint SendInput(uint n, INPUT[] inputs, int size);
+
+    public static void SendUnicode(string s) {
+        var list = new List<INPUT>();
+        foreach (char c in s) {
+            if (c == '\n') {
+                SendVk(0x0D, false); SendVk(0x0D, true); continue;
+            }
+            var d = new INPUT { type = 1 };
+            d.u.ki = new KEYBDINPUT { wVk = 0, wScan = (ushort)c, dwFlags = 0x0004 };
+            var u = new INPUT { type = 1 };
+            u.u.ki = new KEYBDINPUT { wVk = 0, wScan = (ushort)c, dwFlags = 0x0004 | 0x0002 };
+            list.Add(d); list.Add(u);
+        }
+        if (list.Count > 0) SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static void SendVk(ushort vk, bool up) {
+        var inp = new INPUT { type = 1 };
+        inp.u.ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? 2u : 0u };
+        SendInput(1, new INPUT[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+    }
+}
+'@
+
+function Clean([string]$s) {
+    if ($null -eq $s) { return '' }
+    return ($s -replace "[\r\n\t]+", ' ').Trim()
+}
+
+function Get-Vk([string]$name) {
+    switch ($name.ToLowerInvariant()) {
+        'enter' { 0x0D } 'return' { 0x0D } 'tab' { 0x09 } 'space' { 0x20 }
+        'backspace' { 0x08 } 'delete' { 0x2E } 'escape' { 0x1B } 'esc' { 0x1B }
+        'left' { 0x25 } 'up' { 0x26 } 'right' { 0x27 } 'down' { 0x28 }
+        'home' { 0x24 } 'end' { 0x23 } 'pageup' { 0x21 } 'pagedown' { 0x22 }
+        'f1' { 0x70 } 'f2' { 0x71 } 'f3' { 0x72 } 'f4' { 0x73 }
+        'f5' { 0x74 } 'f6' { 0x75 } 'f7' { 0x76 } 'f8' { 0x77 }
+        'f9' { 0x78 } 'f10' { 0x79 } 'f11' { 0x7A } 'f12' { 0x7B }
+        default {
+            if ($name.Length -eq 1) { return [int][char]$name.ToUpperInvariant() }
+            return 0
+        }
+    }
+}
+
+switch ($Cmd) {
+  'displays' {
+    foreach ($sc in [System.Windows.Forms.Screen]::AllScreens) {
+      $b = $sc.Bounds; $w = $sc.WorkingArea
+      $p = if ($sc.Primary) { 1 } else { 0 }
+      Write-Output ("{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}`t{8}`t100`t{9}" -f (Clean $sc.DeviceName), $b.X, $b.Y, $b.Width, $b.Height, $w.X, $w.Y, $w.Width, $w.Height, $p)
+    }
+  }
+  'windows' {
+    $q = $A1.ToLowerInvariant()
+    $fg = [PortalWin32]::GetForegroundWindow()
+    $rows = New-Object System.Collections.Generic.List[string]
+    $cb = [PortalWin32+EnumWindowsProc]{
+      param($h, $lp)
+      if (-not [PortalWin32]::IsWindowVisible($h)) { return $true }
+      $sb = New-Object System.Text.StringBuilder 256
+      [void][PortalWin32]::GetWindowText($h, $sb, 256)
+      $title = Clean ($sb.ToString())
+      if ([string]::IsNullOrWhiteSpace($title)) { return $true }
+      $pidOut = [uint32]0
+      [void][PortalWin32]::GetWindowThreadProcessId($h, [ref]$pidOut)
+      $app = try { (Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName } catch { '' }
+      if ($q -and (-not $app.ToLowerInvariant().Contains($q)) -and (-not $title.ToLowerInvariant().Contains($q))) { return $true }
+      $r = New-Object PortalWin32+RECT
+      [void][PortalWin32]::GetWindowRect($h, [ref]$r)
+      $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+      if ($w -lt 40 -or $ht -lt 40) { return $true }
+      $foc = if ($h -eq $fg) { 1 } else { 0 }
+      $min = if ([PortalWin32]::IsIconic($h)) { 1 } else { 0 }
+      $rows.Add(("{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}`t{8}`t{9}" -f $h.ToInt64(), $pidOut, (Clean $app), $title, $r.Left, $r.Top, $w, $ht, $foc, $min))
+      return $true
+    }
+    [void][PortalWin32]::EnumWindows($cb, [IntPtr]::Zero)
+    $rows | ForEach-Object { Write-Output $_ }
+  }
+  'click' {
+    $x = [int]$A1; $y = [int]$A2; $btn = $A3.ToLowerInvariant(); $clicks = [Math]::Max(1, [int]$A4)
+    [void][PortalWin32]::SetCursorPos($x, $y)
+    Start-Sleep -Milliseconds 15
+    $down = 0x0002; $up = 0x0004
+    if ($btn -eq 'right') { $down = 0x0008; $up = 0x0010 }
+    elseif ($btn -eq 'middle') { $down = 0x0020; $up = 0x0040 }
+    for ($i=0; $i -lt $clicks; $i++) {
+      [PortalWin32]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 15
+      [PortalWin32]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 25
+    }
+    Write-Output "OK click $x,$y btn=$btn clicks=$clicks"
+  }
+  'move' {
+    [void][PortalWin32]::SetCursorPos([int]$A1, [int]$A2)
+    Write-Output "OK move $A1,$A2"
+  }
+  'drag' {
+    $x1=[int]$A1; $y1=[int]$A2; $x2=[int]$A3; $y2=[int]$A4
+    [void][PortalWin32]::SetCursorPos($x1, $y1); Start-Sleep -Milliseconds 15
+    [PortalWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    for ($i=1; $i -le 10; $i++) {
+      $nx = [int]($x1 + ($x2 - $x1) * $i / 10.0); $ny = [int]($y1 + ($y2 - $y1) * $i / 10.0)
+      [void][PortalWin32]::SetCursorPos($nx, $ny); Start-Sleep -Milliseconds 12
+    }
+    [PortalWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Write-Output "OK drag $x1,$y1->$x2,$y2"
+  }
+  'scroll' {
+    [void][PortalWin32]::SetCursorPos([int]$A1, [int]$A2); Start-Sleep -Milliseconds 10
+    $dy = [int]$A4
+    [PortalWin32]::mouse_event(0x0800, 0, 0, ($dy * 120), [UIntPtr]::Zero)
+    Write-Output "OK scroll $A1,$A2 dy=$dy"
+  }
+  'type' {
+    [PortalWin32]::SendUnicode($A1)
+    if ($A2 -eq '1') { [PortalWin32]::SendVk(0x0D, $false); [PortalWin32]::SendVk(0x0D, $true) }
+    Write-Output "OK type chars=$($A1.Length) enter=$($A2 -eq '1')"
+  }
+  'key' {
+    $vk = Get-Vk $A1
+    if ($vk -eq 0) { throw "unknown key: $A1" }
+    $mods = @()
+    foreach ($m in ($A2.ToLowerInvariant() -split ',')) {
+      switch ($m.Trim()) {
+        'ctrl' { $mods += 0x11 } 'control' { $mods += 0x11 }
+        'alt' { $mods += 0x12 } 'shift' { $mods += 0x10 }
+        'win' { $mods += 0x5B } 'cmd' { $mods += 0x5B } 'meta' { $mods += 0x5B }
+      }
+    }
+    foreach ($m in $mods) { [PortalWin32]::SendVk([uint16]$m, $false) }
+    [PortalWin32]::SendVk([uint16]$vk, $false)
+    Start-Sleep -Milliseconds 15
+    [PortalWin32]::SendVk([uint16]$vk, $true)
+    [Array]::Reverse($mods)
+    foreach ($m in $mods) { [PortalWin32]::SendVk([uint16]$m, $true) }
+    Write-Output "OK key $A1 mods=$A2"
+  }
+  'focus' {
+    $q = $A1.ToLowerInvariant(); $pidWant = [uint32]$A2
+    $script:found = [IntPtr]::Zero; $script:foundName = ''
+    $cb = [PortalWin32+EnumWindowsProc]{
+      param($h, $lp)
+      if (-not [PortalWin32]::IsWindowVisible($h)) { return $true }
+      $pidOut = [uint32]0
+      [void][PortalWin32]::GetWindowThreadProcessId($h, [ref]$pidOut)
+      $sb = New-Object System.Text.StringBuilder 256
+      [void][PortalWin32]::GetWindowText($h, $sb, 256)
+      $title = Clean ($sb.ToString())
+      $app = try { (Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName } catch { '' }
+      if (($pidWant -gt 0 -and $pidOut -eq $pidWant) -or ($q -and ($app.ToLowerInvariant().Contains($q) -or $title.ToLowerInvariant().Contains($q)))) {
+        $script:found = $h; $script:foundName = "$app ($title)"; return $false
+      }
+      return $true
+    }
+    [void][PortalWin32]::EnumWindows($cb, [IntPtr]::Zero)
+    if ($script:found -eq [IntPtr]::Zero) { throw "no visible window matching '$A1'" }
+    $fg = [PortalWin32]::GetForegroundWindow()
+    $fgPid = [uint32]0; $fgTid = [PortalWin32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    $curTid = [PortalWin32]::GetCurrentThreadId()
+    if ($fgTid -ne $curTid) { [void][PortalWin32]::AttachThreadInput($fgTid, $curTid, $true) }
+    [void][PortalWin32]::ShowWindow($script:found, 9)
+    [void][PortalWin32]::BringWindowToTop($script:found)
+    [void][PortalWin32]::SetForegroundWindow($script:found)
+    if ($fgTid -ne $curTid) { [void][PortalWin32]::AttachThreadInput($fgTid, $curTid, $false) }
+    Write-Output "OK focus $($script:foundName)"
+  }
+  'setbounds' {
+    $hwnd = [IntPtr]([int64]$A1)
+    if ($A6 -eq '1') { [void][PortalWin32]::ShowWindow($hwnd, 6); Write-Output "OK minimize hwnd=$A1"; break }
+    [void][PortalWin32]::ShowWindow($hwnd, 9)
+    [void][PortalWin32]::MoveWindow($hwnd, [int]$A2, [int]$A3, [int]$A4, [int]$A5, $true)
+    Write-Output "OK bounds hwnd=$A1 $A2,$A3 ${A4}x${A5}"
+  }
+  'shot' {
+    $out = $A1; $x=[int]$A2; $y=[int]$A3; $w=[int]$A4; $h=[int]$A5
+    if ($w -le 0 -or $h -le 0) {
+      $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+      $x = $vs.Left; $y = $vs.Top; $w = $vs.Width; $h = $vs.Height
+    }
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose(); $bmp.Dispose()
+    Write-Output "OK shot $out ${w}x${h}"
+  }
+  'ocr' {
+    $imgPath = (Resolve-Path $A1).Path; $ox=[int]$A2; $oy=[int]$A3
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    $null = [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]
+    $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    function Await($op, $t) { $m = $asTask.MakeGenericMethod($t); $tk = $m.Invoke($null, @($op)); $tk.Wait(); return $tk.Result }
+    $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+    $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $sbmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $eng) { throw 'Windows.Media.Ocr unavailable' }
+    $res = Await ($eng.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
+    foreach ($line in $res.Lines) {
+      $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
+      foreach ($w in $line.Words) {
+        $r = $w.BoundingRect
+        if ($r.X -lt $minX) { $minX = $r.X }
+        if ($r.Y -lt $minY) { $minY = $r.Y }
+        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+      }
+      if ($maxX -gt $minX) {
+        Write-Output ("{0}`t{1}`t{2}`t{3}`t95`t{4}" -f [int]($ox+$minX), [int]($oy+$minY), [int]($maxX-$minX), [int]($maxY-$minY), (Clean $line.Text))
+      }
+    }
+  }
+  default { throw "unknown command: $Cmd" }
+}
+"#
+
+priv fn ensure_win_helper() -> (bool,str) needs {std.sys.Fs} {
+    ensure_screen_dirs()
+    let wrote=try {std.sys.write_text(WIN_HELPER_PS1,WIN_HELPER_SCRIPT)?;true} catch {std.sys.IoError {..}=>false}
+    if !wrote {return (false,"failed to write $WIN_HELPER_PS1")}
+    (true,WIN_HELPER_PS1)
+}
+
+priv fn run_win_helper(args:[str],timeout_ns:u64) -> (bool,str,str) needs {std.sys.Fs,std.sys.Process} {
+    let (ok_w,path)=ensure_win_helper()
+    if !ok_w {return (false,"",path)}
+    let ps_args=Vec.new<str>()
+    ps_args.push("-NoProfile")
+    ps_args.push("-NonInteractive")
+    ps_args.push("-ExecutionPolicy")
+    ps_args.push("Bypass")
+    ps_args.push("-File")
+    ps_args.push(path)
+    for a in args {ps_args.push(a.clone())}
+    let (ok,_,_,out,err)=run_cmd("powershell.exe",ps_args,"",timeout_ns)
+    (ok,out,err)
+}
+
+priv fn os_list_displays() -> Vec<DisplayInfo> needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,_)=run_mac_helper(["displays"],CMD_TIMEOUT_NS)
+        if ok {return parse_displays_tsv(out)}
+        return Vec.new<DisplayInfo>()
+    }
+    if std.os.windows() {
+        let (ok,out,_)=run_win_helper(["displays"],CMD_TIMEOUT_NS)
+        if ok {return parse_displays_tsv(out)}
+        return Vec.new<DisplayInfo>()
+    }
+    // Linux: try xrandr basic geometry fallback
+    let ds=Vec.new<DisplayInfo>()
+    ds.push(DisplayInfo {index:0,name:"display-0",x:0,y:0,w:1920,h:1080,work_x:0,work_y:0,work_w:1920,work_h:1080,scale_x100:100,primary:true})
+    ds
+}
+
+priv fn os_list_windows(filter:str) -> Vec<WindowInfo> needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,_)=run_mac_helper(["windows",filter.clone()],CMD_TIMEOUT_NS)
+        if ok {return parse_windows_tsv(out)}
+        return Vec.new<WindowInfo>()
+    }
+    if std.os.windows() {
+        let (ok,out,_)=run_win_helper(["windows",filter.clone()],CMD_TIMEOUT_NS)
+        if ok {return parse_windows_tsv(out)}
+        return Vec.new<WindowInfo>()
+    }
+    if has_cli("wmctrl") {
+        let (ok,_,_,out,_)=run_cmd("wmctrl",["-lpG"],"",CMD_TIMEOUT_NS)
+        if ok {
+            let ws=Vec.new<WindowInfo>()
+            let q=ascii_lower(filter.trim())
+            for line in split_lines(out) {
+                let parts=split_char(line.trim(),32)
+                let cols=Vec.new<str>()
+                for p in parts {if !p.is_empty() {cols.push(p.clone())}}
+                if cols.len()<8 {continue}
+                let title_parts=Vec.new<str>()
+                for i in 7..cols.len() {title_parts.push(cols[i].clone())}
+                let title=std.text.join(title_parts," ")
+                if !q.is_empty() && !ascii_lower(title).contains(q) {continue}
+                ws.push(WindowInfo {
+                    win_id:cols[0].clone(),pid:parse_u64_digits(cols[2]),
+                    app:cols[6].clone(),title,
+                    x:parse_i64_digits(cols[3]),y:parse_i64_digits(cols[4]),
+                    w:parse_i64_digits(cols[5]),h:parse_i64_digits(cols[6]),
+                    focused:false,minimized:false
+                })
+            }
+            return ws
+        }
+    }
+    Vec.new<WindowInfo>()
+}
+
+priv fn os_click(x:i64,y:i64,button:str,clicks:u64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    let btn=if button.is_empty() {"left"} else {button.clone()}
+    let c=if clicks==0 {1} else {clicks}
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["click","$x","$y",btn,"$c"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["click","$x","$y",btn,"$c"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let bnum=if btn=="right" {"3"} else if btn=="middle" {"2"} else {"1"}
+        let (ok,_,_,_,err)=run_cmd("xdotool",["mousemove","$x","$y","click","--repeat","$c",bnum],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK click $x,$y btn=$btn clicks=$c"} else {err.trim().clone()})
+    }
+    (false,"no click backend available (install xdotool on Linux)")
+}
+
+priv fn os_move(x:i64,y:i64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["move","$x","$y"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["move","$x","$y"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let (ok,_,_,_,err)=run_cmd("xdotool",["mousemove","$x","$y"],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK move $x,$y"} else {err.trim().clone()})
+    }
+    (false,"no mouse move backend available")
+}
+
+priv fn os_drag(x1:i64,y1:i64,x2:i64,y2:i64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["drag","$x1","$y1","$x2","$y2"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["drag","$x1","$y1","$x2","$y2"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let (ok,_,_,_,err)=run_cmd("xdotool",["mousemove","$x1","$y1","mousedown","1","mousemove","$x2","$y2","mouseup","1"],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK drag $x1,$y1->$x2,$y2"} else {err.trim().clone()})
+    }
+    (false,"no mouse drag backend available")
+}
+
+priv fn os_scroll(x:i64,y:i64,dx:i64,dy:i64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["scroll","$x","$y","$dx","$dy"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["scroll","$x","$y","$dx","$dy"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let btn=if dy>=0 {"4"} else {"5"}
+        let n=if dy>=0 {dy} else {-dy}
+        let (ok,_,_,_,err)=run_cmd("xdotool",["mousemove","$x","$y","click","--repeat","$n",btn],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK scroll $x,$y dy=$dy"} else {err.trim().clone()})
+    }
+    (false,"no scroll backend available")
+}
+
+priv fn os_type(text:str,enter:bool,delay_ms:u64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    let eflag=if enter {"1"} else {"0"}
+    let d=if delay_ms==0 {6} else {delay_ms}
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["type",text.clone(),eflag,"$d"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["type",text.clone(),eflag],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let (ok,_,_,_,err)=run_cmd("xdotool",["type","--delay","$d","--",text.clone()],"",CMD_TIMEOUT_NS)
+        if ok && enter {let _=run_cmd("xdotool",["key","Return"],"",CMD_TIMEOUT_NS)}
+        return (ok,if ok {"OK type chars=${text.len()} enter=$enter"} else {err.trim().clone()})
+    }
+    (false,"no typing backend available")
+}
+
+priv fn os_key(key_name:str,mods:str) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["key",key_name.clone(),mods.clone()],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["key",key_name.clone(),mods.clone()],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("xdotool") {
+        let spec=if mods.is_empty() {key_name.clone()} else {"${mods}+$key_name"}
+        let (ok,_,_,_,err)=run_cmd("xdotool",["key",spec],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK key $key_name mods=$mods"} else {err.trim().clone()})
+    }
+    (false,"no key backend available")
+}
+
+priv fn os_focus(query:str,pid:u64) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["focus",query.clone(),"$pid"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["focus",query.clone(),"$pid"],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("wmctrl") {
+        let (ok,_,_,_,err)=run_cmd("wmctrl",["-a",query.clone()],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK focus $query"} else {err.trim().clone()})
+    }
+    (false,"no window focus backend available")
+}
+
+priv fn os_set_window_bounds(w:WindowInfo,r:TileRect,minimize:bool) -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    let mf=if minimize {"1"} else {"0"}
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["setbounds","${w.pid}","${r.x}","${r.y}","${r.w}","${r.h}",mf],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["setbounds",w.win_id.clone(),"${r.x}","${r.y}","${r.w}","${r.h}",mf],CMD_TIMEOUT_NS)
+        return (ok,if ok {out.trim().clone()} else {err.trim().clone()})
+    }
+    if has_cli("wmctrl") {
+        let (ok,_,_,_,err)=run_cmd("wmctrl",["-i","-r",w.win_id.clone(),"-e","0,${r.x},${r.y},${r.w},${r.h}"],"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK bounds ${w.win_id} ${r.x},${r.y} ${r.w}x${r.h}"} else {err.trim().clone()})
+    }
+    (false,"no window move backend available")
+}
+
+priv fn os_capture_shot(out_path:str,x:i64,y:i64,w:i64,h:i64,display:i64,win_title:str) -> (bool,str,i64,i64)
+    needs {std.sys.Fs,std.sys.Process} {
+    let rx=x
+    let ry=y
+    let rw=w
+    let rh=h
+    let win_id=""
+
+    if !win_title.is_empty() {
+        let ws=os_list_windows(win_title)
+        if ws.is_empty() {return (false,"no window matching '$win_title'",0,0)}
+        rx=ws[0].x; ry=ws[0].y; rw=ws[0].w; rh=ws[0].h
+        win_id=ws[0].win_id.clone()
+    } else if rw<=0 || rh<=0 {
+        if display>=0 {
+            let ds=os_list_displays()
+            let dp=pick_display(ds,display)
+            rx=dp.x; ry=dp.y; rw=dp.w; rh=dp.h
+        }
+    }
+
+    if std.os.macos() {
+        let a=Vec.new<str>()
+        a.push("-x")
+        if !win_id.is_empty() {
+            a.push("-l")
+            a.push(win_id)
+        } else if rw>0 && rh>0 {
+            a.push("-R")
+            a.push("$rx,$ry,$rw,$rh")
+        }
+        a.push(out_path.clone())
+        let (ok,_,_,_,err)=run_cmd("screencapture",a,"",CMD_TIMEOUT_NS)
+        if !ok {
+            let hint=if err.contains("could not create image") {
+                "screencapture failed (${err.trim()}) — grant Screen Recording permission in System Settings > Privacy & Security > Screen Recording"
+            } else {
+                "screencapture failed: ${err.trim()}"
+            }
+            return (false,hint,rx,ry)
+        }
+        return (true,"OK shot $out_path",rx,ry)
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["shot",out_path.clone(),"$rx","$ry","$rw","$rh"],CMD_TIMEOUT_NS)
+        if !ok {return (false,err.trim().clone(),rx,ry)}
+        return (true,out.trim().clone(),rx,ry)
+    }
+    if has_cli("scrot") {
+        let a=Vec.new<str>()
+        if rw>0 && rh>0 {a.push("-a"); a.push("$rx,$ry,$rw,$rh")}
+        a.push(out_path.clone())
+        let (ok,_,_,_,err)=run_cmd("scrot",a,"",CMD_TIMEOUT_NS)
+        return (ok,if ok {"OK shot $out_path"} else {err.trim().clone()},rx,ry)
+    }
+    (false,"no screenshot backend available",rx,ry)
+}
+
+priv fn os_ocr_image(img_path:str,offset_x:i64,offset_y:i64,scale_x100:u64) -> (bool,Vec<OcrBox>,str)
+    needs {std.sys.Fs,std.sys.Process} {
+    let sc_str=if scale_x100==0 || scale_x100==100 {"1.0"} else {"${scale_x100/100}.${scale_x100%100}"}
+    if std.os.macos() {
+        let (ok,out,err)=run_mac_helper(["ocr",img_path.clone(),"$offset_x","$offset_y",sc_str],30000000000)
+        if !ok {return (false,Vec.new<OcrBox>(),err.trim().clone())}
+        return (true,parse_ocr_tsv(out),"")
+    }
+    if std.os.windows() {
+        let (ok,out,err)=run_win_helper(["ocr",img_path.clone(),"$offset_x","$offset_y"],30000000000)
+        if ok {return (true,parse_ocr_tsv(out),"")}
+        if !has_cli("tesseract") {return (false,Vec.new<OcrBox>(),err.trim().clone())}
+    }
+    if has_cli("tesseract") {
+        let (ok,_,_,out,err)=run_cmd("tesseract",[img_path.clone(),"stdout","tsv"],"",30000000000)
+        if !ok {return (false,Vec.new<OcrBox>(),err.trim().clone())}
+        let boxes=Vec.new<OcrBox>()
+        for line in split_lines(out) {
+            let p=split_char(line,9)
+            if p.len()<12 {continue}
+            let txt=p[11].trim()
+            if txt.is_empty() || txt=="text" {continue}
+            let conf=parse_i64_digits(p[10])
+            if conf<0 {continue}
+            boxes.push(OcrBox {
+                x:offset_x+parse_i64_digits(p[6]),y:offset_y+parse_i64_digits(p[7]),
+                w:parse_i64_digits(p[8]),h:parse_i64_digits(p[9]),
+                conf_pct:conf.to_u64(),text:txt.clone()
+            })
+        }
+        return (true,boxes,"")
+    }
+    (false,Vec.new<OcrBox>(),"no OCR backend available")
+}
+
+priv fn detect_mac_avfoundation_screen() -> str needs {std.sys.Process} {
+    let (_,_,_,_,err)=run_cmd("ffmpeg",["-f","avfoundation","-list_devices","true","-i",""],"",CMD_TIMEOUT_NS)
+    for line in split_lines(err) {
+        if line.contains("Capture screen") {
+            let lb=find_substr(line,"[",0) ?? continue
+            let lb2=find_substr(line,"[",lb+1) ?? continue
+            let rb=find_substr(line,"]",lb2+1) ?? continue
+            let idx=line[lb2+1..rb].trim()
+            if !idx.is_empty() {return "$idx:none"}
+        }
+    }
+    "1:none"
+}

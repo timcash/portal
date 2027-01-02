@@ -33,6 +33,7 @@ cd portal
 | `./portal-dev agent-build` / `agent-test` | Build & test `portal-agent` (distributed AI coding agents with zero-secret credential wrapping) |
 | `./portal-dev compute-build` / `compute-test` | Build & test `portal-compute` (distributed `primes`, `pi`, and `hash` workers over Portal KV) |
 | `./portal-dev markdown-build` / `markdown-test` | Build & test `portal-markdown` (Fugue CRDT `arXiv:2305.00583` collaborative Markdown editing & live `.md` sync) |
+| `./portal-dev screen-build` / `screen-test` | Build & test `portal-screen` (cross-platform click/type/hotkey, region screenshots, native OCR, app focus, window tiling/arrangement, MP4 recording & live QUIC desktop streaming) |
 | `./portal-dev plugin-test` | Run the 8-act KV-only plugin test suite (room defaults, per-host desired state, A/B swap, rollback, signatures, logs) |
 | `./portal-dev logs-test` | Test built-in `portal logs` (secret redaction, rolling-feed replication, 0 KV growth, live `tail`) |
 | `./portal-dev feed-test` | Test rolling sparse signed feeds (30 s hot tail, lazy backfill, chunk pruning, dynamic cadence) |

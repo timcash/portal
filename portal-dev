@@ -166,7 +166,7 @@ video() (
 
 case "${1:-help}" in
     setup) setup ;;
-    test) blood test --release; (cd dev && blood test --release); (cd dev/video && blood test --release); (cd dev/telemetry && blood test --release); (cd dev/agent && blood test --release); (cd dev/compute && blood test --release); (cd dev/markdown && blood test --release) ;;
+    test) blood test --release; (cd dev && blood test --release); (cd dev/video && blood test --release); (cd dev/telemetry && blood test --release); (cd dev/agent && blood test --release); (cd dev/compute && blood test --release); (cd dev/markdown && blood test --release); (cd dev/screen && blood test --release) ;;
     system-test) shift; system_test build "$@" ;;
     metal-test)
         shift
@@ -202,6 +202,13 @@ case "${1:-help}" in
         blood build --release -o "$output" >&2
         (cd dev/markdown && blood build --release -o ../../portal-markdown) >&2
         exec node dev/workflow/markdown.cjs "$@" ;;
+    screen-build) (cd dev/screen && blood build --release -o ../../portal-screen) ;;
+    screen-test)
+        shift
+        command -v node >/dev/null || fail "The screen test requires Node.js 22+."
+        blood build --release -o "$output" >&2
+        (cd dev/screen && blood build --release -o ../../portal-screen) >&2
+        exec node dev/workflow/screen.cjs "$@" ;;
     media-test)
         shift
         command -v ffmpeg >/dev/null || fail "The media test requires FFmpeg with libx264 and libopus."
@@ -258,7 +265,7 @@ case "${1:-help}" in
     video) shift; video "$@" ;;
     compare-report) shift; exec node dev/holepunch/report.cjs "$@" ;;
     compare) shift; compare "$@" ;;
-    check) blood check && blood lint && (cd dev && blood check && blood lint) && (cd dev/video && blood check && blood lint) && (cd dev/telemetry && blood check && blood lint) && (cd dev/agent && blood check && blood lint) && (cd dev/compute && blood check && blood lint) && (cd dev/markdown && blood check && blood lint) ;;
+    check) blood check && blood lint && (cd dev && blood check && blood lint) && (cd dev/video && blood check && blood lint) && (cd dev/telemetry && blood check && blood lint) && (cd dev/agent && blood check && blood lint) && (cd dev/compute && blood check && blood lint) && (cd dev/markdown && blood check && blood lint) && (cd dev/screen && blood check && blood lint) ;;
     build) blood build --release -o "$output" ;;
     verify)
         blood test --release
@@ -272,12 +279,13 @@ case "${1:-help}" in
         (cd dev/agent && blood test --release && blood check && blood lint)
         (cd dev/compute && blood test --release && blood check && blood lint)
         (cd dev/markdown && blood test --release && blood check && blood lint)
+        (cd dev/screen && blood test --release && blood check && blood lint)
         system_test built ;;
     help|-h|--help) echo "Usage: ./portal-dev setup | test | check | build | verify | api-test
        ./portal-dev video [wide|square|tall|explain|all] [--still fN] [--sheet] [--json-only] [--out DIR]
        ./portal-dev metal-test [--list] [--bin-dir PATH] [--node NAME] [--storage-only | --require-lan] [--owner NAME] [--owner-for TARGET=OWNER] [--jobs 1..5] [--legion-main]
        ./portal-dev media-build | media-test [--node NAME --bin-dir DIR [--require-lan]]
-       ./portal-dev telemetry-build | telemetry-test | agent-build | agent-test | compute-build | compute-test | markdown-build | markdown-test
+       ./portal-dev telemetry-build | telemetry-test | agent-build | agent-test | compute-build | compute-test | markdown-build | markdown-test | screen-build | screen-test
        ./portal-dev file-test [--node NAME [--require-lan] [--legion-main] [--bin-dir DIR]]
        ./portal-dev workflow-test [--node NAME [--legion-main] [--require-lan] [--bin-dir DIR]] [--json]
        ./portal-dev fleet-test [--owner local|NAME] [--node NAME ...] [--legion-main] [--bin-dir DIR] [--json]

@@ -10,12 +10,16 @@ priv const PLUGIN_NAME:str="agent"
 priv const PLUGIN_VERSION:str="0.1.0"
 priv const PLUGIN_RUNTIME:str="blood"
 priv const PAN1_MAGIC:u32=0x50414E31 // PAN1
-priv const PAR1_MAGIC:u32=0x50415231 // PAR1
+priv const PAR2_MAGIC:u32=0x50415232 // PAR2
 priv const PAI1_MAGIC:u32=0x50414931 // PAI1
 priv const PAL1_MAGIC:u32=0x50414C31 // PAL1
 priv const PAT1_MAGIC:u32=0x50415431 // PAT1
 priv const LOG_FEED:str="agent_logs"
 priv const DEFAULT_RETAIN_SEC:u64=3600
+priv const DEFAULT_AGENT_TIMEOUT_SEC:u64=300
+priv const MIN_AGENT_TIMEOUT_SEC:u64=5
+priv const MAX_AGENT_TIMEOUT_SEC:u64=3600
+priv const AUTO_KEYS_SENTINEL:str="auto"
 priv const MAX_KV_HEX:u64=3400
 priv const MAX_RECENT_LINES:u64=12
 priv const MAX_LINE_LEN:u64=180
@@ -64,6 +68,7 @@ priv struct AgentRequest {
     effort:str,
     keys:Vec<str>,
     workdir:str,
+    timeout_sec:u64,
     created_at:u64
 }
 
@@ -207,9 +212,10 @@ priv fn decode_node_info_hex(s:str) -> std.Option<AgentNodeInfo> {
 }
 
 priv fn encode_req_hex(r:AgentRequest) -> str {
-    let b=std.bytes.Bytes.with_capacity(128+r.prompt.len()+r.system_prompt.len())
-    b.push_u32_be(PAR1_MAGIC)
+    let b=std.bytes.Bytes.with_capacity(136+r.prompt.len()+r.system_prompt.len())
+    b.push_u32_be(PAR2_MAGIC)
     b.push_u64_be(r.created_at)
+    b.push_u64_be(r.timeout_sec)
     a_push_str8(mut b,r.run_id)
     a_push_str8(mut b,r.target_node)
     a_push_str8(mut b,r.from_node)
@@ -226,9 +232,10 @@ priv fn encode_req_hex(r:AgentRequest) -> str {
 
 priv fn decode_req_hex(s:str) -> std.Option<AgentRequest> {
     let d=a_from_hex(s) ?? return .None
-    if d.len()<26 || std.bytes.load_u32_be(d,0)!=PAR1_MAGIC {return .None}
+    if d.len()<34 || std.bytes.load_u32_be(d,0)!=PAR2_MAGIC {return .None}
     let created_at=std.bytes.load_u64_be(d,4)
-    let at:u64=12
+    let timeout_sec=std.bytes.load_u64_be(d,12)
+    let at:u64=20
     let run_id=a_read_str8(d,mut at) ?? return .None
     let target_node=a_read_str8(d,mut at) ?? return .None
     let from_node=a_read_str8(d,mut at) ?? return .None
@@ -247,7 +254,7 @@ priv fn decode_req_hex(s:str) -> std.Option<AgentRequest> {
         keys.push(k)
     }
     if at!=d.len() {return .None}
-    .Some(AgentRequest {run_id,target_node,from_node,cli,prompt,system_prompt,model,effort,keys,workdir,created_at})
+    .Some(AgentRequest {run_id,target_node,from_node,cli,prompt,system_prompt,model,effort,keys,workdir,timeout_sec,created_at})
 }
 
 priv fn encode_log_entry_hex(e:AgentLogEntry) -> str {
@@ -399,6 +406,55 @@ priv fn parse_keys_flag(raw:str,cli:str,has_flag:bool) -> Vec<str> {
     out
 }
 
+priv fn normalize_timeout_sec(raw:u64) -> u64 {
+    if raw==0 {return DEFAULT_AGENT_TIMEOUT_SEC}
+    if raw<MIN_AGENT_TIMEOUT_SEC {return MIN_AGENT_TIMEOUT_SEC}
+    if raw>MAX_AGENT_TIMEOUT_SEC {return MAX_AGENT_TIMEOUT_SEC}
+    raw
+}
+
+priv fn auth_output_is_ready(out:str) -> bool {
+    out.contains("READY") && !out.contains("MISSING")
+}
+
+priv fn ascii_lower_str(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len())
+    for ch in std.bytes.of_str(s) {
+        if ch>=65 && ch<=90 {b.push_byte(ch+32)} else {b.push_byte(ch)}
+    }
+    b.to_str() ?? s.clone()
+}
+
+// Prefer direct Windows executables (.exe/.com) over batch shims (.cmd/.bat),
+// and skip extensionless POSIX shims printed first by `where.exe` for npm CLIs.
+priv fn pick_windows_executable(where_out:str,fallback:str) -> str {
+    let batch=""
+    for raw_line in split_lines(where_out) {
+        let line=raw_line.trim()
+        if line.is_empty() {continue}
+        let low=ascii_lower_str(line)
+        if low.ends_with(".exe") || low.ends_with(".com") {return line.clone()}
+        if batch.is_empty() && (low.ends_with(".cmd") || low.ends_with(".bat")) {batch=line.clone()}
+    }
+    if !batch.is_empty() {return batch}
+    fallback.clone()
+}
+
+// Wrap Windows `.cmd`/`.bat` shims via `cmd.exe /d /c` so CreateProcessW can run them.
+priv fn wrap_windows_cmd_path(resolved:str,rest:[str]) -> (str,Vec<str>) {
+    let low=ascii_lower_str(resolved.trim())
+    let out_args=Vec.new<str>()
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        out_args.push("/d")
+        out_args.push("/c")
+        out_args.push(resolved.trim().clone())
+        for a in rest {out_args.push(a.clone())}
+        return ("cmd.exe",out_args)
+    }
+    for a in rest {out_args.push(a.clone())}
+    (resolved.clone(),out_args)
+}
+
 priv struct LaunchSpec {
     cli:str,
     prompt:str,
@@ -406,7 +462,8 @@ priv struct LaunchSpec {
     model:str,
     effort:str,
     keys:Vec<str>,
-    workdir:str
+    workdir:str,
+    timeout_sec:u64
 }
 
 // Construct exact final argv matching `dialtone-agent` provider defaults and
@@ -421,7 +478,7 @@ priv fn build_agent_argv(spec:LaunchSpec) -> Vec<str> {
     let argv=Vec.new<str>()
     for svc in keys {
         let s=svc.trim()
-        if s.is_empty() || s=="none" {continue}
+        if s.is_empty() || s=="none" || s==AUTO_KEYS_SENTINEL {continue}
         argv.push("auth")
         argv.push("exec")
         argv.push(s.clone())
@@ -445,6 +502,10 @@ priv fn build_agent_argv(spec:LaunchSpec) -> Vec<str> {
         if !eff_effort.is_empty() && eff_effort!="default" {
             argv.push("--effort")
             argv.push(eff_effort)
+        }
+        if spec.timeout_sec>0 {
+            argv.push("--print-timeout")
+            argv.push("${spec.timeout_sec}s")
         }
         argv.push("--print")
         argv.push(combined_prompt)

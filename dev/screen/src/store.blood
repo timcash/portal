@@ -1,0 +1,685 @@
+namespace screen
+
+// Storage, process execution, Portal KV/feed replication, chunked binary blob transfer,
+// and local/remote execution engine for `portal-screen`.
+
+priv const SCREEN_DIR:str=".portal/screen"
+priv const CAPTURES_DIR:str=".portal/screen/captures"
+priv const STREAM_STATE_PATH:str=".portal/screen/stream.bin"
+priv const STREAM_LOG_PATH:str=".portal/screen/stream.log"
+priv const CMD_TIMEOUT_NS:u64=20000000000
+priv const MAX_PULL_BLOB_BYTES:u64=4194304 // 4 MiB max over rolling screen_blobs feed
+
+priv fn host_os_label() -> str {
+    if std.os.macos() {"macos"}
+    else if std.os.linux() {"linux"}
+    else if std.os.windows() {"windows"}
+    else {"unknown"}
+}
+
+priv fn host_arch_label() -> str needs {std.sys.Env} {
+    match std.os.host_arch() {
+        .Some(.Aarch64)=>"arm64",
+        .Some(.X86_64)=>"x64",
+        .None=>if std.os.windows() {"x64"} else {"unknown"}
+    }
+}
+
+priv fn ensure_screen_dirs() needs {std.sys.Fs} {
+    let _=try {std.sys.Fs.make_dir_all(SCREEN_DIR)?;true} catch {std.sys.IoError {..}=>false}
+    let _=try {std.sys.Fs.make_dir_all(CAPTURES_DIR)?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn run_cmd(prog:str,args:[str],cwd:str,timeout_ns:u64) -> (bool,i64,bool,str,str) needs {std.sys.Process} {
+    let cmd=std.sys.command(prog)
+    cmd.timeout_ns=timeout_ns
+    if !cwd.is_empty() {cmd.cwd=cwd.clone()}
+    for a in args {cmd.args.push(a.clone())}
+    let out=try {std.sys.Process.run_status(cmd)?} catch {
+        std.sys.IoError {..}=>return (false,-1,false,"","failed to spawn $prog")
+    }
+    let code:i64=match out.status {
+        .Code {code}=>code.to_i64(),
+        _=>-1
+    }
+    let ok=(code==0) && !out.timed_out
+    (ok,code,out.timed_out,out.stdout,out.stderr)
+}
+
+priv fn has_cli(bin:str) -> bool needs {std.sys.Process} {
+    if std.os.windows() {
+        let (ok,_,_,out,_)=run_cmd("where.exe",[bin.clone()],"",CMD_TIMEOUT_NS)
+        return ok && !out.trim().is_empty()
+    }
+    let (ok,_,_,out,_)=run_cmd("/bin/sh",["-c","command -v $bin >/dev/null 2>&1 && echo ok"],"",CMD_TIMEOUT_NS)
+    ok && out.contains("ok")
+}
+
+priv fn detect_hostname() -> str needs {std.sys.Env,std.sys.Process} {
+    match std.sys.Env.var("PORTAL_NODE") {
+        .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+        .None=>{}
+    }
+    if std.os.windows() {
+        match std.sys.Env.var("COMPUTERNAME") {
+            .Some(v)=>{if !v.trim().is_empty() {return sanitize_name(v)}},
+            .None=>{}
+        }
+    }
+    let (ok,_,_,out,_)=run_cmd("hostname",["-s"],"",CMD_TIMEOUT_NS)
+    if ok && !out.trim().is_empty() {return sanitize_name(out)}
+    let (ok2,_,_,out2,_)=run_cmd("hostname",[],"",CMD_TIMEOUT_NS)
+    if ok2 && !out2.trim().is_empty() {return sanitize_name(out2)}
+    "host"
+}
+
+priv fn find_portal_bin(explicit:str) -> str needs {std.sys.Env,std.sys.Fs} {
+    if !explicit.is_empty() {return explicit.clone()}
+    match std.sys.Env.var("PORTAL_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    let exe=if std.os.windows() {"portal.exe"} else {"portal"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    if !std.os.windows() {
+        match std.sys.Env.var("HOME") {
+            .Some(h)=>{
+                let local="$h/.local/bin/portal"
+                if std.sys.Fs.exists(local) ?? false {return local}
+            },
+            .None=>{}
+        }
+    } else {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(d)=>{
+                let p="$d\\Programs\\Portal\\bin\\portal.exe"
+                if std.sys.Fs.exists(p) ?? false {return p}
+            },
+            .None=>{}
+        }
+    }
+    exe
+}
+
+priv fn find_media_bin() -> str needs {std.sys.Env,std.sys.Fs} {
+    match std.sys.Env.var("PORTAL_MEDIA_BIN") {
+        .Some(v)=>{if !v.trim().is_empty() {return v.clone()}},
+        .None=>{}
+    }
+    let exe=if std.os.windows() {"portal-media.exe"} else {"portal-media"}
+    if std.sys.Fs.exists("./$exe") ?? false {return "./$exe"}
+    let slot_a=".portal/plugins/video/slots/a/$exe"
+    if std.sys.Fs.exists(slot_a) ?? false {return slot_a}
+    let slot_b=".portal/plugins/video/slots/b/$exe"
+    if std.sys.Fs.exists(slot_b) ?? false {return slot_b}
+    if !std.os.windows() {
+        match std.sys.Env.var("HOME") {
+            .Some(h)=>{
+                let local="$h/.local/bin/portal-media"
+                if std.sys.Fs.exists(local) ?? false {return local}
+            },
+            .None=>{}
+        }
+    }
+    exe
+}
+
+priv fn sha256_bytes_hex(data:[u8]) -> str {
+    let digest=std.crypto.sha256(data)
+    let out=std.bytes.Bytes.with_capacity(64)
+    for b in digest {out.push_hex(b.to_u64(),2,.Lower)}
+    out.to_str() ?? ""
+}
+
+priv fn run_portal(portal_bin:str,args:[str]) -> (bool,str) needs {std.sys.Process} {
+    let (ok,_,_,out,_)=run_cmd(portal_bin,args,"",CMD_TIMEOUT_NS)
+    (ok,out)
+}
+
+priv fn portal_kv_put(portal_bin:str,key:str,value:str) -> bool needs {std.sys.Process} {
+    let (ok,_)=run_portal(portal_bin,["put",key.clone(),value.clone()])
+    ok
+}
+
+priv fn portal_kv_get(portal_bin:str,key:str) -> std.Option<str> needs {std.sys.Process} {
+    let (ok,out)=run_portal(portal_bin,["get",key.clone()])
+    if !ok {return .None}
+    let t=out.trim()
+    if t.is_empty() {.None} else {.Some(t.clone())}
+}
+
+priv fn portal_kv_ls(portal_bin:str,prefix:str) -> Vec<(str,str)> needs {std.sys.Process} {
+    let rows=Vec.new<(str,str)>()
+    let (ok,out)=run_portal(portal_bin,["ls",prefix.clone()])
+    if !ok {return rows}
+    for line in split_lines(out) {
+        if line.is_empty() {continue}
+        let tab=find_substr(line,"\t",0) ?? continue
+        let k=line[0..tab].clone()
+        let v=line[tab+1..line.len()].clone()
+        rows.push((k,v))
+    }
+    rows
+}
+
+priv fn publish_blob_chunks(portal_bin:str,req_id:str,data:[u8]) -> (bool,u64,u64,str) needs {std.sys.Process} {
+    let total_bytes=data.len()
+    let sha=sha256_bytes_hex(data)
+    if total_bytes==0 {return (true,0,0,sha)}
+    if total_bytes>MAX_PULL_BLOB_BYTES {return (false,total_bytes,0,sha)}
+    let total_chunks=(total_bytes+BLOB_CHUNK_BYTES-1)/BLOB_CHUNK_BYTES
+    for idx in 0..total_chunks {
+        let start=idx*BLOB_CHUNK_BYTES
+        let end=std.num.min(start+BLOB_CHUNK_BYTES,total_bytes)
+        let part=Vec.with_capacity<u8>(end-start)
+        for i in start..end {part.push(data[i])}
+        let pkt=ScreenBlobChunk {req_id:req_id.clone(),chunk_idx:idx,total_chunks,total_bytes,data:part}
+        let hex_pkt=encode_blob_chunk_hex(pkt)
+        let (ok,_)=run_portal(portal_bin,["feed","append",BLOB_FEED,hex_pkt,"--hex","--retain","$BLOB_RETAIN_SEC"])
+        if !ok {return (false,total_bytes,total_chunks,sha)}
+    }
+    (true,total_bytes,total_chunks,sha)
+}
+
+priv fn pull_blob_chunks(portal_bin:str,req_id:str,expected_chunks:u64,expected_sha256:str) -> (bool,Vec<u8>,str)
+    needs {std.sys.Process} {
+    let (ok,out)=run_portal(portal_bin,["feed","read",BLOB_FEED,"--since","$BLOB_RETAIN_SEC","--hex"])
+    if !ok {return (false,Vec.new<u8>(),"failed to read $BLOB_FEED feed")}
+    let chunks=Map.new<u64,Vec<u8>>()
+    let total_bytes:u64=0
+    for line in split_lines(out) {
+        let p=split_char(line,9)
+        if p.len()<4 {continue}
+        match decode_blob_chunk_hex(p[3]) {
+            .Some(c)=>{
+                if c.req_id==req_id {
+                    total_bytes=c.total_bytes
+                    chunks.insert(c.chunk_idx,c.data)
+                }
+            },
+            .None=>{}
+        }
+    }
+    if chunks.len()<expected_chunks {
+        return (false,Vec.new<u8>(),"received ${chunks.len()}/$expected_chunks blob chunks")
+    }
+    let assembled=Vec.with_capacity<u8>(total_bytes)
+    for idx in 0..expected_chunks {
+        match chunks.lookup(idx) {
+            .Some(part)=>{for b in part {assembled.push(b)}},
+            .None=>return (false,Vec.new<u8>(),"missing blob chunk #$idx")
+        }
+    }
+    let got_sha=sha256_bytes_hex(assembled)
+    if !expected_sha256.is_empty() && got_sha!=expected_sha256 {
+        return (false,Vec.new<u8>(),"blob sha256 mismatch: expected $expected_sha256 got $got_sha")
+    }
+    (true,assembled,"")
+}
+
+priv fn has_ocr_backend() -> bool needs {std.sys.Process} {
+    if std.os.macos() {return has_cli("swiftc")}
+    if std.os.windows() {return true}
+    has_cli("tesseract")
+}
+
+priv fn publish_node_info(portal_bin:str,host:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let (_,pid_out)=run_portal(portal_bin,["id"])
+    let mbin=find_media_bin()
+    let has_media=(std.sys.Fs.exists(mbin) ?? false) || has_cli("portal-media")
+    let displays=os_list_displays()
+    let info=ScreenNodeInfo {
+        host:host.clone(),os:host_os_label(),arch:host_arch_label(),
+        portal_id:pid_out.trim().clone(),has_media,has_ffmpeg:has_cli("ffmpeg"),
+        has_ocr:has_ocr_backend(),displays,updated_at:unix_now()
+    }
+    let _=portal_kv_put(portal_bin,"screen/node/$host",encode_node_info_hex(info))
+}
+
+priv fn load_all_nodes(portal_bin:str) -> Vec<ScreenNodeInfo> needs {std.sys.Process} {
+    let out=Vec.new<ScreenNodeInfo>()
+    for r in portal_kv_ls(portal_bin,"screen/node/") {
+        let (_,v)=r
+        match decode_node_info_hex(v) {
+            .Some(n)=>out.push(n),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ScreenNodeInfo,b:ScreenNodeInfo) -> Ordering => std.text.cmp(a.host,b.host) }
+    out
+}
+
+priv fn load_pending_requests(portal_bin:str,host:str) -> Vec<ScreenRequest> needs {std.sys.Process} {
+    let out=Vec.new<ScreenRequest>()
+    for r in portal_kv_ls(portal_bin,"screen/req/$host/") {
+        let (_,v)=r
+        match decode_req_hex(v) {
+            .Some(req)=>out.push(req),
+            .None=>{}
+        }
+    }
+    out.sort_by { (a:ScreenRequest,b:ScreenRequest) -> Ordering => a.created_at.cmp(b.created_at) }
+    out
+}
+
+// --- Background QUIC Desktop Stream Management (PSS1 binary state) ---
+
+priv fn load_stream_state() -> std.Option<StreamState> needs {std.sys.Fs} {
+    let raw=try {std.sys.Fs.read(STREAM_STATE_PATH)?} catch {std.sys.IoError {..}=>return .None}
+    decode_stream_state(raw)
+}
+
+priv fn save_stream_state(st:StreamState) needs {std.sys.Fs} {
+    ensure_screen_dirs()
+    let _=try {std.sys.Fs.write(STREAM_STATE_PATH,encode_stream_state(st))?;true} catch {std.sys.IoError {..}=>false}
+}
+
+priv fn pid_is_alive(pid:u64) -> bool needs {std.sys.Process} {
+    if pid==0 {return false}
+    if std.os.windows() {
+        let (ok,_,_,out,_)=run_cmd("powershell.exe",["-NoProfile","-Command","if (Get-Process -Id $pid -ErrorAction SilentlyContinue) { 'ALIVE' }"],"",CMD_TIMEOUT_NS)
+        return ok && out.contains("ALIVE")
+    }
+    let (ok,_,_,_,_)=run_cmd("/bin/sh",["-c","kill -0 $pid >/dev/null 2>&1"],"",CMD_TIMEOUT_NS)
+    ok
+}
+
+priv fn stop_desktop_stream() -> (bool,str) needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let st=load_stream_state() ?? return (true,"no active desktop stream")
+    if st.active && st.pid>0 {
+        if std.os.windows() {
+            let _=run_cmd("taskkill.exe",["/F","/T","/PID","${st.pid}"],"",CMD_TIMEOUT_NS)
+        } else {
+            let _=run_cmd("/bin/sh",["-c","pkill -TERM -P ${st.pid} >/dev/null 2>&1; kill -TERM ${st.pid} >/dev/null 2>&1"],"",CMD_TIMEOUT_NS)
+        }
+    }
+    let stopped=StreamState {
+        active:false,pid:0,target_key:st.target_key.clone(),display:st.display,
+        x:st.x,y:st.y,w:st.w,h:st.h,fps:st.fps,bitrate:st.bitrate.clone(),
+        encoder:st.encoder.clone(),started_at:unix_now()
+    }
+    save_stream_state(stopped)
+    (true,"OK stream stopped (pid=${st.pid})")
+}
+
+priv fn stream_status_text() -> (bool,str) needs {std.sys.Fs,std.sys.Process} {
+    let st=load_stream_state() ?? return (true,"inactive")
+    let alive=st.active && pid_is_alive(st.pid)
+    let tshort=if st.target_key.len()>12 {st.target_key[0..12].clone()} else {st.target_key.clone()}
+    if !alive {
+        return (true,"inactive (last target=$tshort)")
+    }
+    (true,"active pid=${st.pid} to=$tshort fps=${st.fps} bitrate=${st.bitrate} encoder=${st.encoder} crop=${st.x},${st.y},${st.w}x${st.h}")
+}
+
+priv fn shell_quote_unix(s:str) -> str {
+    let b=std.bytes.Bytes.with_capacity(s.len()+4)
+    b.push_byte(39)
+    for ch in std.bytes.of_str(s) {
+        if ch==39 {b.push_str("'\\''")} else {b.push_byte(ch)}
+    }
+    b.push_byte(39)
+    b.to_str() ?? s.clone()
+}
+
+priv fn start_desktop_stream(req:ScreenRequest,dry_run:bool) -> (bool,str,Vec<str>)
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let target_key=req.str2.trim()
+    if target_key.is_empty() {return (false,"--to <RECEIVER_PORTAL_KEY> is required",Vec.new<str>())}
+    let mbin=find_media_bin()
+    let os_name=host_os_label()
+    let screen_in=if os_name=="macos" {detect_mac_avfoundation_screen()} else if os_name=="windows" {"desktop"} else {":0.0"}
+    let rx=req.x; let ry=req.y; let rw=req.w; let rh=req.h
+    if rw<=0 || rh<=0 {
+        if req.display>=0 {
+            let dp=pick_display(os_list_displays(),req.display)
+            rx=dp.x; ry=dp.y; rw=dp.w; rh=dp.h
+        }
+    }
+    let enc_mode=if (req.flags&FLAG_HW_ENC)!=0 {"hw"} else if (req.flags&FLAG_SW_ENC)!=0 {"sw"} else {"auto"}
+    let ff_args=build_stream_ffmpeg_args(os_name,screen_in,rx,ry,rw,rh,req.fps,req.duration_sec,req.str3,enc_mode)
+    let quoted_ff=Vec.new<str>()
+    quoted_ff.push("ffmpeg")
+    for a in ff_args {quoted_ff.push(shell_quote_unix(a))}
+    let pipeline="${std.text.join(quoted_ff," ")} | ${shell_quote_unix(mbin)} send ${shell_quote_unix(target_key)}"
+    let lines=Vec.new<str>()
+    lines.push("pipeline: $pipeline")
+    if dry_run {
+        return (true,"DRY-RUN desktop QUIC stream ready",lines)
+    }
+    if !has_cli("ffmpeg") {return (false,"ffmpeg not found on PATH",lines)}
+    if !(std.sys.Fs.exists(mbin) ?? false) && !has_cli("portal-media") {
+        return (false,"portal-media binary not found (run ./portal-dev media-build or install video plugin)",lines)
+    }
+    let _=stop_desktop_stream()
+    ensure_screen_dirs()
+
+    let pid:u64=0
+    if std.os.windows() {
+        let ff_joined=std.text.join(ff_args," ")
+        let ps="$$p = Start-Process -FilePath cmd.exe -ArgumentList '/d','/c','ffmpeg $ff_joined | \"$mbin\" send $target_key' -PassThru -WindowStyle Hidden; Write-Output $$p.Id"
+        let (ok,_,_,out,err)=run_cmd("powershell.exe",["-NoProfile","-Command",ps],"",CMD_TIMEOUT_NS)
+        if !ok {return (false,"failed to launch stream: ${err.trim()}",lines)}
+        pid=parse_u64_digits(out)
+    } else {
+        let launch="nohup /bin/sh -c ${shell_quote_unix(pipeline)} >/dev/null 2>${shell_quote_unix(STREAM_LOG_PATH)} </dev/null & echo $$!"
+        let (ok,_,_,out,err)=run_cmd("/bin/sh",["-c",launch],"",CMD_TIMEOUT_NS)
+        if !ok {return (false,"failed to launch stream: ${err.trim()}",lines)}
+        pid=parse_u64_digits(out)
+    }
+
+    let st=StreamState {
+        active:true,pid,target_key:target_key.clone(),display:req.display,
+        x:rx,y:ry,w:rw,h:rh,fps:if req.fps==0 {24} else {req.fps},
+        bitrate:if req.str3.is_empty() {"4M"} else {req.str3.clone()},
+        encoder:enc_mode,started_at:unix_now()
+    }
+    save_stream_state(st)
+    let tshort=if target_key.len()>12 {target_key[0..12].clone()} else {target_key.clone()}
+    (true,"STREAMING pid=$pid to=$tshort fps=${st.fps} bitrate=${st.bitrate}",lines)
+}
+
+// --- Core Request Execution Engine (Local OR Remote Worker) ---
+
+priv fn execute_request_local(portal_bin:str,host:str,req:ScreenRequest) -> ScreenResult
+    needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let op=req.op
+    let lines=Vec.new<str>()
+    let ok=true
+    let summary=""
+    let blob_id=""
+    let blob_bytes:u64=0
+    let blob_chunks:u64=0
+    let blob_sha256=""
+    let media_path=""
+
+    if op=="displays" {
+        let ds=os_list_displays()
+        summary="displays=${ds.len()}"
+        for d in ds {
+            let pflag=if d.primary {" primary"} else {""}
+            lines.push("#${d.index} ${d.name} bounds=${d.x},${d.y} ${d.w}x${d.h} work=${d.work_x},${d.work_y} ${d.work_w}x${d.work_h} scale=${d.scale_x100}%$pflag")
+        }
+    } else if op=="windows" {
+        let ws=os_list_windows(req.str1)
+        summary="windows=${ws.len()}"
+        for w in ws {
+            let f=if w.focused {"*"} else {" "}
+            let m=if w.minimized {" [min]"} else {""}
+            lines.push("$f id=${w.win_id} pid=${w.pid} ${w.app} (${w.x},${w.y} ${w.w}x${w.h})$m | ${trunc_str(w.title,64)}")
+        }
+    } else if op=="click" {
+        let cx=req.x
+        let cy=req.y
+        if !req.str2.is_empty() {
+            // OCR-guided click by visible text!
+            ensure_screen_dirs()
+            let tmp="$CAPTURES_DIR/${req.req_id}-ocr.png"
+            let (sok,smsg,ox,oy)=os_capture_shot(tmp,req.x,req.y,req.w,req.h,req.display,"")
+            if !sok {
+                ok=false; summary=smsg
+            } else {
+                let (ook,boxes,oerr)=os_ocr_image(tmp,ox,oy,100)
+                if !ook {
+                    ok=false; summary="ocr failed: $oerr"
+                } else {
+                    match find_ocr_match(boxes,req.str2) {
+                        .Some((bx,mx,my))=>{
+                            cx=mx; cy=my
+                            lines.push("matched '${bx.text}' at (${bx.x},${bx.y} ${bx.w}x${bx.h}) -> click ($cx,$cy)")
+                        },
+                        .None=>{ok=false; summary="OCR text '${req.str2}' not found on screen"}
+                    }
+                }
+            }
+        }
+        if ok {
+            let clicks:u64=if (req.flags&FLAG_DOUBLE)!=0 {2} else {1}
+            let (cok,cmsg)=os_click(cx,cy,req.str1,clicks)
+            ok=cok; summary=cmsg
+        }
+    } else if op=="move" {
+        let (mok,mmsg)=os_move(req.x,req.y)
+        ok=mok; summary=mmsg
+    } else if op=="drag" {
+        let (dok,dmsg)=os_drag(req.x,req.y,req.x2,req.y2)
+        ok=dok; summary=dmsg
+    } else if op=="scroll" {
+        let (sok,smsg)=os_scroll(req.x,req.y,req.x2,req.y2)
+        ok=sok; summary=smsg
+    } else if op=="type" {
+        let enter=(req.flags&FLAG_ENTER)!=0
+        let (tok,tmsg)=os_type(req.str1,enter,req.count)
+        ok=tok; summary=tmsg
+    } else if op=="key" {
+        let (kok,kmsg)=os_key(req.str1,req.str2)
+        ok=kok; summary=kmsg
+    } else if op=="focus" {
+        let (fok,fmsg)=os_focus(req.str1,req.count)
+        ok=fok; summary=fmsg
+    } else if op=="shot" {
+        ensure_screen_dirs()
+        let out_path=if req.str2.is_empty() {"$CAPTURES_DIR/${req.req_id}.png"} else {req.str2.clone()}
+        let (sok,smsg,_,_)=os_capture_shot(out_path,req.x,req.y,req.w,req.h,req.display,req.str1)
+        if !sok {
+            ok=false; summary=smsg
+        } else {
+            media_path=out_path.clone()
+            let raw=try {std.sys.Fs.read(out_path)?} catch {std.sys.IoError {..}=>Vec.new<u8>()}
+            blob_bytes=raw.len()
+            blob_sha256=sha256_bytes_hex(raw)
+            let short_sha=if blob_sha256.len()>=12 {blob_sha256[0..12].clone()} else {blob_sha256.clone()}
+            if (req.flags&FLAG_PULL)!=0 && !raw.is_empty() {
+                let (pok,pb,pc,psha)=publish_blob_chunks(portal_bin,req.req_id,raw)
+                if pok {
+                    let pshort=if psha.len()>=12 {psha[0..12].clone()} else {psha.clone()}
+                    blob_id=req.req_id.clone()
+                    blob_bytes=pb; blob_chunks=pc; blob_sha256=psha
+                    summary="$smsg (${pb}B, $pc chunks, sha256=$pshort)"
+                } else {
+                    summary="$smsg (${pb}B local; feed transfer skipped: >4MiB or no room)"
+                }
+            } else {
+                summary="$smsg (${blob_bytes}B, sha256=$short_sha)"
+            }
+        }
+    } else if op=="ocr" {
+        ensure_screen_dirs()
+        let img_path=req.str1.clone()
+        let ox:i64=0
+        let oy:i64=0
+        let scale:u64=100
+        if img_path.is_empty() {
+            img_path="$CAPTURES_DIR/${req.req_id}-ocr.png"
+            let (sok,smsg,cx,cy)=os_capture_shot(img_path,req.x,req.y,req.w,req.h,req.display,req.str3)
+            if !sok {ok=false; summary=smsg}
+            ox=cx; oy=cy
+            let ds=os_list_displays()
+            if !ds.is_empty() {scale=pick_display(ds,req.display).scale_x100}
+        }
+        if ok {
+            let (ook,boxes,oerr)=os_ocr_image(img_path,ox,oy,scale)
+            if !ook {
+                ok=false; summary="ocr failed: $oerr"
+            } else {
+                if !req.str2.is_empty() {
+                    match find_ocr_match(boxes,req.str2) {
+                        .Some((bx,mx,my))=>{
+                            summary="MATCH '${bx.text}' center=($mx,$my) box=(${bx.x},${bx.y},${bx.w}x${bx.h}) conf=${bx.conf_pct}%"
+                            lines.push(summary.clone())
+                        },
+                        .None=>{
+                            ok=false
+                            summary="no OCR match for '${req.str2}' across ${boxes.len()} regions"
+                        }
+                    }
+                } else {
+                    summary="ocr regions=${boxes.len()}"
+                    for b in boxes {
+                        lines.push("(${b.x},${b.y} ${b.w}x${b.h} ${b.conf_pct}%) ${b.text}")
+                    }
+                }
+            }
+        }
+    } else if op=="arrange" {
+        let layout=if req.str1.is_empty() {"grid"} else {req.str1.clone()}
+        let ds=os_list_displays()
+        let dp=pick_display(ds,req.display)
+        let work=TileRect {x:dp.work_x,y:dp.work_y,w:dp.work_w,h:dp.work_h}
+        let all_ws=os_list_windows("")
+        let targets=Vec.new<WindowInfo>()
+        if !req.str2.is_empty() {
+            for want in split_char(req.str2,44) {
+                let q=ascii_lower(want.trim())
+                if q.is_empty() {continue}
+                for w in all_ws {
+                    if ascii_lower(w.app).contains(q) || ascii_lower(w.title).contains(q) {
+                        targets.push(WindowInfo {
+                            win_id:w.win_id.clone(),pid:w.pid,app:w.app.clone(),title:w.title.clone(),
+                            x:w.x,y:w.y,w:w.w,h:w.h,focused:w.focused,minimized:w.minimized
+                        })
+                        break
+                    }
+                }
+            }
+        } else {
+            for w in all_ws {
+                if !w.minimized {
+                    targets.push(WindowInfo {
+                        win_id:w.win_id.clone(),pid:w.pid,app:w.app.clone(),title:w.title.clone(),
+                        x:w.x,y:w.y,w:w.w,h:w.h,focused:w.focused,minimized:w.minimized
+                    })
+                }
+                if targets.len()>=6 {break}
+            }
+        }
+        if targets.is_empty() {
+            ok=false; summary="no matching visible windows to arrange"
+        } else if ascii_lower(layout)=="minimize" {
+            let moved:u64=0
+            for w in targets {
+                let (mok,mmsg)=os_set_window_bounds(w,TileRect {x:0,y:0,w:0,h:0},true)
+                if mok {moved+=1}
+                lines.push("${w.app}: $mmsg")
+            }
+            ok=moved>0
+            summary="minimized $moved/${targets.len()} windows"
+        } else if ascii_lower(layout)=="move" {
+            let r=TileRect {x:req.x,y:req.y,w:if req.w>0 {req.w} else {960},h:if req.h>0 {req.h} else {640}}
+            let (mok,mmsg)=os_set_window_bounds(targets[0],r,false)
+            ok=mok; summary="${targets[0].app}: $mmsg"
+            lines.push(summary.clone())
+        } else {
+            let rects=compute_layout_rects(layout,work,targets.len())
+            let moved:u64=0
+            let n=std.num.min(targets.len(),rects.len())
+            for i in 0..n {
+                let (mok,mmsg)=os_set_window_bounds(targets[i],rects[i],false)
+                if mok {moved+=1}
+                lines.push("${targets[i].app} -> (${rects[i].x},${rects[i].y} ${rects[i].w}x${rects[i].h}): $mmsg")
+            }
+            ok=moved>0
+            summary="arranged $moved/$n windows ($layout on display #${dp.index})"
+        }
+    } else if op=="record" {
+        ensure_screen_dirs()
+        let out_path=if req.str2.is_empty() {"$CAPTURES_DIR/${req.req_id}.mp4"} else {req.str2.clone()}
+        let os_name=host_os_label()
+        let screen_in=if os_name=="macos" {detect_mac_avfoundation_screen()} else if os_name=="windows" {"desktop"} else {":0.0"}
+        let rx=req.x; let ry=req.y; let rw=req.w; let rh=req.h
+        if rw<=0 || rh<=0 {
+            if req.display>=0 {
+                let dp=pick_display(os_list_displays(),req.display)
+                rx=dp.x; ry=dp.y; rw=dp.w; rh=dp.h
+            }
+        }
+        let enc_mode=if (req.flags&FLAG_HW_ENC)!=0 {"hw"} else if (req.flags&FLAG_SW_ENC)!=0 {"sw"} else {"auto"}
+        let ff_args=build_record_ffmpeg_args(os_name,screen_in,rx,ry,rw,rh,req.fps,req.duration_sec,req.str3,enc_mode,out_path)
+        let dur=if req.duration_sec==0 {10} else {req.duration_sec}
+        let timeout_ns=(dur+30)*1000000000
+        let (rok,_,timed_out,_,rerr)=run_cmd("ffmpeg",ff_args,"",timeout_ns)
+        if !rok {
+            ok=false
+            summary=if timed_out {"ffmpeg record timed out"} else {"ffmpeg record failed: ${rerr.trim()}"}
+        } else {
+            media_path=out_path.clone()
+            let raw=try {std.sys.Fs.read(out_path)?} catch {std.sys.IoError {..}=>Vec.new<u8>()}
+            blob_bytes=raw.len()
+            blob_sha256=sha256_bytes_hex(raw)
+            if (req.flags&FLAG_PULL)!=0 && !raw.is_empty() && raw.len()<=MAX_PULL_BLOB_BYTES {
+                let (pok,pb,pc,psha)=publish_blob_chunks(portal_bin,req.req_id,raw)
+                if pok {
+                    blob_id=req.req_id.clone(); blob_bytes=pb; blob_chunks=pc; blob_sha256=psha
+                }
+            }
+            let rshort=if blob_sha256.len()>=12 {blob_sha256[0..12].clone()} else {blob_sha256.clone()}
+            summary="RECORDED $out_path (${dur}s, ${blob_bytes}B, sha256=$rshort)"
+        }
+    } else if op=="stream_start" {
+        let (sok,smsg,slines)=start_desktop_stream(req,false)
+        ok=sok; summary=smsg
+        for l in slines {lines.push(l.clone())}
+    } else if op=="stream_stop" {
+        let (sok,smsg)=stop_desktop_stream()
+        ok=sok; summary=smsg
+    } else if op=="stream_status" {
+        let (sok,smsg)=stream_status_text()
+        ok=sok; summary=smsg
+    } else {
+        ok=false; summary="unknown screen operation '$op'"
+    }
+
+    ScreenResult {
+        req_id:req.req_id.clone(),node:host.clone(),op:op.clone(),ok,
+        exit_code:if ok {0} else {1},summary,blob_id,blob_bytes,blob_chunks,blob_sha256,
+        media_path,lines,updated_at:unix_now()
+    }
+}
+
+priv fn dispatch_remote_request(
+    portal_bin:str,req:ScreenRequest,wait_sec:u64,local_out:str
+) -> (bool,ScreenResult) needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let put_ok=portal_kv_put(portal_bin,"screen/req/${req.target_node}/${req.req_id}",encode_req_hex(req))
+    if !put_ok {
+        return (false,ScreenResult {
+            req_id:req.req_id.clone(),node:req.target_node.clone(),op:req.op.clone(),ok:false,
+            exit_code:1,summary:"failed to queue remote request via $portal_bin",
+            blob_id:"",blob_bytes:0,blob_chunks:0,blob_sha256:"",media_path:"",
+            lines:Vec.new<str>(),updated_at:unix_now()
+        })
+    }
+    let deadline=unix_now()+(if wait_sec==0 {30} else {wait_sec})
+    let res_key="screen/res/${req.req_id}"
+    while unix_now()<=deadline {
+        match portal_kv_get(portal_bin,res_key) {
+            .Some(raw)=>{
+                match decode_res_hex(raw) {
+                    .Some(res)=>{
+                        if res.ok && res.blob_chunks>0 && !local_out.is_empty() {
+                            // Pull signed binary chunks from rolling `screen_blobs` feed
+                            for _ in 0..20 {
+                                let (pok,bytes,_)=pull_blob_chunks(portal_bin,res.blob_id,res.blob_chunks,res.blob_sha256)
+                                if pok {
+                                    let _=try {std.sys.Fs.write(local_out,bytes)?;true} catch {std.sys.IoError {..}=>false}
+                                    res.media_path=local_out.clone()
+                                    return (true,res)
+                                }
+                                std.time.sleep(std.time.millis(250))
+                            }
+                        }
+                        return (res.ok,res)
+                    },
+                    .None=>{}
+                }
+            },
+            .None=>{}
+        }
+        std.time.sleep(std.time.millis(250))
+    }
+    (false,ScreenResult {
+        req_id:req.req_id.clone(),node:req.target_node.clone(),op:req.op.clone(),ok:false,
+        exit_code:124,summary:"timed out waiting for ${req.target_node} to execute ${req.op} (ensure portal-screen worker is running on ${req.target_node})",
+        blob_id:"",blob_bytes:0,blob_chunks:0,blob_sha256:"",media_path:"",
+        lines:Vec.new<str>(),updated_at:unix_now()
+    })
+}

@@ -12,22 +12,24 @@ test "agent: provider defaults and auth exec key wrapping" {
     assert provider_for_cli("codex")=="openai"
     assert provider_for_cli("grok")=="x"
 
-    // agy defaults: no auth wrapper, gemini-4-neon-high, high effort
+    // agy defaults: no auth wrapper, gemini-4-neon-high, high effort, optional --print-timeout
     let agy_keys=parse_keys_flag("","agy",false)
     assert agy_keys.is_empty()
-    let agy=build_agent_argv(LaunchSpec {cli:"agy",prompt:"reply ok",system_prompt:"",model:"",effort:"",keys:agy_keys,workdir:""})
+    let agy=build_agent_argv(LaunchSpec {cli:"agy",prompt:"reply ok",system_prompt:"",model:"",effort:"",keys:agy_keys,workdir:"",timeout_sec:45})
     assert agy[0]=="agy"
     assert agy[1]=="--dangerously-skip-permissions"
     assert agy[2]=="--model"
     assert agy[3]=="gemini-4-neon-high"
     assert agy[4]=="--effort"
     assert agy[5]=="high"
-    assert agy[6]=="--print"
-    assert agy[7]=="reply ok"
+    assert agy[6]=="--print-timeout"
+    assert agy[7]=="45s"
+    assert agy[8]=="--print"
+    assert agy[9]=="reply ok"
 
     // claude defaults: auth exec anthropic --, --append-system-prompt
     let cl_keys=parse_keys_flag("","claude",false)
-    let cl=build_agent_argv(LaunchSpec {cli:"claude",prompt:"fix tests",system_prompt:"keep it small",model:"claude-opus-4-6",effort:"",keys:cl_keys,workdir:""})
+    let cl=build_agent_argv(LaunchSpec {cli:"claude",prompt:"fix tests",system_prompt:"keep it small",model:"claude-opus-4-6",effort:"",keys:cl_keys,workdir:"",timeout_sec:0})
     assert cl[0]=="auth"
     assert cl[1]=="exec"
     assert cl[2]=="anthropic"
@@ -38,7 +40,7 @@ test "agent: provider defaults and auth exec key wrapping" {
 
     // codex with nested keys: auth exec openai -- auth exec grok -- codex exec ...
     let cx_keys=parse_keys_flag("openai,grok","codex",true)
-    let cx=build_agent_argv(LaunchSpec {cli:"codex",prompt:"run check",system_prompt:"",model:"gpt-5",effort:"",keys:cx_keys,workdir:""})
+    let cx=build_agent_argv(LaunchSpec {cli:"codex",prompt:"run check",system_prompt:"",model:"gpt-5",effort:"",keys:cx_keys,workdir:"",timeout_sec:0})
     assert cx[0]=="auth"
     assert cx[2]=="openai"
     assert cx[4]=="auth"
@@ -49,9 +51,59 @@ test "agent: provider defaults and auth exec key wrapping" {
     // grok with --keys none disables auth exec wrapper
     let gk_keys=parse_keys_flag("none","grok",true)
     assert gk_keys.is_empty()
-    let gk=build_agent_argv(LaunchSpec {cli:"grok",prompt:"hello",system_prompt:"",model:"",effort:"",keys:gk_keys,workdir:""})
+    let gk=build_agent_argv(LaunchSpec {cli:"grok",prompt:"hello",system_prompt:"",model:"",effort:"",keys:gk_keys,workdir:"",timeout_sec:0})
     assert gk[0]=="grok"
     assert gk.contains("--single")
+}
+
+test "agent: smart auth check, Windows cmd shim resolution, and timeout bounds" {
+    assert auth_output_is_ready("grok             READY      \n")
+    assert !auth_output_is_ready("anthropic        MISSING    no local credential files\n")
+    assert !auth_output_is_ready("")
+
+    assert normalize_timeout_sec(0)==DEFAULT_AGENT_TIMEOUT_SEC
+    assert normalize_timeout_sec(2)==MIN_AGENT_TIMEOUT_SEC
+    assert normalize_timeout_sec(45)==45
+    assert normalize_timeout_sec(9999)==MAX_AGENT_TIMEOUT_SEC
+
+    // Windows where.exe prints extensionless npm POSIX shim before .cmd
+    let npm_where="C:\\nvm4w\\nodejs\\codex\r\nC:\\nvm4w\\nodejs\\codex.cmd\r\n"
+    let picked_cmd=pick_windows_executable(npm_where,"codex")
+    assert picked_cmd=="C:\\nvm4w\\nodejs\\codex.cmd"
+    let (p1,a1)=wrap_windows_cmd_path(picked_cmd,["exec","hi"])
+    assert p1=="cmd.exe"
+    assert a1[0]=="/d"
+    assert a1[1]=="/c"
+    assert a1[2]=="C:\\nvm4w\\nodejs\\codex.cmd"
+    assert a1[3]=="exec"
+    assert a1[4]=="hi"
+
+    // Uppercase .BAT also wraps via cmd.exe /d /c
+    let (p2,a2)=wrap_windows_cmd_path("C:\\tools\\RUN.BAT",["--flag"])
+    assert p2=="cmd.exe"
+    assert a2[2]=="C:\\tools\\RUN.BAT"
+
+    // Native .exe runs directly without cmd.exe
+    let exe_where="C:\\Users\\timca\\.local\\bin\\claude.exe\r\n"
+    let picked_exe=pick_windows_executable(exe_where,"claude")
+    assert picked_exe=="C:\\Users\\timca\\.local\\bin\\claude.exe"
+    let (p3,a3)=wrap_windows_cmd_path(picked_exe,["--print","ok"])
+    assert p3=="C:\\Users\\timca\\.local\\bin\\claude.exe"
+    assert a3[0]=="--print"
+
+    // PAR2 request roundtrip preserves timeout_sec and auto sentinel
+    let req=AgentRequest {
+        run_id:"a-1-beef",target_node:"legion",from_node:"rosie",cli:"codex",
+        prompt:"ping",system_prompt:"",model:"",effort:"default",
+        keys:[AUTO_KEYS_SENTINEL],workdir:"",timeout_sec:60,created_at:1800000000
+    }
+    let dec=match decode_req_hex(encode_req_hex(req)) {
+        .Some(v)=>v,
+        .None=>{assert false; req}
+    }
+    assert dec.timeout_sec==60
+    assert dec.keys.len()==1
+    assert dec.keys[0]==AUTO_KEYS_SENTINEL
 }
 
 test "agent: task PAT1 binary roundtrip and KV compaction stays under 4KB" {

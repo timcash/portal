@@ -1,0 +1,632 @@
+namespace portal
+
+// Compact tabular & typed-binary value formatting for Portal TUI.
+// Decodes Portal's binary KV/feed packets (PMI1, PPS1, THW1, TS1, PLG1/2,
+// PAN1/PAT1/PAR2/PAI1/PAL1, PSN1/PSQ1/PSR1/PSB1, PCN1/PCJ1/PCS1/PCR1, MDM1)
+// and flattens any legacy JSON payloads into clean key=value cells without std.json.
+
+priv struct TuiDecodedVal {
+    kind:str,
+    bytes:u64,
+    summary:str,
+    fields:Vec<(str,str)>
+}
+
+priv fn tui_os_tag(code:u8) -> str {
+    if code==1 {"macos"} else if code==2 {"linux"} else if code==3 {"windows"} else {"?"}
+}
+
+priv fn tui_arch_tag(code:u8) -> str {
+    if code==1 {"arm64"} else if code==2 {"x64"} else {"?"}
+}
+
+priv fn tui_join_fields_summary(fields:[(str,str)],max_items:u64) -> str {
+    let b=std.bytes.Bytes.new()
+    let shown:u64=0
+    for f in fields {
+        let (k,v)=f
+        if v.is_empty() {continue}
+        if shown>0 {b.push_str("  ")}
+        b.push_str("$k=$v")
+        shown+=1
+        if max_items>0 && shown>=max_items {break}
+    }
+    b.to_str() ?? ""
+}
+
+// Pure-string legacy JSON scanner (zero std.json): extracts flat key=value pairs
+// from `{ "k": v, ... }` or compact items from `[ ... ]` so TUI never dumps raw braces.
+priv fn tui_skip_ws(bs:[u8],mut i:u64) -> u64 {
+    while i<bs.len() && (bs[i]==32 || bs[i]==9 || bs[i]==10 || bs[i]==13) {i+=1}
+    i
+}
+
+priv fn tui_scan_json_str(s:str,bs:[u8],mut i:u64) -> (bool,str,u64) {
+    if i>=bs.len() || bs[i]!=34 {return (false,"",i)}
+    i+=1
+    let b=std.bytes.Bytes.new()
+    while i<bs.len() {
+        let ch=bs[i]
+        if ch==34 {return (true,b.to_str() ?? "",i+1)}
+        if ch==92 && i+1<bs.len() {
+            let nx=bs[i+1]
+            if nx==110 {b.push_byte(32)}
+            else if nx==116 {b.push_byte(32)}
+            else {b.push_byte(nx)}
+            i+=2
+        } else {
+            b.push_byte(ch)
+            i+=1
+        }
+    }
+    let _=s
+    (false,"",i)
+}
+
+priv fn tui_scan_json_val(s:str,bs:[u8],mut i:u64) -> (bool,str,u64) {
+    i=tui_skip_ws(bs,mut i)
+    if i>=bs.len() {return (false,"",i)}
+    if bs[i]==34 {return tui_scan_json_str(s,bs,mut i)}
+    if bs[i]==123 || bs[i]==91 {
+        let open=bs[i]
+        let close:u8=if open==123 {125} else {93}
+        let depth:u64=0
+        let in_str=false
+        let start=i
+        while i<bs.len() {
+            let ch=bs[i]
+            if in_str {
+                if ch==92 && i+1<bs.len() {i+=2; continue}
+                if ch==34 {in_str=false}
+            } else {
+                if ch==34 {in_str=true}
+                else if ch==open {depth+=1}
+                else if ch==close {
+                    depth-=1
+                    if depth==0 {
+                        let inner=s[start+1..i].trim()
+                        if open==91 {
+                            return (true,tui_compact_json_list(inner),i+1)
+                        }
+                        let sub=tui_parse_json_obj_fields(s[start..i+1])
+                        return (true,tui_join_fields_summary(sub,4),i+1)
+                    }
+                }
+            }
+            i+=1
+        }
+        return (false,"",i)
+    }
+    let start=i
+    while i<bs.len() && bs[i]!=44 && bs[i]!=125 && bs[i]!=93 && bs[i]!=32 && bs[i]!=9 && bs[i]!=10 && bs[i]!=13 {
+        i+=1
+    }
+    if i==start {return (false,"",i)}
+    (true,s[start..i].clone(),i)
+}
+
+priv fn tui_compact_json_list(inner:str) -> str {
+    let bs=std.bytes.of_str(inner)
+    let items=Vec.new<str>()
+    let i:u64=0
+    while i<bs.len() {
+        i=tui_skip_ws(bs,mut i)
+        if i>=bs.len() {break}
+        let (ok,v,ni)=tui_scan_json_val(inner,bs,mut i)
+        if !ok {break}
+        items.push(v)
+        i=tui_skip_ws(bs,mut ni)
+        if i<bs.len() && bs[i]==44 {i+=1}
+    }
+    if items.is_empty() {return "[]"}
+    std.text.join(items,", ")
+}
+
+priv fn tui_parse_json_obj_fields(raw:str) -> Vec<(str,str)> {
+    let out=Vec.new<(str,str)>()
+    let t=raw.trim()
+    let bs=std.bytes.of_str(t)
+    if bs.len()<2 || bs[0]!=123 || bs[bs.len()-1]!=125 {return out}
+    let i:u64=1
+    while i<bs.len()-1 {
+        i=tui_skip_ws(bs,mut i)
+        if i>=bs.len()-1 {break}
+        let (kok,k,ni)=tui_scan_json_str(t,bs,mut i)
+        if !kok {break}
+        i=tui_skip_ws(bs,mut ni)
+        if i>=bs.len()-1 || bs[i]!=58 {break}
+        i+=1
+        let (vok,v,ni2)=tui_scan_json_val(t,bs,mut i)
+        if !vok {break}
+        out.push((k,v))
+        i=tui_skip_ws(bs,mut ni2)
+        if i<bs.len()-1 && bs[i]==44 {i+=1}
+    }
+    out
+}
+
+// Decode any raw binary Portal packet (used for both hex KV values and raw feed records).
+priv fn tui_decode_binary_packet(d:[u8]) -> std.Option<TuiDecodedVal> {
+    if d.len()<4 {return .None}
+    let magic=std.bytes.load_u32_be(d,0)
+    let f=Vec.new<(str,str)>()
+
+    // PMI1: MeshPluginIndex
+    if magic==PLUGIN_MIDX_MAGIC && d.len()>=15 {
+        let interval=std.bytes.load_u64_be(d,4)
+        let at:u64=12
+        let url=pkt_read_str16(d,mut at) ?? return .None
+        let sk=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("interval","${interval}s"))
+        f.push(("signer",tui_short_key(sk)))
+        f.push(("url",url.clone()))
+        let sum="every=${interval}s  key=${tui_short_key(sk)}  $url"
+        return .Some(TuiDecodedVal {kind:"PMI1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PPS1: PluginSpec
+    if magic==PLUGIN_SPEC_MAGIC && d.len()>=8 {
+        let flags=d[4]
+        let en=(flags&1)!=0
+        let au=(flags&2)!=0
+        let at:u64=5
+        let nm=pkt_read_str8(d,mut at) ?? return .None
+        if at+2>d.len() {return .None}
+        let argc=std.bytes.load_u16_be(d,at).to_u64(); at+=2
+        let args=Vec.new<str>()
+        for _ in 0..argc {args.push(pkt_read_str16(d,mut at) ?? return .None)}
+        let st_s=if en {"enabled"} else {"disabled"}
+        let au_s=if au {"auto"} else {"manual"}
+        let astr=std.text.join(args," ")
+        f.push(("plugin",nm.clone()))
+        f.push(("state",st_s.clone()))
+        f.push(("update",au_s.clone()))
+        if !astr.is_empty() {f.push(("args",astr.clone()))}
+        let sum=if astr.is_empty() {"$nm  $st_s  $au_s"} else {"$nm  $st_s  $au_s  $astr"}
+        return .Some(TuiDecodedVal {kind:"PPS1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // THW1: Telemetry host hardware inventory
+    if magic==0x54485731 && d.len()>=22 {
+        let plat="${tui_os_tag(d[4])}/${tui_arch_tag(d[5])}"
+        let cores=std.bytes.load_u16_be(d,6).to_u64()
+        let mem_mb=std.bytes.load_u32_be(d,8).to_u64()
+        let at:u64=20
+        let host=pkt_read_str8(d,mut at) ?? return .None
+        let cpu=pkt_read_str8(d,mut at) ?? ""
+        let gpu=""
+        if at<d.len() {
+            let ng=d[at].to_u64(); at+=1
+            if ng>0 {gpu=pkt_read_str8(d,mut at) ?? ""}
+        }
+        f.push(("host",host.clone()))
+        f.push(("platform",plat.clone()))
+        f.push(("cores","$cores"))
+        f.push(("ram","${mem_mb} MB"))
+        if !cpu.is_empty() {f.push(("cpu",cpu))}
+        if !gpu.is_empty() {f.push(("gpu",gpu.clone()))}
+        let sum=if gpu.is_empty() {"$host  $plat  ${cores}c  ${mem_mb}MB"} else {"$host  $plat  ${cores}c  ${mem_mb}MB  $gpu"}
+        return .Some(TuiDecodedVal {kind:"THW1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // TS1\0: Telemetry live sample (rolling feed)
+    if magic==0x54533100 && d.len()>=52 {
+        let cpu=d[12].to_u64()
+        let mem=d[13].to_u64()
+        let dsk=d[14].to_u64()
+        let gpu=d[15].to_u64()
+        let usb=d[17].to_u64()
+        let hlen=d[19].to_u64()
+        let mem_u=std.bytes.load_u32_be(d,20).to_u64()
+        let mem_t=std.bytes.load_u32_be(d,24).to_u64()
+        let host=if hlen>0 && 52+hlen==d.len() {std.text.from_utf8_slice(d[52..52+hlen]) ?? ""} else {""}
+        if !host.is_empty() {f.push(("host",host.clone()))}
+        f.push(("cpu","${cpu}%"))
+        f.push(("ram","${mem}% (${mem_u}/${mem_t}MB)"))
+        f.push(("disk","${dsk}%"))
+        f.push(("gpu","${gpu}%"))
+        f.push(("usb","$usb"))
+        let pref=if host.is_empty() {""} else {"$host  "}
+        let sum="${pref}cpu=${cpu}%  ram=${mem}%  dsk=${dsk}%  gpu=${gpu}%  usb=$usb"
+        return .Some(TuiDecodedVal {kind:"TS1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PLG1: Mesh log record
+    if magic==LOG_PKT_MAGIC {
+        match decode_log_pkt(d) {
+            .Some(lr)=>{
+                f.push(("host",lr.host.clone()))
+                f.push(("app",lr.app.clone()))
+                f.push(("level",lr.level.clone()))
+                f.push(("msg",lr.msg.clone()))
+                let sum="${lr.level}  ${lr.host}/${lr.app}  ${lr.msg}"
+                return .Some(TuiDecodedVal {kind:"PLG1",bytes:d.len(),summary:sum,fields:f})
+            },
+            .None=>{}
+        }
+    }
+
+    // PLG2: Deduplicated cached log record
+    if magic==PLG2_MAGIC {
+        match decode_plg2(d) {
+            .Some(cl)=>{
+                let lvl=if cl.level>=3 {"error"} else if cl.level==2 {"warn"} else if cl.level==0 {"debug"} else {"info"}
+                let rep=if cl.repeat_count>1 {" (x${cl.repeat_count})"} else {""}
+                f.push(("host",cl.host.clone()))
+                f.push(("app",cl.app.clone()))
+                f.push(("level",lvl.clone()))
+                if cl.repeat_count>1 {f.push(("repeat","x${cl.repeat_count}"))}
+                f.push(("msg",cl.msg.clone()))
+                let sum="$lvl  ${cl.host}/${cl.app}$rep  ${cl.msg}"
+                return .Some(TuiDecodedVal {kind:"PLG2",bytes:d.len(),summary:sum,fields:f})
+            },
+            .None=>{}
+        }
+    }
+
+    // PAN1: AgentNodeInfo
+    if magic==0x50414E31 && d.len()>=18 {
+        let auth=d[4]!=0
+        let at:u64=13
+        let host=pkt_read_str8(d,mut at) ?? return .None
+        let os_s=pkt_read_str8(d,mut at) ?? return .None
+        let ar_s=pkt_read_str8(d,mut at) ?? return .None
+        if at+2>d.len() {return .None}
+        let nc=std.bytes.load_u16_be(d,at).to_u64(); at+=2
+        let clis=Vec.new<str>()
+        for _ in 0..nc {clis.push(pkt_read_str8(d,mut at) ?? return .None)}
+        let cs=if clis.is_empty() {"none"} else {std.text.join(clis,",")}
+        f.push(("host",host.clone()))
+        f.push(("platform","$os_s/$ar_s"))
+        f.push(("auth",if auth {"yes"} else {"no"}))
+        f.push(("clis",cs.clone()))
+        let sum="$host  $os_s/$ar_s  clis=$cs  auth=${if auth {"yes"} else {"no"}}"
+        return .Some(TuiDecodedVal {kind:"PAN1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PAT1: AgentTask
+    if magic==0x50415431 && d.len()>=58 {
+        let exit_code=std.bytes.load_u64_be(d,28).to_i64()
+        let has_exit=d[36]!=0
+        let at:u64=37
+        let run_id=pkt_read_str8(d,mut at) ?? return .None
+        let node=pkt_read_str8(d,mut at) ?? return .None
+        let status=pkt_read_str8(d,mut at) ?? return .None
+        let _prov=pkt_read_str8(d,mut at) ?? return .None
+        let cli=pkt_read_str8(d,mut at) ?? return .None
+        let model=pkt_read_str8(d,mut at) ?? return .None
+        let _eff=pkt_read_str8(d,mut at) ?? return .None
+        let _wd=pkt_read_str16(d,mut at) ?? return .None
+        let prompt=pkt_read_str16(d,mut at) ?? return .None
+        f.push(("run",run_id))
+        f.push(("agent","$cli@$node"))
+        f.push(("status",status.clone()))
+        if has_exit {f.push(("exit","$exit_code"))}
+        if !model.is_empty() {f.push(("model",model))}
+        if !prompt.is_empty() {f.push(("prompt",tui_trunc(prompt,60)))}
+        let rc=if has_exit {" rc=$exit_code"} else {""}
+        let sum="$cli@$node  $status$rc  ${tui_trunc(prompt,36)}"
+        return .Some(TuiDecodedVal {kind:"PAT1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PAR2 / PAR1: AgentRequest
+    if (magic==0x50415232 && d.len()>=34) || (magic==0x50415231 && d.len()>=26) {
+        let is_v2=magic==0x50415232
+        let timeout_sec=if is_v2 {std.bytes.load_u64_be(d,12)} else {0}
+        let at:u64=if is_v2 {20} else {12}
+        let run_id=pkt_read_str8(d,mut at) ?? return .None
+        let target=pkt_read_str8(d,mut at) ?? return .None
+        let from_n=pkt_read_str8(d,mut at) ?? return .None
+        let cli=pkt_read_str8(d,mut at) ?? return .None
+        let prompt=pkt_read_str16(d,mut at) ?? return .None
+        f.push(("run",run_id))
+        f.push(("route","$from_n -> $target"))
+        f.push(("cli",cli.clone()))
+        if timeout_sec>0 {f.push(("timeout","${timeout_sec}s"))}
+        f.push(("prompt",tui_trunc(prompt,60)))
+        let sum="$cli -> $target  ${tui_trunc(prompt,40)}"
+        return .Some(TuiDecodedVal {kind:if is_v2 {"PAR2"} else {"PAR1"},bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PAL1: AgentLogEntry
+    if magic==0x50414C31 && d.len()>=16 {
+        let at:u64=12
+        let run_id=pkt_read_str8(d,mut at) ?? return .None
+        let node=pkt_read_str8(d,mut at) ?? return .None
+        let text=pkt_read_str16(d,mut at) ?? return .None
+        f.push(("node",node.clone()))
+        f.push(("run",run_id.clone()))
+        f.push(("text",text.clone()))
+        return .Some(TuiDecodedVal {kind:"PAL1",bytes:d.len(),summary:"$node  $run_id  $text",fields:f})
+    }
+
+    // PSN1: ScreenNodeInfo
+    if magic==0x50534E31 && d.len()>=19 {
+        let flags=d[4]
+        let has_media=(flags&1)!=0
+        let has_ff=(flags&2)!=0
+        let has_ocr=(flags&4)!=0
+        let at:u64=13
+        let host=pkt_read_str8(d,mut at) ?? return .None
+        let os_s=pkt_read_str8(d,mut at) ?? return .None
+        let ar_s=pkt_read_str8(d,mut at) ?? return .None
+        let _pid=pkt_read_str8(d,mut at) ?? return .None
+        let nd=if at+2<=d.len() {std.bytes.load_u16_be(d,at).to_u64()} else {0}
+        f.push(("host",host.clone()))
+        f.push(("platform","$os_s/$ar_s"))
+        f.push(("displays","$nd"))
+        f.push(("caps","ocr=${if has_ocr {"y"} else {"n"}} ff=${if has_ff {"y"} else {"n"}} quic=${if has_media {"y"} else {"n"}}"))
+        let sum="$host  $os_s/$ar_s  disp=$nd  ocr=${if has_ocr {"y"} else {"n"}} quic=${if has_media {"y"} else {"n"}}"
+        return .Some(TuiDecodedVal {kind:"PSN1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PSQ1: ScreenRequest
+    if magic==0x50535131 && d.len()>=103 {
+        let x=std.bytes.load_u64_be(d,5).to_i64()
+        let y=std.bytes.load_u64_be(d,13).to_i64()
+        let w=std.bytes.load_u64_be(d,21).to_i64()
+        let h=std.bytes.load_u64_be(d,29).to_i64()
+        let at:u64=93
+        let req_id=pkt_read_str8(d,mut at) ?? return .None
+        let target=pkt_read_str8(d,mut at) ?? return .None
+        let from_n=pkt_read_str8(d,mut at) ?? return .None
+        let op=pkt_read_str8(d,mut at) ?? return .None
+        let s1=pkt_read_str16(d,mut at) ?? ""
+        f.push(("req",req_id))
+        f.push(("route","$from_n -> $target"))
+        f.push(("op",op.clone()))
+        if w>0 && h>0 {f.push(("rect","${x},${y} ${w}x${h}"))}
+        if !s1.is_empty() {f.push(("arg",s1.clone()))}
+        let sum="$op -> $target${if !s1.is_empty() {"  $s1"} else {""}}"
+        return .Some(TuiDecodedVal {kind:"PSQ1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PSR1: ScreenResult
+    if magic==0x50535231 && d.len()>=48 {
+        let ok=d[4]!=0
+        let bbytes=std.bytes.load_u64_be(d,13)
+        let bchunks=std.bytes.load_u64_be(d,21)
+        let at:u64=37
+        let req_id=pkt_read_str8(d,mut at) ?? return .None
+        let node=pkt_read_str8(d,mut at) ?? return .None
+        let op=pkt_read_str8(d,mut at) ?? return .None
+        let summ=pkt_read_str16(d,mut at) ?? ""
+        f.push(("req",req_id))
+        f.push(("op","$op@$node"))
+        f.push(("status",if ok {"ok"} else {"err"}))
+        if bbytes>0 {f.push(("blob","${tui_fmt_bytes(bbytes)} ($bchunks chk)"))}
+        if !summ.is_empty() {f.push(("summary",summ.clone()))}
+        let sum="${if ok {"ok"} else {"err"}}  $op@$node  $summ"
+        return .Some(TuiDecodedVal {kind:"PSR1",bytes:d.len(),summary:sum,fields:f})
+    }
+
+    // PSB1: ScreenBlobChunk
+    if magic==0x50534231 && d.len()>=15 {
+        let idx=std.bytes.load_u16_be(d,4).to_u64()
+        let tot=std.bytes.load_u16_be(d,6).to_u64()
+        let tbytes=std.bytes.load_u32_be(d,8).to_u64()
+        let at:u64=12
+        let rid=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("req",rid.clone()))
+        f.push(("chunk","${idx+1}/$tot"))
+        f.push(("total",tui_fmt_bytes(tbytes)))
+        return .Some(TuiDecodedVal {kind:"PSB1",bytes:d.len(),summary:"$rid  chunk ${idx+1}/$tot  ${tui_fmt_bytes(tbytes)}",fields:f})
+    }
+
+    // PCN1: ComputeNode
+    if magic==0x50434E31 && d.len()>=19 {
+        let cores=std.bytes.load_u32_be(d,4).to_u64()
+        let at:u64=16
+        let host=pkt_read_str8(d,mut at) ?? return .None
+        let os_s=pkt_read_str8(d,mut at) ?? return .None
+        let ar_s=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("host",host.clone()))
+        f.push(("platform","$os_s/$ar_s"))
+        f.push(("cores","$cores"))
+        return .Some(TuiDecodedVal {kind:"PCN1",bytes:d.len(),summary:"$host  $os_s/$ar_s  ${cores}c",fields:f})
+    }
+
+    // PCJ1: ComputeJob
+    if magic==0x50434A31 && d.len()>=37 {
+        let shards=std.bytes.load_u32_be(d,20).to_u64()
+        let at:u64=32
+        let jid=pkt_read_str8(d,mut at) ?? return .None
+        let kind=pkt_read_str8(d,mut at) ?? return .None
+        let sub=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("job",jid.clone()))
+        f.push(("kind",kind.clone()))
+        f.push(("shards","$shards"))
+        f.push(("by",sub))
+        return .Some(TuiDecodedVal {kind:"PCJ1",bytes:d.len(),summary:"$kind  $jid  shards=$shards",fields:f})
+    }
+
+    // PCR1: ComputeResult
+    if magic==0x50435231 && d.len()>=60 {
+        let idx=std.bytes.load_u32_be(d,4).to_u64()
+        let val=std.bytes.load_u64_be(d,8)
+        let ms=std.bytes.load_u64_be(d,32)
+        let at:u64=56
+        let jid=pkt_read_str8(d,mut at) ?? return .None
+        let node=pkt_read_str8(d,mut at) ?? return .None
+        let kind=pkt_read_str8(d,mut at) ?? return .None
+        let st=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("job",jid))
+        f.push(("shard","#$idx@$node"))
+        f.push(("kind",kind.clone()))
+        f.push(("status",st.clone()))
+        f.push(("result","$val (${ms}ms)"))
+        return .Some(TuiDecodedVal {kind:"PCR1",bytes:d.len(),summary:"$kind#$idx@$node  $st  val=$val  ${ms}ms",fields:f})
+    }
+
+    // MDM1: Markdown DocMeta
+    if magic==0x4D444D31 && d.len()>=15 {
+        let at:u64=12
+        let doc=pkt_read_str8(d,mut at) ?? return .None
+        let topic=pkt_read_str8(d,mut at) ?? return .None
+        let by=pkt_read_str8(d,mut at) ?? return .None
+        f.push(("doc",doc.clone()))
+        f.push(("topic",topic.clone()))
+        f.push(("author",by.clone()))
+        return .Some(TuiDecodedVal {kind:"MDM1",bytes:d.len(),summary:"$doc  topic=$topic  by=$by",fields:f})
+    }
+
+    .None
+}
+
+priv fn tui_decode_kv_value(val:str) -> TuiDecodedVal {
+    let t=val.trim()
+    // 1. Check hex-encoded binary Portal packet first
+    if t.len()>=8 && t.len()%2==0 {
+        match pkt_unhex(t) {
+            .Some(raw)=>{
+                match tui_decode_binary_packet(raw) {
+                    .Some(dec)=>return dec,
+                    .None=>{
+                        if raw.len()>=16 {
+                            let f=Vec.new<(str,str)>()
+                            f.push(("bytes","${raw.len()}"))
+                            f.push(("prefix",tui_short_key(t)))
+                            return TuiDecodedVal {
+                                kind:"hex",bytes:raw.len(),
+                                summary:"${raw.len()}B  ${t[0..std.num.min(24,t.len())]}…",
+                                fields:f
+                            }
+                        }
+                    }
+                }
+            },
+            .None=>{}
+        }
+    }
+    // 2. Flatten legacy JSON objects or arrays into clean table fields (never show raw braces!)
+    if t.len()>=2 && t.starts_with("{") && t.ends_with("}") {
+        let f=tui_parse_json_obj_fields(t)
+        if !f.is_empty() {
+            return TuiDecodedVal {
+                kind:"obj",bytes:t.len(),
+                summary:tui_join_fields_summary(f,6),
+                fields:f
+            }
+        }
+    }
+    if t.len()>=2 && t.starts_with("[") && t.ends_with("]") {
+        let compact=tui_compact_json_list(t[1..t.len()-1].trim())
+        let f=Vec.new<(str,str)>()
+        f.push(("items",compact.clone()))
+        return TuiDecodedVal {kind:"arr",bytes:t.len(),summary:compact,fields:f}
+    }
+    // 3. Plain text scalar
+    let clean=tui_clean_text(t)
+    let f=Vec.new<(str,str)>()
+    f.push(("value",clean.clone()))
+    TuiDecodedVal {kind:"text",bytes:val.len(),summary:clean,fields:f}
+}
+
+priv fn tui_decode_feed_payload(payload:str,raw:[u8]) -> TuiDecodedVal {
+    if !raw.is_empty() {
+        match tui_decode_binary_packet(raw) {
+            .Some(dec)=>return dec,
+            .None=>{}
+        }
+    }
+    if !payload.is_empty() {
+        return tui_decode_kv_value(payload)
+    }
+    let f=Vec.new<(str,str)>()
+    f.push(("bytes","${raw.len()}"))
+    let pref=hex(raw[0..std.num.min(12,raw.len())])
+    TuiDecodedVal {kind:"bin",bytes:raw.len(),summary:"${raw.len()}B  $pref",fields:f}
+}
+
+// --- Exact-width Box-Drawing Table Helpers ---
+
+// Draws a horizontal column rule `├────┼────┼────┤` aligned with `tui_table_row`.
+// Caller guarantees sum(widths) + (widths.len() - 1) * 3 == w - 4.
+priv fn tui_table_rule(mut out:std.bytes.Bytes,c:bool,widths:[u64]) {
+    tui_sgr(mut out,c,"90")
+    out.push_str("├")
+    for i in 0..widths.len() {
+        if i>0 {out.push_str("┼")}
+        out.push_str(tui_repeat("─",widths[i]+2))
+    }
+    out.push_str("┤")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+// Draws a single aligned table row `│ cell0 │ cell1 │ cell2 │` with exact width `w`.
+priv fn tui_table_row(mut out:std.bytes.Bytes,c:bool,cell_sgr:str,selected:bool,cells:[str],widths:[u64]) {
+    tui_sgr(mut out,c,"90")
+    out.push_str("│")
+    for i in 0..widths.len() {
+        if i>0 {
+            if selected {
+                tui_sgr(mut out,c,"1;30;46")
+                out.push_str("│")
+            } else {
+                tui_sgr(mut out,c,"90")
+                out.push_str("│")
+            }
+        }
+        let sgr=if selected {"1;30;46"} else if !cell_sgr.is_empty() {cell_sgr} else {"0"}
+        tui_sgr(mut out,c,sgr)
+        out.push_byte(32)
+        let txt=if i<cells.len() {cells[i]} else {""}
+        out.push_str(tui_fit(txt,widths[i]))
+        out.push_byte(32)
+    }
+    tui_sgr(mut out,c,"0")
+    tui_sgr(mut out,c,"90")
+    out.push_str("│")
+    tui_sgr(mut out,c,"0")
+    out.push_str("\r\n")
+}
+
+// Draws compact key/value inspector rows (2 fields per row when width >= 88).
+priv fn tui_render_field_table(mut out:std.bytes.Bytes,w:u64,c:bool,fields:[(str,str)],max_rows:u64) -> u64 {
+    let inner=if w>=4 {w-4} else {0}
+    let drawn:u64=0
+    if max_rows==0 || fields.is_empty() {return 0}
+    if inner>=84 && fields.len()>=2 {
+        let half=(inner-3)/2
+        let right_w=inner-3-half
+        let lw:u64=11
+        let vw1=if half>lw {half-lw} else {0}
+        let vw2=if right_w>lw {right_w-lw} else {0}
+        let i:u64=0
+        while i<fields.len() && drawn<max_rows {
+            let (k1,v1)=fields[i]
+            tui_sgr(mut out,c,"90")
+            out.push_str("│ ")
+            tui_sgr(mut out,c,"1;34")
+            out.push_str(tui_fit(k1,lw))
+            tui_sgr(mut out,c,"0")
+            out.push_str(tui_fit(v1,vw1))
+            tui_sgr(mut out,c,"90")
+            out.push_str(" │ ")
+            if i+1<fields.len() {
+                let (k2,v2)=fields[i+1]
+                tui_sgr(mut out,c,"1;34")
+                out.push_str(tui_fit(k2,lw))
+                tui_sgr(mut out,c,"0")
+                out.push_str(tui_fit(v2,vw2))
+            } else {
+                out.push_str(tui_repeat(" ",right_w))
+            }
+            tui_sgr(mut out,c,"90")
+            out.push_str(" │")
+            tui_sgr(mut out,c,"0")
+            out.push_str("\r\n")
+            drawn+=1
+            i+=2
+        }
+        return drawn
+    }
+    for f in fields {
+        if drawn>=max_rows {break}
+        let (k,v)=f
+        tui_row_kv(mut out,w,c,k,v,"0")
+        drawn+=1
+    }
+    drawn
+}

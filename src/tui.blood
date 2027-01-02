@@ -53,6 +53,7 @@ priv struct TuiFeedRecRow {
     writer:str,
     seq:u64,
     ts:u64,
+    kind:str,
     payload:str
 }
 
@@ -501,9 +502,10 @@ priv fn tui_collect_snapshot(me:str) -> TuiSnapshot needs {Box,std.sys.Env,std.s
                     let start=if recs.len()>8 {recs.len()-8} else {0}
                     for r_i in start..recs.len() {
                         let r=recs[r_i]
-                        let disp=if !r.payload.is_empty() {r.payload.clone()} else {"bin[${r.payload_bytes.len()}B] ${hex(r.payload_bytes[0..std.num.min(12,r.payload_bytes.len())])}"}
+                        let dec=tui_decode_feed_payload(r.payload,r.payload_bytes)
                         snap.feed_recs.push(TuiFeedRecRow {
-                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,payload:disp
+                            name:r.name.clone(),writer:r.writer.clone(),seq:r.seq,ts:r.ts,
+                            kind:dec.kind,payload:dec.summary
                         })
                     }
                     if topic=="telemetry" && !recs.is_empty() {
@@ -857,10 +859,16 @@ priv fn tui_render_overview(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot
             drawn+=1
         }
     } else if !snap.kvs.is_empty() {
+        let kw:u64=if inner>=64 {24} else {inner/3}
+        let tw:u64=5
+        let vw=if inner>kw+tw+6 {inner-kw-tw-6} else {4}
+        let cols:[u64;3]=[kw,tw,vw]
+        if drawn<rows {tui_table_row(mut out,c,"1;36",false,["KEY","TYPE","VALUE"],cols); drawn+=1}
         for i in 0..snap.kvs.len() {
             if drawn>=rows {break}
             let kv=snap.kvs[i]
-            tui_row_plain(mut out,w,c,"0","  ${kv.key} = ${kv.value}")
+            let dec=tui_decode_kv_value(kv.value)
+            tui_table_row(mut out,c,"0",false,[kv.key.clone(),dec.kind,dec.summary],cols)
             drawn+=1
         }
     } else if drawn<rows {
@@ -923,37 +931,70 @@ priv fn tui_render_kv(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:
     let inner=if w>=4 {w-4} else {0}
     if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
     let drawn:u64=0
-    let detail_rows:u64=if rows>=9 {3} else {0}
-    let list_rows=if rows>detail_rows+1 {rows-detail_rows-1} else {0}
-    let kw:u64=if inner>=60 {28} else {inner/3}
+    let detail_rows:u64=if rows>=12 {4} else if rows>=8 {3} else {0}
+    let hdr_rows:u64=if rows>=3 {2} else {1}
+    let list_rows=if rows>detail_rows+hdr_rows {rows-detail_rows-hdr_rows} else {0}
+
+    // 4-column aligned table: KEY │ TYPE │ SIZE │ SUMMARY (sum + 9 == inner)
+    let use_4col=inner>=48
+    let c0:u64=if use_4col {if inner>=88 {26} else {20}} else {inner/3}
+    let c1:u64=if use_4col {5} else {0}
+    let c2:u64=if use_4col {7} else {0}
+    let c3:u64=if use_4col {inner-9-c0-c1-c2} else if inner>c0+3 {inner-3-c0} else {0}
+
     if drawn<rows {
-        tui_row_plain(mut out,w,c,"1;36","  ${tui_fit("KEY",kw)}  VALUE  ([a] put key=val · [d] delete)")
+        if use_4col {
+            tui_table_row(mut out,c,"1;36",false,["  KEY","TYPE","SIZE","SUMMARY  ([a] put · [d] del)"],[c0,c1,c2,c3])
+        } else {
+            tui_table_row(mut out,c,"1;36",false,["  KEY","SUMMARY"],[c0,c3])
+        }
         drawn+=1
     }
+    if hdr_rows==2 && drawn<rows {
+        if use_4col {tui_table_rule(mut out,c,[c0,c1,c2,c3])}
+        else {tui_table_rule(mut out,c,[c0,c3])}
+        drawn+=1
+    }
+
     if snap.kvs.is_empty() {
-        if drawn<1+list_rows {tui_row_plain(mut out,w,c,"90","  (empty KV store — press [a] to add a key=value pair)"); drawn+=1}
+        if drawn<hdr_rows+list_rows {
+            tui_row_plain(mut out,w,c,"90","  (empty KV store — press [a] to add a key=value pair)")
+            drawn+=1
+        }
     } else {
         let sel=st.sel[TUI_TAB_KV]
         let start=tui_window(snap.kvs.len(),sel,list_rows)
         for i in start..snap.kvs.len() {
-            if drawn>=1+list_rows {break}
+            if drawn>=hdr_rows+list_rows {break}
             let kv=snap.kvs[i]
-            let mark=if i==sel {">"} else {" "}
-            let line="$mark ${tui_fit(kv.key,kw)}  ${kv.value}"
-            let sgr=if i==sel {"1;30;46"} else {"0"}
-            tui_row_plain(mut out,w,c,sgr,line)
+            let dec=tui_decode_kv_value(kv.value)
+            let mark=if i==sel {"▸"} else {" "}
+            let kcell="$mark ${kv.key}"
+            if use_4col {
+                tui_table_row(mut out,c,"0",i==sel,[kcell,dec.kind,tui_fmt_bytes(dec.bytes),dec.summary],[c0,c1,c2,c3])
+            } else {
+                tui_table_row(mut out,c,"0",i==sel,[kcell,dec.summary],[c0,c3])
+            }
             drawn+=1
         }
     }
-    while drawn<1+list_rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
+    while drawn<hdr_rows+list_rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
     if detail_rows>0 && drawn<rows {
         tui_border_mid(mut out,w,c)
         drawn+=1
         let sel=st.sel[TUI_TAB_KV]
         if !snap.kvs.is_empty() && sel<snap.kvs.len() {
             let kv=snap.kvs[sel]
-            if drawn<rows {tui_row_kv(mut out,w,c,"Key",kv.key,"1;36"); drawn+=1}
-            if drawn<rows {tui_row_kv(mut out,w,c,"Value",kv.value,"0"); drawn+=1}
+            let dec=tui_decode_kv_value(kv.value)
+            let all_fields=Vec.new<(str,str)>()
+            all_fields.push(("key",kv.key.clone()))
+            all_fields.push(("format","${dec.kind} (${tui_fmt_bytes(dec.bytes)})"))
+            for df in dec.fields {
+                let (fk,fv)=df
+                all_fields.push((fk.clone(),fv.clone()))
+            }
+            let rem=rows-drawn
+            drawn+=tui_render_field_table(mut out,w,c,all_fields,rem)
         }
     }
     while drawn<rows {tui_row_plain(mut out,w,c,"",""); drawn+=1}
@@ -990,6 +1031,7 @@ priv fn tui_render_chat(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,row
 priv fn tui_render_feeds(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,rows:u64) {
     let w=st.width
     let c=st.color
+    let inner=if w>=4 {w-4} else {0}
     if !snap.has_room {tui_render_no_room(mut out,st,snap,rows); return}
     let drawn:u64=0
     if drawn<rows {
@@ -1008,24 +1050,46 @@ priv fn tui_render_feeds(mut out:std.bytes.Bytes,st:TuiState,snap:TuiSnapshot,ro
         drawn+=1
     }
     if drawn<rows {tui_border_mid(mut out,w,c); drawn+=1}
+
+    let use_5col=inner>=64
+    let f0:u64=if use_5col {12} else {10}
+    let f1:u64=if use_5col {15} else {0}
+    let f2:u64=if use_5col {5} else {5}
+    let f3:u64=if use_5col {5} else {0}
+    let f4:u64=if use_5col {inner-12-f0-f1-f2-f3} else if inner>f0+f2+6 {inner-6-f0-f2} else {0}
+
     if drawn<rows {
-        tui_row_plain(mut out,w,c,"1;36","  RECENT SIGNED RECORDS (newest first)")
+        if use_5col {
+            tui_table_row(mut out,c,"1;36",false,["  TOPIC","WRITER#SEQ","AGE","TYPE","SUMMARY"],[f0,f1,f2,f3,f4])
+        } else {
+            tui_table_row(mut out,c,"1;36",false,["  TOPIC","AGE","SUMMARY"],[f0,f2,f4])
+        }
+        drawn+=1
+    }
+    if drawn<rows {
+        if use_5col {tui_table_rule(mut out,c,[f0,f1,f2,f3,f4])}
+        else {tui_table_rule(mut out,c,[f0,f2,f4])}
         drawn+=1
     }
     let list_rows=if rows>drawn {rows-drawn} else {0}
     if snap.feed_recs.is_empty() {
-        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no rolling feed records yet — try: portal feed append telemetry '{\"cpu_pct\":12}')"); drawn+=1}
+        if drawn<rows {tui_row_plain(mut out,w,c,"90","  (no rolling feed records yet — try: portal feed append demo 'status=ready')"); drawn+=1}
     } else {
         let sel=st.sel[TUI_TAB_FEEDS]
         let start=tui_window(snap.feed_recs.len(),sel,list_rows)
         for i in start..snap.feed_recs.len() {
             if drawn>=rows {break}
             let r=snap.feed_recs[i]
-            let mark=if i==sel {">"} else {" "}
+            let mark=if i==sel {"▸"} else {" "}
             let age=tui_fmt_age(snap.now_sec,r.ts)
-            let line="$mark ${tui_fit(r.name,10)} ${tui_short_key(r.writer)}#${tui_fit("${r.seq}",4)} (${tui_fit(age,5)}) ${r.payload}"
-            let sgr=if i==sel {"1;30;46"} else {"0"}
-            tui_row_plain(mut out,w,c,sgr,line)
+            let dec_kind=if r.kind.is_empty() {tui_decode_kv_value(r.payload).kind} else {r.kind.clone()}
+            let dec_sum=if r.kind.is_empty() {tui_decode_kv_value(r.payload).summary} else {r.payload.clone()}
+            if use_5col {
+                let wseq="${tui_short_key(r.writer)[0..8]}#${r.seq}"
+                tui_table_row(mut out,c,"0",i==sel,["$mark ${r.name}",wseq,age,dec_kind,dec_sum],[f0,f1,f2,f3,f4])
+            } else {
+                tui_table_row(mut out,c,"0",i==sel,["$mark ${r.name}",age,dec_sum],[f0,f2,f4])
+            }
             drawn+=1
         }
     }

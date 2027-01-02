@@ -53,9 +53,11 @@ test "tui: renders all 7 tabs with exact frame borders and navigation" {
     snap.now_sec=1800000100
     snap.peers.push(TuiPeerRow {key:key.clone(),role:"owner",is_self:true,entries:5,host:"rosie"})
     snap.kvs.push(TuiKvRow {key:"demo/status",value:"ready"})
+    snap.kvs.push(TuiKvRow {key:"legacy/stats",value:"{\"host\":\"rosie\",\"cpu_pct\":18,\"gpu\":\"Apple M3\"}"})
+    snap.kvs.push(TuiKvRow {key:"plugins/defaults/telemetry",value:encode_plugin_spec_hex(PluginSpec {name:"telemetry",enabled:true,autoupdate:true,args:["run","--interval","auto"]})})
     snap.chats.push(TuiChatRow {writer:key.clone(),seq:1,text:"hello portal tui"})
     snap.feed_heads.push(TuiFeedHeadRow {name:"telemetry",writer:key.clone(),seq:3,min_seq:1,last_ts:1800000095,retain_sec:3600})
-    snap.feed_recs.push(TuiFeedRecRow {name:"telemetry",writer:key.clone(),seq:3,ts:1800000095,payload:"{\"host\":\"rosie\",\"cpu_pct\":18}"})
+    snap.feed_recs.push(TuiFeedRecRow {name:"telemetry",writer:key.clone(),seq:3,ts:1800000095,kind:"",payload:"{\"host\":\"rosie\",\"cpu_pct\":18}"})
     snap.plugins.push(TuiPluginRow {
         name:"telemetry",enabled:true,autoupdate:true,slot:"a",version:"0.5.0",
         prev_slot:"",prev_version:"",pending:false,failures:0,args:"run"
@@ -82,5 +84,34 @@ test "tui: renders all 7 tabs with exact frame borders and navigation" {
         for line in lines {
             assert tui_char_count(line)==96
         }
+        if t==TUI_TAB_KV {
+            assert txt.contains("│ TYPE  │ SIZE    │")
+            assert txt.contains("host=rosie  cpu_pct=18  gpu=Apple M3")
+            assert txt.contains("PPS1")
+            assert txt.contains("telemetry  enabled  auto")
+            assert !txt.contains("{\"host\"")
+        }
+        if t==TUI_TAB_FEEDS {
+            assert txt.contains("host=rosie  cpu_pct=18")
+            assert !txt.contains("{\"host\"")
+        }
     }
+}
+
+test "tui: compact binary and legacy JSON table decoding" {
+    let j=tui_decode_kv_value("{\"host\":\"legion\",\"gpus\":[\"RTX 5090\"],\"temp_c\":52}")
+    assert j.kind=="obj"
+    assert j.summary=="host=legion  gpus=RTX 5090  temp_c=52"
+    assert j.fields.len()==3
+
+    let mi=encode_mesh_index_hex(MeshPluginIndex {index:"https://example.com/plugins-index.bin",signing_key:"29e2a66362185303",check_interval_sec:60})
+    let d_mi=tui_decode_kv_value(mi)
+    assert d_mi.kind=="PMI1"
+    assert d_mi.summary.contains("every=60s")
+    assert d_mi.summary.contains("plugins-index.bin")
+
+    let sp=encode_plugin_spec_hex(PluginSpec {name:"screen",enabled:true,autoupdate:true,args:["worker"]})
+    let d_sp=tui_decode_kv_value(sp)
+    assert d_sp.kind=="PPS1"
+    assert d_sp.summary=="screen  enabled  auto  worker"
 }
